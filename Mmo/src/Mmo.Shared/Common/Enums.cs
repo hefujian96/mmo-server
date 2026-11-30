@@ -1,0 +1,81 @@
+namespace Mmo.Shared.Common;
+
+/// <summary>业务错误码。0 成功，分段见注释。</summary>
+public static class ErrorCode
+{
+    public const int Ok = 0;
+
+    // 1~999 通用
+    public const int InvalidParam = 1;
+    public const int NotAuthed = 2;
+    public const int InvalidState = 3;
+    public const int NotFound = 4;
+    public const int RateLimited = 5;
+    public const int SystemErr = 6;
+    public const int Timeout = 7;
+    public const int Kicked = 8;
+
+    // 1001~ 账号
+    public const int LoginFailed = 1001;
+    public const int TokenExpired = 1002;
+    public const int AlreadyOnline = 1003;
+
+    // 2001~ 角色
+    public const int PlayerNotFound = 2001;
+
+    // 3001~ 场景
+    public const int SceneFull = 3001;
+    public const int SceneNotFound = 3002;
+    public const int MoveRejected = 3003;
+}
+
+
+public enum CharacterStatus : byte
+{
+    Idle = 0,
+    Run = 1,
+    Dead = 2,
+}
+
+public enum LeaveReason : byte
+{
+    Disconnect = 0,
+    Transfer = 1,
+    Logout = 2,
+}
+
+/// <summary>网关会话状态机。</summary>
+public enum SessionState : byte
+{
+    Connected = 0,
+    Authed = 1,
+    InBase = 2,
+    InScene = 3,
+}
+
+public static class MmoConst
+{
+    /// <summary>逻辑帧率。</summary>
+    public const int TickRate = 20;
+
+    /// <summary>位置广播帧率（逻辑帧的一半）。</summary>
+    public const int BroadcastEveryNTick = 2;
+
+    /// <summary>AOI 格子大小（单位）。</summary>
+    public const int AoiCellSize = 24;
+
+    /// <summary>地图半径（正方形地图边长的一半）。</summary>
+    public const float MapHalfSize = 1024f;
+
+    /// <summary>玩家移动速度（单位/秒）。</summary>
+    public const float PlayerSpeed = 12f;
+
+    /// <summary>心跳间隔（毫秒）。</summary>
+    public const int HeartbeatIntervalMs = 10_000;
+
+    /// <summary>服务端判定超时（毫秒）。</summary>
+    public const int SessionTimeoutMs = 30_000;
+
+    /// <summary>每连接每秒包数上限。</summary>
+    public const int PacketsPerSecond = 60;
+}

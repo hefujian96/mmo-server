@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Mmo.Server.Gateway\Mmo.Server.Gateway.csproj" />
+    <ProjectReference Include="..\Mmo.Server.Core\Mmo.Server.Core.csproj" />
+    <ProjectReference Include="..\Mmo.Server.Scene\Mmo.Server.Scene.csproj" />
+  </ItemGroup>
+</Project>

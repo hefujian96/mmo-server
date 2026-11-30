@@ -1,0 +1,89 @@
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using Mmo.Shared.Common;
+using Mmo.Shared.Messages;
+using Mmo.Shared.Protocol;
+
+namespace Mmo.Shared.Contracts;
+
+/// <summary>玩家进入场景所需的空间快照（不含背包）。</summary>
+public sealed class SpatialSnapshot
+{
+    public long PlayerId;
+    public long AccountId;
+    public string Name;
+    public int Level;
+    public int Hp;
+    public int MaxHp;
+    public int Mp;
+    public int MaxMp;
+    public int MapId;
+    public float X;
+    public float Z;
+}
+
+public sealed class AuthResult
+{
+    public int Code;
+    public long AccountId;
+    public string Message;
+    public bool Ok => Code == ErrorCode.Ok;
+}
+
+public sealed class PlayerListResult
+{
+    public int Code;
+    public PlayerBrief[] Players;
+}
+
+public sealed class SelectResult
+{
+    public int Code;
+    public PlayerBrief Player;
+    public int Hp;
+    public int MaxHp;
+    public int Mp;
+    public int MaxMp;
+}
+
+public sealed class EnterSceneResult
+{
+    public int Code;
+    public long WorldId;
+    public int SceneId;
+    public float X;
+    public float Z;
+}
+
+/// <summary>账号服务：token → accountId。</summary>
+public interface IAuthService
+{
+    AuthResult Authenticate(string token);
+}
+
+/// <summary>玩家长期数据服务（M1 用内存 + 文件；M3 换 MySQL）。</summary>
+public interface IBaseService
+{
+    Task<PlayerListResult> GetPlayerListAsync(long accountId);
+    Task<SelectResult> SelectPlayerAsync(long playerId);
+    Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId);
+    void MarkOffline(long playerId);
+}
+
+/// <summary>场景服务。M1 是同进程直调，M4 换成 RPC 后签名不变。</summary>
+public interface ISceneService
+{
+    Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot);
+    void LeaveScene(long playerId, LeaveReason reason);
+    void MoveTo(long playerId, float x, float z);
+}
+
+/// <summary>场景 → 客户端 的下行通道。由网关实现。</summary>
+public interface IClientDownlink
+{
+    /// <summary>发给单个玩家。玩家不在线时静默丢弃。</summary>
+    void Send(long playerId, uint msgId, IMessage msg);
+
+    /// <summary>批量发送：编码一次，多人复用。</summary>
+    void Broadcast(IReadOnlyList<long> playerIds, uint msgId, IMessage msg);
+}

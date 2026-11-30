@@ -1,0 +1,154 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+
+namespace Mmo.Core.Actor;
+
+/// <summary>
+/// 场景调度器：M 个 looper 线程轮转 N 个场景（N 远大于 M）。
+/// <para>
+/// 帧节奏用绝对时间推进，不用 Sleep(间隔)，避免漂移。
+/// 一帧内某个场景抛异常只记录，不终止线程。
+/// </para>
+/// </summary>
+public sealed class SceneScheduler : IDisposable
+{
+    private sealed class Looper
+    {
+        public Thread Thread;
+        public readonly List<SceneActor> Scenes = new();
+        public long NextFrameMs;
+        public volatile bool Running = true;
+    }
+
+    private readonly Looper[] _loopers;
+    private readonly int _frameMs;
+    private volatile bool _disposed;
+
+    public SceneScheduler(int looperCount, int targetFps)
+    {
+        if (looperCount <= 0) looperCount = 1;
+        if (targetFps <= 0) targetFps = 20;
+
+        _frameMs = 1000 / targetFps;
+        _loopers = new Looper[looperCount];
+        for (int i = 0; i < looperCount; i++)
+        {
+            var looper = new Looper();
+            looper.Thread = new Thread(() => RunLoop(looper))
+            {
+                Name = $"looper-{i}",
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal,
+            };
+            _loopers[i] = looper;
+        }
+    }
+
+    public int LooperCount => _loopers.Length;
+
+    /// <summary>挂载场景：放到当前场景数最少的 looper。</summary>
+    public void Attach(SceneActor scene)
+    {
+        var target = _loopers.OrderBy(l => l.Scenes.Count).First();
+        lock (target.Scenes) target.Scenes.Add(scene);
+        Diagnostics.Log.Info($"[sched] scene {scene.Id}({scene.Name}) → {target.Thread.Name}");
+    }
+
+    public void Start()
+    {
+        foreach (var l in _loopers) l.Thread.Start();
+    }
+
+    private void RunLoop(Looper looper)
+    {
+        looper.NextFrameMs = Timing.FrameClock.NowMs + _frameMs;
+
+        while (looper.Running && !_disposed)
+        {
+            long now = Timing.FrameClock.NowMs;
+
+            // 每帧取一次快照，避免 Attach 时改集合
+            SceneActor[] snapshot;
+            try
+            {
+                lock (looper.Scenes) snapshot = looper.Scenes.ToArray();
+            }
+            catch (Exception ex)
+            {
+                Diagnostics.Log.Error("[sched] snapshot failed", ex);
+                Thread.Sleep(_frameMs);
+                continue;
+            }
+
+            long frameStart = Timing.FrameClock.NowMs;
+
+            foreach (var scene in snapshot)
+            {
+                if (scene.Closed) continue;
+
+                long t0 = Timing.FrameClock.NowMs;
+                try
+                {
+                    scene.Pump();
+                    scene.Tick(now);
+                }
+                catch (Exception ex)
+                {
+                    // 关键：一帧异常绝不能让线程死掉
+                    Diagnostics.Metrics.RecordSceneException(scene.Id);
+                    Diagnostics.Log.Error($"[{scene.Name}] tick failed", ex);
+                }
+
+                Diagnostics.Metrics.FrameCost(scene.Id, Timing.FrameClock.NowMs - t0);
+            }
+
+            Diagnostics.Metrics.LooperFrame(looper.Thread.Name, Timing.FrameClock.NowMs - frameStart);
+
+            // 绝对时间推进
+            long wait = looper.NextFrameMs - Timing.FrameClock.NowMs;
+            if (wait > 0)
+            {
+                // Thread.Sleep 精度约 15ms，剩余时间用自旋补齐
+                if (wait > 16) Thread.Sleep((int)(wait - 15));
+                var spin = new SpinWait();
+                while (Timing.FrameClock.NowMs < looper.NextFrameMs) spin.SpinOnce();
+            }
+
+            looper.NextFrameMs += _frameMs;
+
+            // 严重滞后（进程被挂起等）则重置，不追帧
+            if (Timing.FrameClock.NowMs > looper.NextFrameMs + _frameMs * 5)
+                looper.NextFrameMs = Timing.FrameClock.NowMs + _frameMs;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (var l in _loopers)
+        {
+            l.Running = false;
+            try { l.Thread.Join(2000); } catch { }
+        }
+    }
+
+    /// <summary>当前各 looper 上的场景数，用于诊断。</summary
+    public string Describe()
+        => string.Join("  ", _loopers.Select(l => $"{l.Thread.Name}={l.Scenes.Count}"));
+
+    /// <summary>返回所有已关闭场景数量（诊断用）。</summary>
+    public int CountClosed()
+    {
+        int n = 0;
+        foreach (var l in _loopers)
+        {
+            lock (l.Scenes)
+                foreach (var s in l.Scenes) if (s.Closed) n++;
+        }
+        return n;
+    }
+}

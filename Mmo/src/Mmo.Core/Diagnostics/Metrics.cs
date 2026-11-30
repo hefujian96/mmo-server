@@ -1,0 +1,126 @@
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Threading;
+
+namespace Mmo.Core.Diagnostics;
+
+/// <summary>
+/// 轻量指标收集。所有计数用 Interlocked，可跨线程安全调用。
+/// 热路径只做加法，不做字符串拼接。
+/// </summary>
+public static class Metrics
+{
+    // ---------------- 网关 ----------------
+    public static long ConnOpened;
+    public static long ConnClosed;
+    public static long FramesIn;
+    public static long FramesOut;
+    public static long FramesDropped;
+    public static long DecodeError;
+    public static long RateLimited;
+
+    // ---------------- 会话 ----------------
+    public static long AuthOk;
+    public static long AuthFail;
+    public static long Kicked;
+
+    // ---------------- 场景 ----------------
+    public static long SceneException;
+    public static long SceneMessageError;
+    public static long MoveRejected;
+    public static long AoiCellChanged;
+    public static long BroadcastFrames;
+
+    // ---------------- 存储 ----------------
+    public static long StoreSave;
+    public static long StoreFail;
+
+    // ---------------- 帧耗时 ----------------
+    private static long _costTicks;
+    private static long _costCount;
+    private static long _costMaxTicks;
+
+    /// <summary>[0]=累计 ticks，[1]=次数。用数组才能对元素做 Interlocked。</summary>
+    private static readonly ConcurrentDictionary<int, long[]> SceneCost = new();
+    private static readonly ConcurrentDictionary<string, long[]> LooperCost = new();
+
+    public static void ConnOpen() => Interlocked.Increment(ref ConnOpened);
+    public static void ConnClose() => Interlocked.Increment(ref ConnClosed);
+    public static void FrameIn() => Interlocked.Increment(ref FramesIn);
+    public static void FrameOut() => Interlocked.Increment(ref FramesOut);
+    public static void FrameDrop() => Interlocked.Increment(ref FramesDropped);
+    public static void DecodeErr() => Interlocked.Increment(ref DecodeError);
+    public static void RateLimit() => Interlocked.Increment(ref RateLimited);
+
+    public static void RecordSceneException(int sceneId) => Interlocked.Increment(ref SceneException);
+    public static void RecordSceneMessageError(int sceneId) => Interlocked.Increment(ref SceneMessageError);
+
+    public static void MoveReject() => Interlocked.Increment(ref MoveRejected);
+    public static void AoiCross() => Interlocked.Increment(ref AoiCellChanged);
+    public static void Broadcast() => Interlocked.Increment(ref BroadcastFrames);
+
+    public static void FrameCost(int sceneId, long ms)
+    {
+        long ticks = ms * Stopwatch.Frequency / 1000;
+
+        Interlocked.Add(ref _costTicks, ticks);
+        Interlocked.Increment(ref _costCount);
+
+        var arr = SceneCost.GetOrAdd(sceneId, static _ => new long[2]);
+        Interlocked.Add(ref arr[0], ticks);
+        Interlocked.Increment(ref arr[1]);
+
+        long cur;
+        while (ticks > (cur = Interlocked.Read(ref _costMaxTicks)))
+        {
+            if (Interlocked.CompareExchange(ref _costMaxTicks, ticks, cur) == cur) break;
+        }
+    }
+
+    public static void LooperFrame(string name, long ms)
+    {
+        long ticks = ms * Stopwatch.Frequency / 1000;
+        var arr = LooperCost.GetOrAdd(name, static _ => new long[2]);
+        Interlocked.Add(ref arr[0], ticks);
+        Interlocked.Increment(ref arr[1]);
+    }
+
+    private static double ToMs(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+    public static string Snapshot()
+    {
+        long cnt = Interlocked.Read(ref _costCount);
+        double avg = cnt == 0 ? 0 : ToMs(Interlocked.Read(ref _costTicks)) / cnt;
+        double max = ToMs(Interlocked.Read(ref _costMaxTicks));
+
+        var sb = new StringBuilder(256);
+        sb.Append($"conn={ConnOpened}/{ConnClosed} in={FramesIn} out={FramesOut} ");
+        sb.Append($"drop={FramesDropped} decErr={DecodeError} rate={RateLimited} ");
+        sb.Append($"auth={AuthOk}/{AuthFail} kick={Kicked} ");
+        sb.Append($"moveRej={MoveRejected} aoiCross={AoiCellChanged} bcast={BroadcastFrames} ");
+        sb.Append($"sceneErr={SceneException}/{SceneMessageError} ");
+        sb.Append($"save={StoreSave}/{StoreFail} ");
+        sb.Append($"frame avg={avg:F2}ms max={max:F2}ms");
+        return sb.ToString();
+    }
+
+    public static string SceneSnapshot()
+    {
+        var sb = new StringBuilder(256);
+        foreach (var kv in SceneCost)
+        {
+            long c = Math.Max(1, kv.Value[1]);
+            sb.Append($"s{kv.Key}={ToMs(kv.Value[0]) / c:F2}ms ");
+        }
+        foreach (var kv in LooperCost)
+        {
+            long c = Math.Max(1, kv.Value[1]);
+            sb.Append($"{kv.Key}={ToMs(kv.Value[0]) / c:F2}ms ");
+        }
+        return sb.ToString();
+    }
+
+    public static void ResetMax() => Interlocked.Exchange(ref _costMaxTicks, 0);
+}

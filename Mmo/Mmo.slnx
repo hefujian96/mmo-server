@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Mmo.Bot/Mmo.Bot.csproj" />
+    <Project Path="src/Mmo.Core/Mmo.Core.csproj" />
+    <Project Path="src/Mmo.Game/Mmo.Game.csproj" />
+    <Project Path="src/Mmo.Server.Core/Mmo.Server.Core.csproj" />
+    <Project Path="src/Mmo.Server.Gateway/Mmo.Server.Gateway.csproj" />
+    <Project Path="src/Mmo.Server.Launcher/Mmo.Server.Launcher.csproj" />
+    <Project Path="src/Mmo.Server.Scene/Mmo.Server.Scene.csproj" />
+    <Project Path="src/Mmo.Shared/Mmo.Shared.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Mmo.SelfTest/Mmo.SelfTest.csproj" />
+  </Folder>
+</Solution>

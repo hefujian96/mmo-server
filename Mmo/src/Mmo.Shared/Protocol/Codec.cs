@@ -1,0 +1,129 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using ProtoBuf;
+using ProtoBuf.Meta;
+using Mmo.Shared.Messages;
+
+namespace Mmo.Shared.Protocol;
+
+public interface IMessageCodec
+{
+    /// <summary>把一条消息编码成整帧写入 dst，返回帧总长度；缓冲不足返回 -1。</summary>
+    int Encode(uint msgId, ushort seq, Channel channel, IMessage body, Span<byte> dst);
+
+    /// <summary>从帧头 + 载荷解出消息对象；未注册的消息返回 null。</summary>
+    IMessage Decode(in FrameHeader header, ReadOnlySpan<byte> payload);
+}
+
+/// <summary>消息号 → 类型 的注册表。解码时必须靠它拿到具体类型。</summary>
+public sealed class MessageRegistry
+{
+    private readonly Dictionary<uint, Type> _byId = new();
+
+    public MessageRegistry Add(uint msgId, Type type)
+    {
+        _byId[msgId] = type;
+        return this;
+    }
+
+    public Type Resolve(uint msgId) => _byId.TryGetValue(msgId, out var t) ? t : null;
+
+    public int Count => _byId.Count;
+
+    /// <summary>注册 M1 的全部消息。</summary>
+    public static MessageRegistry CreateDefault()
+    {
+        var r = new MessageRegistry();
+
+        r.Add(Msg.ReqHeartbeat, typeof(ReqHeartbeat));
+        r.Add(Msg.ResHeartbeat, typeof(ResHeartbeat));
+        r.Add(Msg.ReqAuth, typeof(ReqAuth));
+        r.Add(Msg.ResAuth, typeof(ResAuth));
+        r.Add(Msg.NotifyKick, typeof(NotifyKick));
+
+        r.Add(Msg.ReqPlayerList, typeof(ReqPlayerList));
+        r.Add(Msg.ResPlayerList, typeof(ResPlayerList));
+        r.Add(Msg.ReqSelectPlayer, typeof(ReqSelectPlayer));
+        r.Add(Msg.ResSelectPlayer, typeof(ResSelectPlayer));
+        r.Add(Msg.ReqEnterScene, typeof(ReqEnterScene));
+        r.Add(Msg.ResEnterScene, typeof(ResEnterScene));
+        r.Add(Msg.ResPlayerVitals, typeof(ResPlayerVitals));
+
+        r.Add(Msg.ReqMoveTo, typeof(ReqMoveTo));
+        r.Add(Msg.ResMoveTo, typeof(ResMoveTo));
+        r.Add(Msg.ResSyncStatus, typeof(ResSyncStatus));
+        r.Add(Msg.ResEnterAOI, typeof(ResEnterAOI));
+        r.Add(Msg.ResLeaveAOI, typeof(ResLeaveAOI));
+        r.Add(Msg.ResEntityEnter, typeof(ResEntityEnter));
+        r.Add(Msg.ResEntityLeave, typeof(ResEntityLeave));
+
+        return r;
+    }
+}
+
+/// <summary>
+/// protobuf-net 编解码实现。
+/// <para>
+/// 备注：设计文档里接口签名是 <c>Encode(in FrameHeader, ...)</c>，
+/// 但帧头里的 Length 依赖载荷长度，所以改成由编解码器自己拼头。
+/// </para>
+/// </summary>
+public sealed class ProtobufNetCodec : IMessageCodec
+{
+    private readonly MessageRegistry _registry;
+
+    // 单线程复用缓冲。编码/解码不会嵌套，所以安全。
+    [ThreadStatic] private static MemoryStream _ms;
+
+    public ProtobufNetCodec(MessageRegistry registry)
+    {
+        _registry = registry;
+    }
+
+    public int Encode(uint msgId, ushort seq, Channel channel, IMessage body, Span<byte> dst)
+    {
+        var ms = _ms ??= new MemoryStream(1024);
+        ms.Position = 0;
+        ms.SetLength(0);
+
+        if (body != null)
+            RuntimeTypeModel.Default.Serialize(ms, body);
+
+        int payloadLen = (int)ms.Length;
+        int total = FrameHeader.Size + payloadLen;
+        if (total > dst.Length) return -1;
+
+        var header = new FrameHeader(
+            (uint)total, msgId, seq, FrameHeader.CurrentVersion,
+            (byte)channel, (byte)FrameFlags.None, 0);
+        header.WriteTo(dst);
+
+        if (payloadLen > 0)
+            ms.GetBuffer().AsSpan(0, payloadLen).CopyTo(dst[FrameHeader.Size..]);
+
+        return total;
+    }
+
+    public IMessage Decode(in FrameHeader header, ReadOnlySpan<byte> payload)
+    {
+        var type = _registry.Resolve(header.MsgId);
+        if (type == null) return null;
+
+        if (payload.Length == 0)
+            return (IMessage)Activator.CreateInstance(type);
+
+        var ms = _ms ??= new MemoryStream(1024);
+        ms.Position = 0;
+        ms.SetLength(0);
+#if NET8_0_OR_GREATER
+        ms.Write(payload);
+#else
+        var arr = payload.ToArray();
+        ms.Write(arr, 0, arr.Length);
+#endif
+        ms.Position = 0;
+
+        return (IMessage)RuntimeTypeModel.Default.Deserialize(ms, null, type);
+    }
+}
