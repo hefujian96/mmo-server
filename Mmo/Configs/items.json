@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "items": [
+    { "tid": 5001, "name": "狼皮",     "type": 3, "maxStack": 99 },
+    { "tid": 5002, "name": "狼牙",     "type": 3, "maxStack": 99 },
+    { "tid": 5003, "name": "铜币袋",   "type": 3, "maxStack": 99 },
+    { "tid": 5004, "name": "粗铁剑",   "type": 2, "maxStack": 1, "slot": 1, "attack": 8,  "reqLevel": 1 },
+    { "tid": 5005, "name": "皮甲",     "type": 2, "maxStack": 1, "slot": 2, "defense": 6, "reqLevel": 1 },
+    { "tid": 5006, "name": "木盔",     "type": 2, "maxStack": 1, "slot": 3, "defense": 3, "reqLevel": 1, "hp": 20 },
+    { "tid": 5007, "name": "轻靴",     "type": 2, "maxStack": 1, "slot": 4, "defense": 2, "reqLevel": 1 },
+    { "tid": 5008, "name": "铜戒指",   "type": 2, "maxStack": 1, "slot": 5, "attack": 3,  "reqLevel": 1 },
+    { "tid": 5009, "name": "初级血瓶", "type": 1, "maxStack": 20 }
+  ]
+}

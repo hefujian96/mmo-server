@@ -100,3 +100,20 @@ public interface IClientDownlink
     /// <summary>批量发送：编码一次，多人复用。</summary>
     void Broadcast(IReadOnlyList<long> playerIds, uint msgId, IMessage msg);
 }
+/// <summary>
+/// 资产服务（M3）。Gateway 只依赖这个接口，不依赖 Core 实现。
+/// </summary>
+public interface IAssetService
+{
+    /// <summary>取背包快照（含金币、装备位）。</summary>
+    Messages.ResBackpack GetBackpack(long playerId);
+
+    int Equip(long playerId, long instanceId, string traceId);
+    int Unequip(long playerId, byte slot, string traceId);
+    int Destroy(long playerId, long instanceId, int num, string traceId);
+    int AddItem(long playerId, int tid, int num, string reason, string traceId);
+    int AddCoin(long playerId, long delta, string reason, string traceId);
+
+    /// <summary>装备加成汇总（用于 ResEquip 回包）。</summary>
+    void GetEquipSummary(long playerId, out int attack, out int defense, out int maxHp);
+}

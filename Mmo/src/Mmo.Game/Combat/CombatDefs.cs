@@ -223,6 +223,13 @@ public sealed class CombatConfig
     public int AuraCount => _auras.Count;
     public int MonsterCount => _monsters.Count;
 
+    /// <summary>手动构建索引（单测/内存构造用；从文件加载会自动调用）。</summary>
+    public CombatConfig Build()
+    {
+        Index();
+        return this;
+    }
+
     private void Index()
     {
         foreach (var x in Skills) _skills[x.Id] = x;

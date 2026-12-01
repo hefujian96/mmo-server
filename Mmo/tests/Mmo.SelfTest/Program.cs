@@ -36,6 +36,8 @@ internal static class Program
         TestAuraSystem();
         TestThreatTable();
         TestCombatConfig();
+        TestBackpack();
+        TestPlayerDataAssets();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
@@ -344,13 +346,13 @@ internal static class Program
             },
         };
         // 手写索引（Index 是 private，用 LoadFromFile 太麻烦，这里直接反射不行——改用 Apply 前先设置）
+        cfg.Build();
         var c = new AuraContainer(cfg);
 
         // 没有索引时 Aura() 返回 null，所以这里只验证容器行为
         var def = cfg.Auras[1];   // 叠层型
         // 用反射绕过索引
-        var idx = typeof(CombatConfig).GetMethod("Index", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        idx?.Invoke(cfg, null);
+
 
         var ch1 = c.Apply(def, 100, 0);
         CheckEq("首次施加 1 层", 1, ch1.Stacks);
@@ -411,6 +413,87 @@ internal static class Program
         Check("野狼模板存在", cfg.Monster(3001) != null);
         Check("野狼有掉落表", cfg.Monster(3001).DropTableId > 0);
         Check("掉落表存在", cfg.Drop(cfg.Monster(3001).DropTableId) != null);
+    }
+
+    // ---------------------------------------------------------------- M3 数据
+
+    private static void TestBackpack()
+    {
+        var cfg = new ItemConfig
+        {
+            Items = new[]
+            {
+                new ItemDef { Tid = 1, Name = "材料", MaxStack = 10 },
+                new ItemDef { Tid = 2, Name = "武器", Type = ItemType.Equip, MaxStack = 1, Slot = EquipSlot.Weapon },
+            },
+        }.Build();
+
+        var bag = new Backpack();
+
+        // 堆叠
+        var a = new ItemInstance { Id = 0, Tid = 1, Num = 6 };
+        Check("放入材料", bag.TryAdd(a, cfg, out long id1));
+        Check("实例 id 非 0", id1 != 0);
+
+        var b = new ItemInstance { Id = 0, Tid = 1, Num = 6 };
+        bag.TryAdd(b, cfg, out _);
+        CheckEq("堆叠后总数为 12（上限 10+2 两格）", 12, bag.CountOf(1));
+        CheckEq("占 2 个格子", 2, bag.Count);
+
+        // 消耗
+        Check("扣 4 个", bag.TryConsume(id1, 4, out _));
+        CheckEq("扣后剩 6", 6, bag.CountOf(1) - 2);
+        Check("扣超过持有量失败", !bag.TryConsume(id1, 999, out _));
+        Check("余额不为负", bag.CountOf(1) >= 0);
+
+        // 装备（MaxStack=1 不堆叠）
+        var w = new ItemInstance { Id = 0, Tid = 2, Num = 1 };
+        bag.TryAdd(w, cfg, out _);
+        Check("武器单独占格", bag.CountOf(2) == 1);
+
+        // 容量
+        var small = new Backpack { Capacity = 2 };
+        small.TryAdd(new ItemInstance { Tid = 1, Num = 1 }, cfg, out _);
+        small.TryAdd(new ItemInstance { Tid = 2, Num = 1 }, cfg, out _);
+        Check("满包拒绝", !small.TryAdd(new ItemInstance { Tid = 2, Num = 1 }, cfg, out _));
+    }
+
+    private static void TestPlayerDataAssets()
+    {
+        var cfg = new ItemConfig
+        {
+            Items = new[]
+            {
+                new ItemDef { Tid = 1, Name = "材料", MaxStack = 99 },
+                new ItemDef { Tid = 2, Name = "剑", Type = ItemType.Equip, MaxStack = 1, Slot = EquipSlot.Weapon, Attack = 8, ReqLevel = 1 },
+            },
+        }.Build();
+
+        var pd = new PlayerData { PlayerId = 1, AccountId = 1, Name = "t", Level = 1, Coin = 100 };
+
+        Check("加物品", pd.AddItem(1, 5, cfg, out var inst));
+        CheckEq("背包有一格", 1, pd.Bag.Count);
+
+        Check("加金币", pd.AddCoin(50));
+        CheckEq("金币 150", 150L, pd.Coin);
+        Check("扣成负数被拒", !pd.AddCoin(-999));
+        CheckEq("金币没变", 150L, pd.Coin);
+
+        Check("加装备", pd.AddItem(2, 1, cfg, out var sword));
+        Check("穿上装备", pd.TryEquip(sword.Id, cfg, out int err), $"err={err}");
+        CheckEq("装备栏 1 件", 1, pd.Equip.Count);
+        pd.ApplyEquipStats(cfg);
+        CheckEq("装备加攻击 8", 8, pd.EquipAttack);
+
+        Check("脱下装备", pd.TryUnequip(EquipSlot.Weapon, out _));
+        CheckEq("装备栏清空", 0, pd.Equip.Count);
+        pd.ApplyEquipStats(cfg);
+        CheckEq("攻击归零", 0, pd.EquipAttack);
+
+        // 版本号推进
+        long v = pd.Version;
+        pd.Touch();
+        Check("Touch 推进版本", pd.Version == v + 1);
     }
 
     private static void TestCombatRules()

@@ -38,13 +38,17 @@ public sealed class GatewayService : IClientDownlink
     public SessionManager Sessions => _sessions;
     public int Port => _server.Port;
 
-    public GatewayService(int port, IAuthService auth, IBaseService baseSvc, ISceneService scene)
+    private readonly IAssetService _assets;
+
+    public GatewayService(int port, IAuthService auth, IBaseService baseSvc, ISceneService scene,
+                          IAssetService assets = null)
     {
         _registry = MessageRegistry.CreateDefault();
         _codec = new ProtobufNetCodec(_registry);
         _auth = auth;
         _base = baseSvc;
         _scene = scene;
+        _assets = assets;
 
         _server = new TcpServer(port);
         _server.OnAccepted = OnAccepted;
@@ -143,6 +147,23 @@ public sealed class GatewayService : IClientDownlink
 
             case var _ when msgId == Msg.ReqMoveTo:
                 HandleMoveTo(session, (ReqMoveTo)msg);
+                break;
+
+            // ---- M3：物品 ----
+            case var _ when msgId == Msg.ReqPullBackpack:
+                HandlePullBackpack(session);
+                break;
+
+            case var _ when msgId == Msg.ReqEquip:
+                HandleEquip(session, (ReqEquip)msg);
+                break;
+
+            case var _ when msgId == Msg.ReqUnequip:
+                HandleUnequip(session, (ReqUnequip)msg);
+                break;
+
+            case var _ when msgId == Msg.ReqDestroyItem:
+                HandleDestroyItem(session, (ReqDestroyItem)msg);
                 break;
 
             // ---- M2：战斗 ----
@@ -339,6 +360,62 @@ public sealed class GatewayService : IClientDownlink
                 Log.Error("[gateway] enter scene failed", ex);
                 Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.SystemErr });
             }
+        });
+    }
+
+    // ---------------------------------------------------------------- M3 物品
+
+    private void HandlePullBackpack(Session session)
+    {
+        if (session.State < SessionState.InBase || _assets == null)
+        {
+            Send(session, Msg.ResBackpack, new ResBackpack { Code = ErrorCode.InvalidState });
+            return;
+        }
+
+        Send(session, Msg.ResBackpack, _assets.GetBackpack(session.PlayerId));
+    }
+
+    private void HandleEquip(Session session, ReqEquip req)
+    {
+        if (_assets == null) return;
+
+        string trace = Trace.Next();
+        int code = _assets.Equip(session.PlayerId, req.InstanceId, trace);
+
+        _assets.GetEquipSummary(session.PlayerId, out int atk, out int def, out int mhp);
+        Send(session, Msg.ResEquip, new ResEquip
+        {
+            Code = code,
+            InstanceId = req.InstanceId,
+            Attack = atk,
+            Defense = def,
+            MaxHp = mhp,
+        });
+    }
+
+    private void HandleUnequip(Session session, ReqUnequip req)
+    {
+        if (_assets == null) return;
+
+        string trace = Trace.Next();
+        int code = _assets.Unequip(session.PlayerId, req.Slot, trace);
+
+        Send(session, Msg.ResUnequip, new ResUnequip { Code = code, Slot = req.Slot });
+    }
+
+    private void HandleDestroyItem(Session session, ReqDestroyItem req)
+    {
+        if (_assets == null) return;
+
+        string trace = Trace.Next();
+        int code = _assets.Destroy(session.PlayerId, req.InstanceId, req.Num, trace);
+
+        Send(session, Msg.ResDestroyItem, new ResDestroyItem
+        {
+            Code = code,
+            InstanceId = req.InstanceId,
+            Remain = 0,
         });
     }
 

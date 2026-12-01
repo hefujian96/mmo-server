@@ -70,6 +70,20 @@ public static class SceneCmd
     public const ushort ResDropSpawn = 126;     // 掉落物出现
 }
 
+/// <summary>Item 模块命令号（M3）。</summary>
+public static class ItemCmd
+{
+    public const ushort ReqPullBackpack = 100;
+    public const ushort ResBackpack = 101;
+    public const ushort ReqEquip = 102;
+    public const ushort ResEquip = 103;
+    public const ushort ReqUnequip = 104;
+    public const ushort ResUnequip = 105;
+    public const ushort ReqDestroyItem = 106;
+    public const ushort ResDestroyItem = 107;
+    public const ushort ResItemChanged = 110;
+}
+
 /// <summary>Fight 模块命令号（M2）。</summary>
 public static class FightCmd
 {
@@ -115,6 +129,16 @@ public static class Msg
     public static readonly uint ResPickup = MsgId.Make(Module.Scene, SceneCmd.ResPickup);
     public static readonly uint ResMonsterState = MsgId.Make(Module.Scene, SceneCmd.ResMonsterState);
     public static readonly uint ResDropSpawn = MsgId.Make(Module.Scene, SceneCmd.ResDropSpawn);
+
+    public static readonly uint ReqPullBackpack = MsgId.Make(Module.Item, ItemCmd.ReqPullBackpack);
+    public static readonly uint ResBackpack = MsgId.Make(Module.Item, ItemCmd.ResBackpack);
+    public static readonly uint ReqEquip = MsgId.Make(Module.Item, ItemCmd.ReqEquip);
+    public static readonly uint ResEquip = MsgId.Make(Module.Item, ItemCmd.ResEquip);
+    public static readonly uint ReqUnequip = MsgId.Make(Module.Item, ItemCmd.ReqUnequip);
+    public static readonly uint ResUnequip = MsgId.Make(Module.Item, ItemCmd.ResUnequip);
+    public static readonly uint ReqDestroyItem = MsgId.Make(Module.Item, ItemCmd.ReqDestroyItem);
+    public static readonly uint ResDestroyItem = MsgId.Make(Module.Item, ItemCmd.ResDestroyItem);
+    public static readonly uint ResItemChanged = MsgId.Make(Module.Item, ItemCmd.ResItemChanged);
 
     public static readonly uint ReqCast = MsgId.Make(Module.Fight, FightCmd.ReqCast);
     public static readonly uint ResCast = MsgId.Make(Module.Fight, FightCmd.ResCast);

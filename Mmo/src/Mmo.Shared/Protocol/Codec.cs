@@ -76,6 +76,17 @@ public sealed class MessageRegistry
         r.Add(Msg.ResDeath, typeof(ResDeath));
         r.Add(Msg.ResRevive, typeof(ResRevive));
 
+        // ---- M3 物品 ----
+        r.Add(Msg.ReqPullBackpack, typeof(ReqPullBackpack));
+        r.Add(Msg.ResBackpack, typeof(ResBackpack));
+        r.Add(Msg.ReqEquip, typeof(ReqEquip));
+        r.Add(Msg.ResEquip, typeof(ResEquip));
+        r.Add(Msg.ReqUnequip, typeof(ReqUnequip));
+        r.Add(Msg.ResUnequip, typeof(ResUnequip));
+        r.Add(Msg.ReqDestroyItem, typeof(ReqDestroyItem));
+        r.Add(Msg.ResDestroyItem, typeof(ResDestroyItem));
+        r.Add(Msg.ResItemChanged, typeof(ResItemChanged));
+
         return r;
     }
 }

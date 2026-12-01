@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Mmo.Core.Actor;
 using Mmo.Core.Diagnostics;
 using Mmo.Game.Combat;
+using Mmo.Server.Data;
 using Mmo.Game.Items;
 using Mmo.Server.Core.Auth;
 using Mmo.Server.Core.Base;
@@ -34,6 +35,10 @@ public sealed class Launcher
     private SceneService _sceneService;
     private IPlayerStore _store;
     private BaseService _baseService;
+    private DataService _dataService;
+    private AssetService _assets;
+    private SnapshotService _snapshot;
+    private ItemConfig _itemConfig;
     private TokenService _tokens;
     private AuthService _authService;
     private GatewayService _gateway;
@@ -68,6 +73,28 @@ public sealed class Launcher
         _store = StoreFactory.Create(_cfg.MySql, dataFile);
         _baseService = new BaseService(_store);
 
+        // ---- M3 数据层 ----
+        var itemCfgPath = ItemConfig.FindDefaultFile(baseDir);
+        if (itemCfgPath != null)
+        {
+            _itemConfig = ItemConfig.LoadFromFile(itemCfgPath);
+            if (_itemConfig != null)
+            {
+                ItemConfig.Current = _itemConfig;
+                Log.Info($"[config] 物品表 v{_itemConfig.Version}: {_itemConfig.Count} 项  ← {itemCfgPath}");
+            }
+        }
+        _itemConfig ??= ItemConfig.Empty;
+
+        _dataService = new DataService(_cfg.MySql);
+        _dataService.Start();
+
+        var repo = new PlayerDataRepository(_cfg.MySql, _itemConfig);
+        _assets = new AssetService(repo, _dataService, _itemConfig);
+
+        _snapshot = new SnapshotService(_cfg.MySql, () => _assets.SnapshotAll());
+        _snapshot.Start();
+
         _tokens = new TokenService(Secret);
         _authService = new AuthService(_tokens);
 
@@ -99,7 +126,12 @@ public sealed class Launcher
             _ = Task.Run(() => _baseService.GainExp(pid, exp, level));
 
         _scene.OnPlayerGainItem = (pid, tid, num, instId) =>
-            _ = Task.Run(() => _baseService.AddItem(pid, tid, num, instId));
+            _ = Task.Run(() =>
+            {
+                string trace = Mmo.Shared.Common.Trace.Next();
+                int code = _assets.AddItem(pid, tid, num, "monster_drop", trace);
+                if (code != 0) Log.Warn($"[asset] add item failed player={pid} tid={tid} code={code} trace={trace}");
+            });
 
         _scheduler = new SceneScheduler(_cfg.LooperCount, _cfg.TargetFps);
         _scheduler.Attach(_scene);
@@ -111,7 +143,7 @@ public sealed class Launcher
         _scene.Startup();
 
         // ---- 网关 ----
-        _gateway = new GatewayService(_cfg.GatewayPort, _authService, _baseService, _sceneService);
+        _gateway = new GatewayService(_cfg.GatewayPort, _authService, _baseService, _sceneService, _assets);
         downlinkRef.Target = _gateway;
 
         // ---- HTTP 登录服 ----
@@ -190,6 +222,7 @@ public sealed class Launcher
                      $"looper[{_scheduler.Describe()}]");
             Log.Info($"[stats] {Metrics.Snapshot()}");
             Log.Info($"[stats] {Metrics.SceneSnapshot()}");
+            if (_dataService != null) Log.Info($"[stats] data: {_dataService.Stats}");
         }
     }
 
@@ -201,6 +234,9 @@ public sealed class Launcher
         try { _gateway?.Stop(); } catch { }
         try { _http?.Stop(); } catch { }
         try { _scheduler?.Dispose(); } catch { }
+        try { _snapshot?.Dispose(); } catch { }
+        try { _assets?.Dispose(); } catch (Exception ex) { Log.Error("[shutdown] asset flush failed", ex); }
+        try { _dataService?.Dispose(); } catch (Exception ex) { Log.Error("[shutdown] data flush failed", ex); }
         try { _store?.Flush(); } catch (Exception ex) { Log.Error("[shutdown] flush failed", ex); }
 
         Log.Info("关闭完成。");
