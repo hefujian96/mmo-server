@@ -96,8 +96,8 @@ public sealed class BaseService : IBaseService
 
         // 出生点：地图原点附近随机偏移，避免所有人叠在一点
         int mapId = preferredMapId > 0 ? preferredMapId : p.MapId;
-        float spawnX = (float)(_rng.NextDouble() * 200 - 100);
-        float spawnZ = (float)(_rng.NextDouble() * 200 - 100);
+        float spawnX = (float)(_rng.NextDouble() * 30 - 15);   // 主城原点附近 ±15
+        float spawnZ = (float)(_rng.NextDouble() * 30 - 15);
 
         return Task.FromResult(new SpatialSnapshot
         {
@@ -122,6 +122,23 @@ public sealed class BaseService : IBaseService
     }
 
     /// <summary>下线时把最新位置写回（场景侧调用）。</summary>
+    /// <summary>打怪获得经验（M2：直接写库；M3 换 DataService 批量写）。</summary>
+    public void GainExp(long playerId, long exp, int level)
+    {
+        var p = _store.GetPlayer(playerId);
+        if (p == null) return;
+        long newExp = p.Exp + exp;
+        _store.UpdateProgress(playerId, level, newExp);
+        Log.Debug($"[base] gain exp player={playerId} +{exp} level={level} exp={newExp}");
+    }
+
+    /// <summary>拾取物品（M2：直接写库；M3 换成背包实例）。</summary>
+    public void AddItem(long playerId, int tid, int num, long instanceId)
+    {
+        _store.AddItem(playerId, tid, num);
+        Log.Debug($"[base] add item player={playerId} tid={tid} num={num} inst={instanceId}");
+    }
+
     public void SavePosition(long playerId, int mapId, float x, float z)
         => _store.UpdatePosition(playerId, mapId, x, z);
 }

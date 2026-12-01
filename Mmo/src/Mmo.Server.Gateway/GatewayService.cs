@@ -145,8 +145,20 @@ public sealed class GatewayService : IClientDownlink
                 HandleMoveTo(session, (ReqMoveTo)msg);
                 break;
 
-            default:
-                Log.Debug($"[gateway] unhandled msg 0x{msgId:X8}");
+            // ---- M2：战斗 ----
+            case var _ when msgId == Msg.ReqCast:
+                HandleCast(session, (ReqCast)msg);
+                break;
+
+            case var _ when msgId == Msg.ReqAttack:
+                HandleAttack(session, (ReqAttack)msg);
+                break;
+
+            case var _ when msgId == Msg.ReqPickup:
+                HandlePickup(session, (ReqPickup)msg);
+                break;
+
+            default:                Log.Debug($"[gateway] unhandled msg 0x{msgId:X8}");
                 break;
         }
     }
@@ -330,6 +342,37 @@ public sealed class GatewayService : IClientDownlink
         });
     }
 
+    // ---------------------------------------------------------------- M2 战斗
+
+    private void HandleCast(Session session, ReqCast req)
+    {
+        if (session.State != SessionState.InScene)
+        {
+            Send(session, Msg.ResCast, new ResCast { Code = ErrorCode.InvalidState, SkillId = req.SkillId });
+            return;
+        }
+
+        _scene.Cast(session.PlayerId, req.SkillId, req.TargetWorldId);
+    }
+
+    private void HandleAttack(Session session, ReqAttack req)
+    {
+        if (session.State != SessionState.InScene) return;
+        _scene.Attack(session.PlayerId, req.TargetWorldId);
+    }
+
+    private void HandlePickup(Session session, ReqPickup req)
+    {
+        if (session.State != SessionState.InScene)
+        {
+            Send(session, Msg.ResPickup, new ResPickup { Code = ErrorCode.InvalidState });
+            return;
+        }
+
+        _scene.Pickup(session.PlayerId, req.DropWorldId);
+    }
+
+    // ---------------------------------------------------------------- 收尾
     private void HandleMoveTo(Session session, ReqMoveTo req)
     {
         if (session.State != SessionState.InScene)

@@ -47,6 +47,7 @@ public static class PlayerCmd
     public const ushort ReqEnterScene = 104;
     public const ushort ResEnterScene = 105;
     public const ushort ResPlayerVitals = 106;
+    public const ushort ResExpGain = 107;
 }
 
 /// <summary>Scene 模块命令号。</summary>
@@ -60,6 +61,27 @@ public static class SceneCmd
     public const ushort ResEntityEnter = 108;
     public const ushort ResEntityLeave = 110;
     public const ushort ResEntitySync = 112;
+
+    // ---- M2 ----
+    public const ushort ReqAttack = 120;        // 普攻（无读条）
+    public const ushort ReqPickup = 122;
+    public const ushort ResPickup = 123;
+    public const ushort ResMonsterState = 124;  // 怪物状态同步（5Hz）
+    public const ushort ResDropSpawn = 126;     // 掉落物出现
+}
+
+/// <summary>Fight 模块命令号（M2）。</summary>
+public static class FightCmd
+{
+    public const ushort ReqCast = 100;
+    public const ushort ResCast = 101;
+    public const ushort ResCastStart = 102;     // 读条开始（广播）
+    public const ushort ResCastInterrupt = 103; // 读条被打断（广播）
+    public const ushort ResDamage = 104;        // 伤害数字（广播）
+    public const ushort ResHeal = 105;
+    public const ushort ResAuraChange = 106;    // Buff 增删改
+    public const ushort ResDeath = 108;
+    public const ushort ResRevive = 110;
 }
 
 /// <summary>常用消息号的便捷常量。</summary>
@@ -78,6 +100,7 @@ public static class Msg
     public static readonly uint ReqEnterScene = MsgId.Make(Module.Player, PlayerCmd.ReqEnterScene);
     public static readonly uint ResEnterScene = MsgId.Make(Module.Player, PlayerCmd.ResEnterScene);
     public static readonly uint ResPlayerVitals = MsgId.Make(Module.Player, PlayerCmd.ResPlayerVitals);
+    public static readonly uint ResExpGain = MsgId.Make(Module.Player, PlayerCmd.ResExpGain);
 
     public static readonly uint ReqMoveTo = MsgId.Make(Module.Scene, SceneCmd.ReqMoveTo);
     public static readonly uint ResMoveTo = MsgId.Make(Module.Scene, SceneCmd.ResMoveTo);
@@ -87,4 +110,19 @@ public static class Msg
     public static readonly uint ResEntityEnter = MsgId.Make(Module.Scene, SceneCmd.ResEntityEnter);
     public static readonly uint ResEntityLeave = MsgId.Make(Module.Scene, SceneCmd.ResEntityLeave);
     public static readonly uint ResEntitySync = MsgId.Make(Module.Scene, SceneCmd.ResEntitySync);
+    public static readonly uint ReqAttack = MsgId.Make(Module.Scene, SceneCmd.ReqAttack);
+    public static readonly uint ReqPickup = MsgId.Make(Module.Scene, SceneCmd.ReqPickup);
+    public static readonly uint ResPickup = MsgId.Make(Module.Scene, SceneCmd.ResPickup);
+    public static readonly uint ResMonsterState = MsgId.Make(Module.Scene, SceneCmd.ResMonsterState);
+    public static readonly uint ResDropSpawn = MsgId.Make(Module.Scene, SceneCmd.ResDropSpawn);
+
+    public static readonly uint ReqCast = MsgId.Make(Module.Fight, FightCmd.ReqCast);
+    public static readonly uint ResCast = MsgId.Make(Module.Fight, FightCmd.ResCast);
+    public static readonly uint ResCastStart = MsgId.Make(Module.Fight, FightCmd.ResCastStart);
+    public static readonly uint ResCastInterrupt = MsgId.Make(Module.Fight, FightCmd.ResCastInterrupt);
+    public static readonly uint ResDamage = MsgId.Make(Module.Fight, FightCmd.ResDamage);
+    public static readonly uint ResHeal = MsgId.Make(Module.Fight, FightCmd.ResHeal);
+    public static readonly uint ResAuraChange = MsgId.Make(Module.Fight, FightCmd.ResAuraChange);
+    public static readonly uint ResDeath = MsgId.Make(Module.Fight, FightCmd.ResDeath);
+    public static readonly uint ResRevive = MsgId.Make(Module.Fight, FightCmd.ResRevive);
 }

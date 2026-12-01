@@ -5,41 +5,96 @@ using Mmo.Game.World;
 namespace Mmo.Game.Players;
 
 /// <summary>
-/// 场景内的玩家实体（Cell 侧的空间态）。
-/// 背包/任务/金币等长期数据不在这里——那是 Base 的事。
+/// 玩家的**空间态**（Cell 侧）。
+/// 背包/任务/金币不在这里——那是 Base 的事（Base/Cell 分离）。
 /// </summary>
-public sealed class PlayerEntity
+public sealed class PlayerEntity : ICombatEntity
 {
+    // ---------------- 身份 ----------------
     public long PlayerId;
     public long AccountId;
-    public long WorldId;
-    public string Name;
-    public int Level;
+    public long WorldId { get; set; }
+    public string Name { get; set; }
 
-    /// <summary>重生/重登后 +1，用于让旧定时器自动失效。</summary>
+    /// <summary>重生代数：每次复活 +1，用于让旧定时器失效。</summary>
     public int Generation = 1;
 
+    // ---------------- 空间 ----------------
     public AoiNode Node;
-
-    // ---- 空间态 ----
     public float TargetX;
     public float TargetZ;
     public bool Moving;
-    public float Speed = 12f;
+    public float BaseSpeed = 12f;
     public float Dir;
 
-    // ---- 生存态 ----
-    public int Hp;
-    public int MaxHp;
-    public int Mp;
-    public int MaxMp;
-    public CombatState Combat = CombatState.Idle;
+    // ---------------- 属性 ----------------
+    public int Level { get; set; } = 1;
+    public long Exp;
+    public long ExpNext = 100;
 
-    /// <summary>当前可见的 worldId 集合。用于算 enter/leave 差分。</summary>
+    public int Hp { get; set; }
+    public int MaxHp { get; set; }
+    public int Mp { get; set; }
+    public int MaxMp { get; set; }
+
+    public int Attack { get; set; }
+    public int Defense { get; set; }
+    public float CritChance { get; set; } = 0.05f;
+    public float CritMulti { get; set; } = 2.0f;
+    public float HitChance { get; set; } = CombatSystem.DefaultHitChance;
+
+    // ---------------- 战斗 ----------------
+    public CombatState Combat { get; set; } = CombatState.Idle;
+    public AuraContainer Auras { get; set; }
+    public CastContext Cast;
+
+    /// <summary>普攻/技能的公共冷却结束时间（ms）。</summary>
+    public long GcdEndMs;
+
+    /// <summary>每个技能的冷却结束时间（ms）。</summary>
+    public readonly Dictionary<int, long> Cooldowns = new();
+
+    /// <summary>下一次允许普攻的时间（ms）。</summary>
+    public long NextMeleeMs;
+
+    /// <summary>最后受到伤害的时间（ms），用于脱战判断。</summary>
+    public long LastCombatMs;
+
+    /// <summary>当前选中的目标。</summary>
+    public long TargetWorldId;
+
+    // ---------------- AOI ----------------
     public readonly HashSet<long> ViewSet = new();
 
+    // ================================================================
+    //  ICombatEntity
+    // ================================================================
+
+    public EntityKind Kind => EntityKind.Player;
+    public int Faction => 0;
     public float X => Node.X;
     public float Z => Node.Z;
+    public bool IsAlive => Combat != CombatState.Dead;
 
-    public bool IsAlive => CombatRules.IsAlive(Combat);
+    /// <summary>移速受 Buff 影响。</summary>
+    public float Speed => BaseSpeed * (1f + (Auras?.SpeedModifier() ?? 0f));
+
+    /// <summary>按等级刷新基础属性。</summary>
+    public void RecalcStats()
+    {
+        Attack = 10 + Level * 3;
+        Defense = 2 + Level * 1;
+    }
+}
+
+/// <summary>读条上下文。</summary>
+public sealed class CastContext
+{
+    public int SkillId;
+    public long TargetWorldId;
+    public long StartMs;
+    public long EndMs;
+
+    /// <summary>TimerHeap 句柄（用于打断时取消）。</summary>
+    public long TimerHandle;
 }

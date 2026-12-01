@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Mmo.Core.Actor;
 using Mmo.Core.Diagnostics;
+using Mmo.Game.Combat;
 using Mmo.Game.Items;
 using Mmo.Server.Core.Auth;
 using Mmo.Server.Core.Base;
@@ -71,14 +72,43 @@ public sealed class Launcher
         _authService = new AuthService(_tokens);
 
         // ---- 场景 ----
+        // ---- 战斗配置（M2；文件改了可热更）----
+        var cfgPath = CombatConfig.FindDefaultFile(baseDir) ?? CombatConfig.FindDefaultFile(AppContext.BaseDirectory);
+        if (cfgPath != null)
+        {
+            var cfg = CombatConfig.LoadFromFile(cfgPath);
+            if (cfg != null)
+            {
+                CombatConfig.Current = cfg;
+                Log.Info($"[config] 战斗配置 v{cfg.Version}: 技能{cfg.SkillCount} 效果{cfg.EffectCount} Buff{cfg.AuraCount} 怪物{cfg.MonsterCount}  ← {cfgPath}");
+            }
+        }
+        else
+        {
+            Log.Warn("[config] 没找到 Configs/combat.json，战斗将无法使用");
+        }
+
         var downlinkRef = new DownlinkHolder();
         _scene = new WorldScene(1, mapId: 1, downlink: downlinkRef, lineIndex: 0);
+        _scene.SetConfig(CombatConfig.Current);
         _sceneService = new SceneService(_scene);
         _scene.OnPlayerLeft = (pid, mapId, x, z) => _baseService.SavePosition(pid, mapId, x, z);
+        // ⚠️ 这两个回调是在 looper 线程上触发的，里面绝对不能做 IO。
+        // 查库/写库一律甩到线程池，否则一帧就被 DB 卡住（M3 会换成 DataService 批量写）。
+        _scene.OnPlayerGainExp = (pid, exp, level, levelUp) =>
+            _ = Task.Run(() => _baseService.GainExp(pid, exp, level));
+
+        _scene.OnPlayerGainItem = (pid, tid, num, instId) =>
+            _ = Task.Run(() => _baseService.AddItem(pid, tid, num, instId));
 
         _scheduler = new SceneScheduler(_cfg.LooperCount, _cfg.TargetFps);
         _scheduler.Attach(_scene);
         _scheduler.Start();
+
+        // 刷怪必须在 looper 起来之后（SpawnFromConfig 内部只改场景状态，
+        // 这里通过 Post 一个"空消息"不行，所以直接把刷怪放在挂载后、
+        // 由第一次 Tick 之前的启动阶段完成——见 SceneBase.Startup）
+        _scene.Startup();
 
         // ---- 网关 ----
         _gateway = new GatewayService(_cfg.GatewayPort, _authService, _baseService, _sceneService);

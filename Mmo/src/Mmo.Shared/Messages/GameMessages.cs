@@ -27,6 +27,11 @@ public sealed class EntityView
     [ProtoMember(8)] public int Hp { get; set; }
     [ProtoMember(9)] public int MaxHp { get; set; }
     [ProtoMember(10)] public int Level { get; set; }
+
+    // ---- M2：掉落物用 ----
+    [ProtoMember(11)] public int Tid { get; set; }
+    [ProtoMember(12)] public int Num { get; set; }
+    [ProtoMember(13)] public long OwnerPlayerId { get; set; }
 }
 
 // ============================ Player ============================

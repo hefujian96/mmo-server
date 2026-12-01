@@ -233,6 +233,18 @@ VALUES (@a, '', 1, 1, 0, 100, 100, 50, 50, 0, 1, 0, 0, @t)";
         cmd.ExecuteNonQuery();
     }
 
+    public void UpdateProgress(long playerId, int level, long exp)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE player SET level=@l, exp=@e, updatedAt=@t WHERE id=@id";
+        cmd.Parameters.AddWithValue("@l", level);
+        cmd.Parameters.AddWithValue("@e", exp);
+        cmd.Parameters.AddWithValue("@t", Now());
+        cmd.Parameters.AddWithValue("@id", playerId);
+        cmd.ExecuteNonQuery();
+    }
+
     public bool AddItem(long playerId, int tid, int num)
     {
         if (tid <= 0 || num <= 0) return false;

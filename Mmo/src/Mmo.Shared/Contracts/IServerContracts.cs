@@ -76,6 +76,19 @@ public interface ISceneService
     Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot);
     void LeaveScene(long playerId, LeaveReason reason);
     void MoveTo(long playerId, float x, float z);
+    // ---- M2：战斗 ----
+
+    /// <summary>释放技能（结果由场景直接回包，不走返回值）。</summary>
+    void Cast(long playerId, int skillId, long targetWorldId);
+
+    /// <summary>普通攻击。</summary>
+    void Attack(long playerId, long targetWorldId);
+
+    /// <summary>拾取掉落物。</summary>
+    void Pickup(long playerId, long dropWorldId);
+
+    /// <summary>设置当前目标（只影响服务端 AI 判定）。</summary>
+    void SetTarget(long playerId, long targetWorldId);
 }
 
 /// <summary>场景 → 客户端 的下行通道。由网关实现。</summary>

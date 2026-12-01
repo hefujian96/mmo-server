@@ -26,7 +26,7 @@ public struct TimerEntry
 {
     public long DeadlineFrame;
     public long Handle;
-    public int OwnerId;
+    public long OwnerId;
     public int Generation;
     public TimerKind Kind;
     public int Payload;
@@ -53,7 +53,7 @@ public sealed class TimerHeap
 
     /// <summary>在 currentFrame + delayFrames 之后触发。返回句柄。</summary>
     public long Schedule(long currentFrame, long delayFrames,
-                         int ownerId, int generation,
+                         long ownerId, int generation,
                          TimerKind kind, int payload = 0)
     {
         var entry = new TimerEntry
@@ -92,7 +92,7 @@ public sealed class TimerHeap
     }
 
     /// <summary>实体销毁时调用：把它所有未到期的定时器标为取消。</summary>
-    public void CancelAllOf(int ownerId)
+    public void CancelAllOf(long ownerId)
     {
         foreach (var e in _heap)
             if (e.OwnerId == ownerId) _cancelled.Add(e.Handle);

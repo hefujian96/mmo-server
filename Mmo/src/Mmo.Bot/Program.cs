@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
@@ -13,18 +15,36 @@ using Mmo.Shared.Protocol;
 namespace Mmo.Bot;
 
 /// <summary>
-/// M1 无头客户端：登录 → 选角 → 进场景 → 走动 → 统计收到的消息。
-/// 用法：<c>Mmo.Bot [httpPort] [name] [moveIntervalMs] [seconds]</c>
+/// 无头客户端。
+/// <para>
+/// 用法：<c>Mmo.Bot [httpPort] [name] [intervalMs] [seconds] [radius] [mode]</c>
+/// mode: <c>wander</c>（默认，随机走动）| <c>combat</c>（自动打怪拾取）
+/// </para>
 /// </summary>
 internal static class Program
 {
     private static readonly MessageRegistry Registry = MessageRegistry.CreateDefault();
     private static readonly ProtobufNetCodec Codec = new(Registry);
-
     private static readonly Counters Stats = new();
 
-    /// <summary>等角色列表回来，避免用"账号 id 猜角色 id"。</summary>
     private static TaskCompletionSource<ResPlayerList> _listTcs;
+
+    /// <summary>视野内的实体（由收到包更新，主循环读）。</summary>
+    private static readonly ConcurrentDictionary<long, EntitySnapshot> World = new();
+
+    private static long _selfWorldId;
+    private static float _selfX, _selfZ;
+    private static int _selfHp, _selfMaxHp, _selfMp, _selfMaxMp;
+
+    private sealed class EntitySnapshot
+    {
+        public long WorldId;
+        public byte Kind;
+        public float X, Z;
+        public int Hp, MaxHp;
+        public int Tid, Num;
+        public string Name;
+    }
 
     private sealed class Counters
     {
@@ -36,6 +56,17 @@ internal static class Program
         public long EnterAoi;
         public long Heartbeat;
         public long Errors;
+
+        // M2
+        public long CastOk;
+        public long CastFail;
+        public long DamageDealt;
+        public long DamageTaken;
+        public long Kills;
+        public long Pickups;
+        public long ExpGain;
+        public long LevelUps;
+        public long MonsterState;
     }
 
     private static async Task<int> Main(string[] args)
@@ -44,22 +75,22 @@ internal static class Program
 
         int httpPort = args.Length > 0 ? int.Parse(args[0]) : 8080;
         string name = args.Length > 1 ? args[1] : "bot";
-        int moveIntervalMs = args.Length > 2 ? int.Parse(args[2]) : 500;
+        int intervalMs = args.Length > 2 ? int.Parse(args[2]) : 500;
         int seconds = args.Length > 3 ? int.Parse(args[3]) : 20;
-        int radius = args.Length > 4 ? int.Parse(args[4]) : 120;   // 活动半径，让多个 bot 有机会互相看见
+        int radius = args.Length > 4 ? int.Parse(args[4]) : 120;
+        string mode = args.Length > 5 ? args[5] : "wander";
 
-        Console.WriteLine($"[bot] 登录中 http://127.0.0.1:{httpPort} name={name}");
+        Console.WriteLine($"[bot] 模式={mode} 登录 http://127.0.0.1:{httpPort} name={name}");
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 
         // ---------- 1) HTTP 登录 ----------
-        var loginBody = JsonSerializer.Serialize(new { name });
         var loginResp = await http.PostAsync(
             $"http://127.0.0.1:{httpPort}/login",
-            new StringContent(loginBody, Encoding.UTF8, "application/json")).ConfigureAwait(false);
+            new StringContent(JsonSerializer.Serialize(new { name }), Encoding.UTF8, "application/json"))
+            .ConfigureAwait(false);
 
-        var loginJson = await loginResp.Content.ReadAsStringAsync().ConfigureAwait(false);
-        using var loginDoc = JsonDocument.Parse(loginJson);
+        using var loginDoc = JsonDocument.Parse(await loginResp.Content.ReadAsStringAsync().ConfigureAwait(false));
         long accountId = loginDoc.RootElement.GetProperty("accountId").GetInt64();
         string token = loginDoc.RootElement.GetProperty("token").GetString();
         Console.WriteLine($"[bot] 登录成功 accountId={accountId}");
@@ -69,18 +100,15 @@ internal static class Program
             $"http://127.0.0.1:{httpPort}/enter",
             new StringContent(JsonSerializer.Serialize(new { token }), Encoding.UTF8, "application/json"))
             .ConfigureAwait(false);
-        var enterJson = await enterResp.Content.ReadAsStringAsync().ConfigureAwait(false);
-        using var enterDoc = JsonDocument.Parse(enterJson);
+        using var enterDoc = JsonDocument.Parse(await enterResp.Content.ReadAsStringAsync().ConfigureAwait(false));
         string host = enterDoc.RootElement.GetProperty("host").GetString();
         int port = enterDoc.RootElement.GetProperty("port").GetInt32();
-        Console.WriteLine($"[bot] 网关 {host}:{port}");
 
-        // ---------- 3) TCP 连接 ----------
+        // ---------- 3) TCP ----------
         using var client = new TcpClient();
         await client.ConnectAsync(host, port).ConfigureAwait(false);
         client.NoDelay = true;
         var stream = client.GetStream();
-        Console.WriteLine("[bot] TCP 已连接");
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
         var recvTask = Task.Run(() => ReceiveLoopAsync(stream, cts.Token));
@@ -117,16 +145,14 @@ internal static class Program
         await SendAsync(stream, Msg.ReqEnterScene, new ReqEnterScene { MapId = 1 }).ConfigureAwait(false);
         await Task.Delay(800).ConfigureAwait(false);
 
-        Console.WriteLine("[bot] 已进场景，开始走动");
-
-        // ---------- 7) 走动 + 心跳 ----------
-        var rng = new Random((int)(accountId & 0x7FFFFFFF));
-        var hbTask = Task.Run(async () =>
+        // 心跳
+        _ = Task.Run(async () =>
         {
             while (!cts.IsCancellationRequested)
             {
                 try { await Task.Delay(MmoConst.HeartbeatIntervalMs, cts.Token).ConfigureAwait(false); }
                 catch { break; }
+
                 await SendAsync(stream, Msg.ReqHeartbeat, new ReqHeartbeat
                 {
                     ClientTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
@@ -134,34 +160,161 @@ internal static class Program
             }
         });
 
-        while (!cts.IsCancellationRequested)
+        Console.WriteLine($"[bot] 已进场景，开始{(mode == "combat" ? "自动战斗" : "走动")}");
+
+        if (mode == "combat")
+            await CombatLoopAsync(stream, playerId, intervalMs, radius, cts.Token).ConfigureAwait(false);
+        else
+            await WanderLoopAsync(stream, accountId, intervalMs, radius, cts.Token).ConfigureAwait(false);
+
+        try { cts.Cancel(); } catch { }
+        try { await recvTask.ConfigureAwait(false); } catch { }
+
+        PrintStats(mode);
+        return Stats.Errors > 0 ? 1 : 0;
+    }
+
+    // ---------------------------------------------------------------- 模式
+
+    private static async Task WanderLoopAsync(NetworkStream stream, long accountId, int intervalMs, int radius, CancellationToken ct)
+    {
+        var rng = new Random((int)(accountId & 0x7FFFFFFF));
+
+        while (!ct.IsCancellationRequested)
         {
-            // 在半径内随机取点，保证多个 bot 的活动区域重叠
             float x = (float)(rng.NextDouble() * radius * 2 - radius);
             float z = (float)(rng.NextDouble() * radius * 2 - radius);
 
             await SendAsync(stream, Msg.ReqMoveTo, new ReqMoveTo { X = x, Z = z }).ConfigureAwait(false);
 
-            try { await Task.Delay(moveIntervalMs, cts.Token).ConfigureAwait(false); }
+            try { await Task.Delay(intervalMs, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
         }
-
-        try { cts.Cancel(); } catch { }
-        try { await recvTask.ConfigureAwait(false); } catch { }
-
-        Console.WriteLine("================ Bot 统计 ================");
-        Console.WriteLine($"  收包总数      {Stats.RecvTotal}");
-        Console.WriteLine($"  ResMoveTo     {Stats.MoveTo}   (别人在动)");
-        Console.WriteLine($"  EntityEnter   {Stats.EntityEnter}");
-        Console.WriteLine($"  EntityLeave   {Stats.EntityLeave}");
-        Console.WriteLine($"  AOI 首帧      {Stats.EnterAoi}");
-        Console.WriteLine($"  位置校正      {Stats.SyncStatus}");
-        Console.WriteLine($"  心跳回包      {Stats.Heartbeat}");
-        Console.WriteLine($"  错误          {Stats.Errors}");
-        Console.WriteLine("==========================================");
-
-        return Stats.Errors > 0 ? 1 : 0;
     }
+
+    /// <summary>
+    /// 自动战斗：找最近的怪 → 靠近 → 普攻/技能 → 附近有掉落就捡。
+    /// </summary>
+    private static async Task CombatLoopAsync(NetworkStream stream, long playerId, int intervalMs, int radius, CancellationToken ct)
+    {
+        var rng = new Random((int)(playerId & 0x7FFFFFFF));
+        const int castSkill = 1001;      // 火球术
+        long lastCastMs = 0;
+        long lastAttackMs = 0;
+        long castUntilMs = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                // ① 附近有掉落 → 先捡
+                var drop = NearestEntity(kind: 3, maxDist: 4f);
+                if (drop != null)
+                {
+                    await SendAsync(stream, Msg.ReqPickup, new ReqPickup { DropWorldId = drop.WorldId }).ConfigureAwait(false);
+                    await Task.Delay(200, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                // ② 找最近的活怪
+                var mob = NearestMonster(aliveOnly: true, maxDist: 40f);
+                if (mob == null)
+                {
+                    float wx = (float)(rng.NextDouble() * radius * 2 - radius);
+                    float wz = (float)(rng.NextDouble() * radius * 2 - radius);
+                    await SendAsync(stream, Msg.ReqMoveTo, new ReqMoveTo { X = wx, Z = wz }).ConfigureAwait(false);
+                    await Task.Delay(intervalMs, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                float dist = Dist(_selfX, _selfZ, mob.X, mob.Z);
+
+                // ③ 读条期间不要移动（服务端判定"移动 = 打断读条"）
+                if (now < castUntilMs)
+                {
+                    await Task.Delay(120, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (dist > 2.2f)
+                {
+                    // 直接走到怪身上：服务端到达后会停下，近战判定必然成立
+                    await SendAsync(stream, Msg.ReqMoveTo, new ReqMoveTo { X = mob.X, Z = mob.Z }).ConfigureAwait(false);
+
+                    // 只在 6~24 米之间放远程技能（贴近了放技能会白占 GCD）
+                    if (dist > 6f && dist < 24f && now - lastCastMs > 3000)
+                    {
+                        lastCastMs = now;
+                        castUntilMs = now + 1700;    // 火球读条 1.5s
+                        await SendAsync(stream, Msg.ReqCast, new ReqCast
+                        {
+                            SkillId = castSkill,
+                            TargetWorldId = mob.WorldId,
+                        }).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    if (now - lastAttackMs > 600)
+                    {
+                        lastAttackMs = now;
+                        await SendAsync(stream, Msg.ReqAttack, new ReqAttack { TargetWorldId = mob.WorldId }).ConfigureAwait(false);
+                    }
+                }
+
+                await Task.Delay(200, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                Stats.Errors++;
+                Console.WriteLine($"[bot] combat loop error: {ex.Message}");
+                try { await Task.Delay(500, ct).ConfigureAwait(false); } catch { break; }
+            }
+        }
+    }
+    private static EntitySnapshot NearestMonster(bool aliveOnly, float maxDist)
+    {
+        EntitySnapshot best = null;
+        float bestSq = maxDist * maxDist;
+
+        foreach (var e in World.Values)
+        {
+            if (e.Kind != 2) continue;                 // EntityKind.Monster
+            if (aliveOnly && e.Hp <= 0) continue;
+
+            float d = DistSq(_selfX, _selfZ, e.X, e.Z);
+            if (d < bestSq) { bestSq = d; best = e; }
+        }
+
+        return best;
+    }
+
+    private static EntitySnapshot NearestEntity(byte kind, float maxDist)
+    {
+        EntitySnapshot best = null;
+        float bestSq = maxDist * maxDist;
+
+        foreach (var e in World.Values)
+        {
+            if (e.Kind != kind) continue;
+
+            float d = DistSq(_selfX, _selfZ, e.X, e.Z);
+            if (d < bestSq) { bestSq = d; best = e; }
+        }
+
+        return best;
+    }
+
+    private static float DistSq(float ax, float az, float bx, float bz)
+    {
+        float dx = ax - bx;
+        float dz = az - bz;
+        return dx * dx + dz * dz;
+    }
+
+    private static float Dist(float ax, float az, float bx, float bz) => MathF.Sqrt(DistSq(ax, az, bx, bz));
 
     // ---------------------------------------------------------------- 收发
 
@@ -175,7 +328,8 @@ internal static class Program
             return;
         }
 
-        await stream.WriteAsync(buf.AsMemory(0, n)).ConfigureAwait(false);
+        try { await stream.WriteAsync(buf.AsMemory(0, n)).ConfigureAwait(false); }
+        catch (Exception ex) { Console.WriteLine($"[bot] send error: {ex.Message}"); }
     }
 
     private static async Task ReceiveLoopAsync(NetworkStream stream, CancellationToken ct)
@@ -236,45 +390,185 @@ internal static class Program
         {
             case ResMoveTo m:
                 Stats.MoveTo++;
+                if (m.WorldId == _selfWorldId) { _selfX = m.X; _selfZ = m.Z; }
                 break;
-            case ResEntityEnter _:
+
+            case ResEntityEnter m:
                 Stats.EntityEnter++;
+                if (m.Entity != null) Upsert(m.Entity);
                 break;
-            case ResEntityLeave _:
+
+            case ResEntityLeave m:
                 Stats.EntityLeave++;
+                World.TryRemove(m.WorldId, out _);
                 break;
+
             case ResEnterAOI m:
+            {
                 Stats.EnterAoi++;
-                Console.WriteLine($"[bot] AOI 首帧：视野内 {m.Entities?.Length ?? 0} 个实体");
+                World.Clear();
+                var arr = m.Entities ?? Array.Empty<EntityView>();
+                foreach (var e in arr) Upsert(e);
+                Console.WriteLine($"[bot] AOI 首帧：视野内 {arr.Length} 个实体（怪 {arr.Count(e => e.Kind == 2)} 掉落 {arr.Count(e => e.Kind == 3)}）");
                 break;
-            case ResSyncStatus _:
+            }
+
+            case ResSyncStatus m:
                 Stats.SyncStatus++;
+                _selfX = m.X;
+                _selfZ = m.Z;
                 break;
+
             case ResHeartbeat _:
                 Stats.Heartbeat++;
                 break;
+
             case ResAuth m:
-                Console.WriteLine($"[bot] ResAuth code={m.Code} account={m.AccountId} {m.Message}");
                 if (m.Code != 0) Stats.Errors++;
                 break;
+
             case ResPlayerList m:
                 _listTcs?.TrySetResult(m);
                 break;
+
             case ResSelectPlayer m:
-                Console.WriteLine($"[bot] 选角 code={m.Code} pid={m.Player?.PlayerId} hp={m.Hp}/{m.MaxHp}");
                 if (m.Code != 0) Stats.Errors++;
                 break;
+
             case ResEnterScene m:
-                Console.WriteLine($"[bot] 进场景 code={m.Code} world={m.WorldId} scene={m.SceneId} pos=({m.X:F0},{m.Z:F0})");
+                _selfWorldId = m.WorldId;
+                _selfX = m.X;
+                _selfZ = m.Z;
                 if (m.Code != 0) Stats.Errors++;
                 break;
+
             case ResPlayerVitals m:
-                Console.WriteLine($"[bot] 属性 HP {m.Hp}/{m.MaxHp} MP {m.Mp}/{m.MaxMp}");
+                _selfHp = m.Hp; _selfMaxHp = m.MaxHp;
+                _selfMp = m.Mp; _selfMaxMp = m.MaxMp;
                 break;
+
+            // ---------------- M2 ----------------
+
+            case ResMonsterState m:
+            {
+                Stats.MonsterState++;
+                if (World.TryGetValue(m.WorldId, out var e))
+                {
+                    e.X = m.X; e.Z = m.Z; e.Hp = m.Hp; e.MaxHp = m.MaxHp;
+                }
+                else
+                {
+                    World[m.WorldId] = new EntitySnapshot
+                    {
+                        WorldId = m.WorldId, Kind = 2,
+                        X = m.X, Z = m.Z, Hp = m.Hp, MaxHp = m.MaxHp,
+                    };
+                }
+                break;
+            }
+
+            case ResCast m:
+                if (m.Code == 0) Stats.CastOk++;
+                else { Stats.CastFail++; }
+                break;
+
+            case ResCastStart _:
+                break;
+
+            case ResCastInterrupt _:
+                break;
+
+            case ResDamage m:
+                if (m.AttackerWorldId == _selfWorldId) Stats.DamageDealt += m.Damage;
+                if (m.TargetWorldId == _selfWorldId)
+                {
+                    Stats.DamageTaken += m.Damage;
+                    _selfHp = m.TargetHp;
+                }
+                if (m.TargetWorldId != _selfWorldId && World.TryGetValue(m.TargetWorldId, out var te))
+                {
+                    te.Hp = m.TargetHp;
+                    if (m.TargetHp <= 0) World.TryRemove(m.TargetWorldId, out _);
+                }
+                break;
+
+            case ResHeal m:
+                if (m.TargetWorldId == _selfWorldId) _selfHp = m.TargetHp;
+                break;
+
+            case ResAuraChange _:
+                break;
+
+            case ResDeath m:
+                if (m.KillerWorldId == _selfWorldId) Stats.Kills++;
+                World.TryRemove(m.WorldId, out _);
+
+                if (m.WorldId == _selfWorldId)
+                {
+                    Stats.Errors++;   // Bot 死了算异常（M2 没有复活流程）
+                    Console.WriteLine("[bot] 我死了");
+                }
+                break;
+
+            case ResPickup m:
+                if (m.Code == 0)
+                {
+                    Stats.Pickups++;
+                    Console.WriteLine($"[bot] 拾取 tid={m.Tid} x{m.Num}");
+                }
+                break;
+
+            case ResExpGain m:
+                Stats.ExpGain += m.Exp;
+                if (m.LevelUp) { Stats.LevelUps++; Console.WriteLine($"[bot] 升级！Lv{m.Level}"); }
+                break;
+
             case NotifyKick m:
                 Console.WriteLine($"[bot] 被踢：{m.Message}");
                 Stats.Errors++;
                 break;
         }
+    }
+
+    private static void Upsert(EntityView v)
+    {
+        if (v.Kind == 0 && v.WorldId != 0 && v.PlayerId != 0)
+        {
+            // 自己的实体：记录 worldId（ResEnterScene 也会给，双保险）
+            if (_selfWorldId == 0) _selfWorldId = v.WorldId;
+        }
+
+        World[v.WorldId] = new EntitySnapshot
+        {
+            WorldId = v.WorldId,
+            Kind = v.Kind,
+            X = v.X,
+            Z = v.Z,
+            Hp = v.Hp,
+            MaxHp = v.MaxHp,
+            Tid = v.Tid,
+            Num = v.Num,
+            Name = v.Name,
+        };
+    }
+
+    private static void PrintStats(string mode)
+    {
+        Console.WriteLine("================ Bot 统计 ================");
+        Console.WriteLine($"  模式          {mode}");
+        Console.WriteLine($"  收包总数      {Stats.RecvTotal}");
+        Console.WriteLine($"  ResMoveTo     {Stats.MoveTo}");
+        Console.WriteLine($"  EntityEnter   {Stats.EntityEnter}");
+        Console.WriteLine($"  EntityLeave   {Stats.EntityLeave}");
+        Console.WriteLine($"  AOI 首帧      {Stats.EnterAoi}");
+        Console.WriteLine($"  怪物状态包    {Stats.MonsterState}");
+        Console.WriteLine($"  施法成功/失败 {Stats.CastOk}/{Stats.CastFail}");
+        Console.WriteLine($"  造成伤害      {Stats.DamageDealt}");
+        Console.WriteLine($"  承受伤害      {Stats.DamageTaken}");
+        Console.WriteLine($"  击杀          {Stats.Kills}");
+        Console.WriteLine($"  拾取          {Stats.Pickups}");
+        Console.WriteLine($"  获得经验      {Stats.ExpGain}（升级 {Stats.LevelUps} 次）");
+        Console.WriteLine($"  错误          {Stats.Errors}");
+        Console.WriteLine("==========================================");
     }
 }

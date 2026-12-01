@@ -32,6 +32,10 @@ internal static class Program
         TestAoiCrossCell();
         TestItemId();
         TestCombatRules();
+        TestDamagePipeline();
+        TestAuraSystem();
+        TestThreatTable();
+        TestCombatConfig();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
@@ -278,6 +282,136 @@ internal static class Program
     }
 
     // ---------------------------------------------------------------- 战斗规则
+
+    // ---------------------------------------------------------------- M2 战斗
+
+    private static void TestDamagePipeline()
+    {
+        // 固定随机：第一次 0.9（不暴击），第二次 0.5（命中）
+        var rng = new FixedRandom(0.5f, 0.9f);
+
+        var ctx = new DamageContext
+        {
+            AttackPower = 100f,
+            Defense = 0f,
+            SkillCoef = 1f,
+            CritChance = 0.1f,
+            CritMulti = 2f,
+            HitChance = 1f,
+            DistanceSq = 0f,
+            RangeSq = 100f,
+            TargetAlive = true,
+            Rng = rng,
+        };
+
+        var r = DamagePipeline.Compute(ctx);
+        Check("伤害计算命中", r.Landed, $"outcome={r.Outcome}");
+        CheckEq("无防御时伤害=攻击力", 100, (int)r.Damage);
+
+        // 防御减伤
+        var ctx2 = ctx with { Defense = 200f };   // 200/(200+200) = 50%
+        var r2 = DamagePipeline.Compute(ctx2);
+        CheckEq("防御 200 减伤 50%", 50, (int)r2.Damage);
+
+        // 超出射程
+        var ctx3 = ctx with { DistanceSq = 200f };
+        CheckEq("超射程返回 OutOfRange", DamageOutcome.OutOfRange, DamagePipeline.Compute(ctx3).Outcome);
+
+        // 目标已死
+        var ctx4 = ctx with { TargetAlive = false };
+        CheckEq("目标已死返回 Invalid", DamageOutcome.Invalid, DamagePipeline.Compute(ctx4).Outcome);
+
+        // 命中率 0 → 必 Miss
+        var ctx5 = ctx with { HitChance = 0f };
+        CheckEq("命中率 0 → Miss", DamageOutcome.Miss, DamagePipeline.Compute(ctx5).Outcome);
+
+        // 减伤上限
+        Check("减伤封顶 90%", DamagePipeline.ArmorReduction(999999f) <= 0.9f, DamagePipeline.ArmorReduction(999999f).ToString("F3"));
+
+        // 经验曲线单调
+        Check("经验曲线递增", DamagePipeline.ExpToNext(2) > DamagePipeline.ExpToNext(1));
+    }
+
+    private static void TestAuraSystem()
+    {
+        var cfg = new CombatConfig
+        {
+            Auras = new[]
+            {
+                new AuraDef { Id = 1, Name = "刷新型", Duration = 10, MaxStacks = 1, StackMode = AuraStackMode.Refresh },
+                new AuraDef { Id = 2, Name = "叠层型", Duration = 10, MaxStacks = 3, StackMode = AuraStackMode.Stack },
+                new AuraDef { Id = 3, Name = "眩晕", Duration = 2, IsStun = true },
+            },
+        };
+        // 手写索引（Index 是 private，用 LoadFromFile 太麻烦，这里直接反射不行——改用 Apply 前先设置）
+        var c = new AuraContainer(cfg);
+
+        // 没有索引时 Aura() 返回 null，所以这里只验证容器行为
+        var def = cfg.Auras[1];   // 叠层型
+        // 用反射绕过索引
+        var idx = typeof(CombatConfig).GetMethod("Index", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        idx?.Invoke(cfg, null);
+
+        var ch1 = c.Apply(def, 100, 0);
+        CheckEq("首次施加 1 层", 1, ch1.Stacks);
+        var ch2 = c.Apply(def, 100, 0);
+        CheckEq("再次施加 2 层", 2, ch2.Stacks);
+        c.Apply(def, 100, 0);
+        c.Apply(def, 100, 0);
+        CheckEq("叠层不超过上限 3", 3, c.StacksOf(2));
+
+        // 到期
+        var expired = new System.Collections.Generic.List<AuraChange>();
+        c.Update(20_000, expired, null);
+        CheckEq("到期后移除", 0, c.Count);
+        Check("到期产生通知", expired.Count > 0);
+    }
+
+    private static void TestThreatTable()
+    {
+        var t = new ThreatTable();
+        t.Add(1, 100);
+        t.Add(2, 300);
+        t.Add(3, 200);
+
+        CheckEq("仇恨最高的是 2", 2L, t.SelectTarget(_ => true));
+        CheckEq("血量最高威胁", 300f, t.TopThreat());
+
+        // 嘲讽
+        t.Taunt(1);
+        CheckEq("嘲讽后目标变成 1", 1L, t.SelectTarget(_ => true));
+
+        // 目标死亡后换人
+        CheckEq("2 死了就选 3", 3L, t.SelectTarget(id => id != 2 && id != 1));
+
+        t.Remove(3);
+        CheckEq("移除 3 后只剩 1", 1L, t.SelectTarget(_ => true));
+        t.Clear();
+        CheckEq("清空后无目标", 0L, t.SelectTarget(_ => true));
+    }
+
+    private static void TestCombatConfig()
+    {
+        var path = CombatConfig.FindDefaultFile(System.AppContext.BaseDirectory);
+        if (path == null)
+        {
+            Check("找不到 combat.json（跳过）", true);
+            return;
+        }
+
+        var cfg = CombatConfig.LoadFromFile(path);
+        Check("combat.json 能加载", cfg != null);
+        if (cfg == null) return;
+
+        Check("技能表非空", cfg.SkillCount > 0, $"skills={cfg.SkillCount}");
+        Check("怪物表非空", cfg.MonsterCount > 0, $"monsters={cfg.MonsterCount}");
+        Check("普通攻击存在", cfg.Skill(1) != null);
+        Check("火球术存在", cfg.Skill(1001) != null);
+        Check("火球术有读条", cfg.Skill(1001).CastTime > 0f);
+        Check("野狼模板存在", cfg.Monster(3001) != null);
+        Check("野狼有掉落表", cfg.Monster(3001).DropTableId > 0);
+        Check("掉落表存在", cfg.Drop(cfg.Monster(3001).DropTableId) != null);
+    }
 
     private static void TestCombatRules()
     {

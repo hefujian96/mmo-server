@@ -19,6 +19,15 @@ public static class SceneMsgKind
     public const int PlayerEnter = 1;
     public const int PlayerLeave = 2;
     public const int PlayerMove = 3;
+
+    // ---- M2 ----
+    public const int CastSkill = 4;
+    public const int MeleeAttack = 5;
+    public const int Pickup = 6;
+    public const int SetTarget = 7;
+
+    /// <summary>启动完成：让场景在 looper 线程上做初始化（刷怪）。</summary>
+    public const int Startup = 100;
 }
 
 public sealed class EnterPayload
@@ -33,16 +42,31 @@ public sealed class MovePayload
     public float Z;
 }
 
+public sealed class CastPayload
+{
+    public int SkillId;
+    public long TargetWorldId;
+}
+
+public sealed class TargetPayload
+{
+    public long TargetWorldId;
+}
+
 /// <summary>
 /// 世界场景（Cell 侧）。持有空间态，单线程运行。
 /// <para>
 /// 所有状态只在 Tick/Handle 里改，外部只能 Post。这是整个架构的地基。
 /// </para>
 /// </summary>
-public sealed class WorldScene : SceneActor
+public sealed partial class WorldScene : SceneActor
 {
     private readonly AoiGrid _grid = new();
     private readonly Dictionary<long, PlayerEntity> _players = new();
+
+    /// <summary>worldId → node，O(1) 查找（M1 里是线性扫，已修）。</summary>
+    private readonly Dictionary<long, AoiNode> _nodeIndex = new();
+
     private readonly List<AoiNode> _nodeBuf = new();
     private readonly List<long> _observerBuf = new();
     private readonly List<long> _idBuf = new();
@@ -52,10 +76,14 @@ public sealed class WorldScene : SceneActor
     private readonly int _mapId;
     private long _nextWorldId;
 
-    private long _lastBroadcastFrame = -1;
+    private float _frameDeltaMs = 1000f / MmoConst.TickRate;
 
     /// <summary>玩家离开场景时回调（用于把位置写回 Base）。</summary>
     public Action<long, int, float, float> OnPlayerLeft;
+
+    /// <summary>战斗事件里需要写回 Base 的部分（经验、掉落进背包）。</summary>
+    public Action<long, long, int, int> OnPlayerGainExp;      // playerId, exp, level, levelUp
+    public Action<long, int, int, long> OnPlayerGainItem;    // playerId, tid, num, instanceId
 
     public int MapId => _mapId;
     public int PlayerCount => _players.Count;
@@ -71,7 +99,10 @@ public sealed class WorldScene : SceneActor
         _mapId = mapId;
         _downlink = downlink;
         _nextWorldId = sceneId * 1_000_000 + 1;
+        _rng = new XorShiftRandom((ulong)sceneId * 7919UL + 17UL);
     }
+
+    private readonly IRandom _rng;
 
     // ---------------------------------------------------------------- 邮箱
 
@@ -80,21 +111,54 @@ public sealed class WorldScene : SceneActor
         switch (msg.Kind)
         {
             case SceneMsgKind.PlayerEnter:
-            {
-                var payload = (EnterPayload)msg.Payload;
-                HandleEnter(payload);
+                HandleEnter((EnterPayload)msg.Payload);
                 break;
-            }
+
             case SceneMsgKind.PlayerLeave:
             {
                 var reason = msg.Payload is LeaveReason r ? r : LeaveReason.Logout;
                 HandleLeave(msg.PlayerId, reason);
                 break;
             }
+
             case SceneMsgKind.PlayerMove:
             {
                 var payload = (MovePayload)msg.Payload;
                 HandleMove(msg.PlayerId, payload.X, payload.Z);
+                break;
+            }
+
+            // ---- M2 ----
+            case SceneMsgKind.CastSkill:
+            {
+                var payload = (CastPayload)msg.Payload;
+                HandleCastRequest(msg.PlayerId, payload.SkillId, payload.TargetWorldId);
+                break;
+            }
+
+            case SceneMsgKind.MeleeAttack:
+            {
+                var payload = (TargetPayload)msg.Payload;
+                HandleMeleeRequest(msg.PlayerId, payload.TargetWorldId);
+                break;
+            }
+
+            case SceneMsgKind.Pickup:
+            {
+                var payload = (TargetPayload)msg.Payload;
+                HandlePickup(msg.PlayerId, payload.TargetWorldId);
+                break;
+            }
+
+            case SceneMsgKind.Startup:
+                SpawnFromConfig();
+                break;
+
+            case SceneMsgKind.SetTarget:
+            {
+                var payload = (TargetPayload)msg.Payload;
+                if (_players.TryGetValue(msg.PlayerId, out var p))
+                    p.TargetWorldId = payload.TargetWorldId;
                 break;
             }
         }
@@ -135,34 +199,37 @@ public sealed class WorldScene : SceneActor
             TargetX = snap.X,
             TargetZ = snap.Z,
             Moving = false,
-            Speed = MmoConst.PlayerSpeed,
+            BaseSpeed = MmoConst.PlayerSpeed,
             Combat = CombatState.Idle,
+            Auras = new AuraContainer(Config),
+            ExpNext = DamagePipeline.ExpToNext(snap.Level),
         };
+        p.RecalcStats();
         node.Entity = p;
 
         _players[p.PlayerId] = p;
         _grid.Insert(node);
+        _nodeIndex[node.WorldId] = node;
 
         // 1) 给新玩家：视野内所有实体的全量快照
         var view = new List<EntityView>();
         _grid.Query9(node, _nodeBuf);
         foreach (var n in _nodeBuf)
         {
-            if (n.Kind != EntityKind.Player) continue;
-            var other = (PlayerEntity)n.Entity;
-            view.Add(BuildView(other));
-            p.ViewSet.Add(other.WorldId);
+            if (n.WorldId == p.WorldId) continue;
+            view.Add(BuildView(n));
+            p.ViewSet.Add(n.WorldId);
         }
 
         _downlink.Send(p.PlayerId, Msg.ResEnterAOI, new ResEnterAOI { Entities = view.ToArray() });
 
-        // 2) 给视野内的其他人：新实体进来了
-        var enterView = BuildView(p);
-        GetObservers(p, _observerBuf);
-        for (int i = 0; i < _observerBuf.Count; i++)
-            _downlink.Send(_observerBuf[i], Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
+        // 2) 给视野内的其他玩家：新实体进来了
+        var enterView = BuildView(node);
+        var observers = SnapshotObservers(node);
+        foreach (var pid in observers)
+            _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
 
-        Log.Info($"[{Name}] enter player={p.PlayerId} world={p.WorldId} pos=({p.X:F1},{p.Z:F1}) observers={_observerBuf.Count} selfView={view.Count} total={_players.Count}");
+        Log.Info($"[{Name}] enter player={p.PlayerId} world={p.WorldId} pos=({p.X:F1},{p.Z:F1}) observers={observers.Count} selfView={view.Count} total={_players.Count}");
 
         payload.Tcs?.TrySetResult(new EnterSceneResult
         {
@@ -182,6 +249,8 @@ public sealed class WorldScene : SceneActor
 
         if (!CombatRules.CanMove(p.Combat))
         {
+            // 读条中移动 = 打断
+            if (p.Combat == CombatState.Casting) InterruptCast(p, CastInterruptReason.Moved);
             Metrics.MoveReject();
             return;
         }
@@ -210,15 +279,16 @@ public sealed class WorldScene : SceneActor
     {
         if (notify)
         {
-            GetObservers(p, _observerBuf);
             var leave = new ResEntityLeave { WorldId = p.WorldId };
-            for (int i = 0; i < _observerBuf.Count; i++)
-                _downlink.Send(_observerBuf[i], Msg.ResEntityLeave, leave);
+            foreach (var pid in SnapshotObservers(p.Node))
+                _downlink.Send(pid, Msg.ResEntityLeave, leave);
         }
 
         _grid.Remove(p.Node);
+        _nodeIndex.Remove(p.WorldId);
         _players.Remove(p.PlayerId);
         p.ViewSet.Clear();
+        p.Auras?.Clear();
 
         OnPlayerLeft?.Invoke(p.PlayerId, _mapId, p.X, p.Z);
 
@@ -231,7 +301,7 @@ public sealed class WorldScene : SceneActor
     {
         Frame++;
 
-        // 1) 定时器（M1 还没用上，但链路要通）
+        // 1) 定时器（读条结束等）
         _timers.Collect(Frame, _dueBuf);
         for (int i = 0; i < _dueBuf.Count; i++)
         {
@@ -240,7 +310,7 @@ public sealed class WorldScene : SceneActor
                 HandleTimer(owner, t);
         }
 
-        // 2) 推进移动
+        // 2) 推进玩家移动
         bool anyMoved = false;
         foreach (var p in _players.Values)
         {
@@ -249,7 +319,10 @@ public sealed class WorldScene : SceneActor
             if (p.Moving) anyMoved = true;
         }
 
-        // 3) 位置广播（10Hz，即每 2 个逻辑帧）
+        // 3) 战斗/怪物/掉落（M2）
+        CombatTick(nowMs, ref anyMoved);
+
+        // 4) 位置广播（10Hz）
         if (anyMoved && Frame % MmoConst.BroadcastEveryNTick == 0)
             BroadcastPositions();
     }
@@ -263,10 +336,12 @@ public sealed class WorldScene : SceneActor
             case TimerKind.MoveStop:
                 p.Moving = false;
                 break;
+
+            case TimerKind.CastEnd:
+                CompleteCast(p, (int)t.Payload);
+                break;
         }
     }
-
-    private float _frameDeltaMs = 1000f / MmoConst.TickRate;
 
     private void StepMove(PlayerEntity p, long nowMs)
     {
@@ -277,9 +352,7 @@ public sealed class WorldScene : SceneActor
 
         if (distSq <= step * step)
         {
-            int oldCx = p.Node.CellX, oldCz = p.Node.CellZ;
-            var before = SnapshotObservers(p);
-
+            var before = SnapshotObservers(p.Node);
             bool crossed = _grid.Move(p.Node, p.TargetX, p.TargetZ);
             p.Moving = false;
             p.Dir = MathF.Atan2(dx, dz);
@@ -298,24 +371,14 @@ public sealed class WorldScene : SceneActor
             return;
         }
 
-        float nx = p.X + dx / MathF.Sqrt(distSq) * step;
-        float nz = p.Z + dz / MathF.Sqrt(distSq) * step;
+        float inv = 1f / MathF.Sqrt(distSq);
+        float nx = p.X + dx * inv * step;
+        float nz = p.Z + dz * inv * step;
         p.Dir = MathF.Atan2(dx, dz);
 
-        int oldCx2 = p.Node.CellX, oldCz2 = p.Node.CellZ;
-        var before2 = SnapshotObservers(p);
-
+        var before2 = SnapshotObservers(p.Node);
         bool crossed2 = _grid.Move(p.Node, nx, nz);
         if (crossed2) OnCellChanged(p, before2);
-    }
-
-    /// <summary>记录移动前的观察者集合，用于跨格后做双向差分。</summary>
-    private HashSet<long> SnapshotObservers(PlayerEntity p)
-    {
-        var set = new HashSet<long>();
-        GetObservers(p, _observerBuf);
-        for (int i = 0; i < _observerBuf.Count; i++) set.Add(_observerBuf[i]);
-        return set;
     }
 
     private void OnCellChanged(PlayerEntity p, HashSet<long> beforeObservers)
@@ -326,61 +389,41 @@ public sealed class WorldScene : SceneActor
         var newViewIds = new List<long>();
         _grid.Query9(p.Node, _nodeBuf);
         foreach (var n in _nodeBuf)
-            if (n.Kind == EntityKind.Player) newViewIds.Add(n.WorldId);
+            if (n.WorldId != p.WorldId) newViewIds.Add(n.WorldId);
 
         var newViewSet = new HashSet<long>(newViewIds);
 
-        // 离开视野的
         _idBuf.Clear();
         foreach (var wid in p.ViewSet)
             if (!newViewSet.Contains(wid)) _idBuf.Add(wid);
 
         if (_idBuf.Count > 0)
-        {
-            var leave = new ResLeaveAOI { WorldIds = _idBuf.ToArray() };
-            _downlink.Send(p.PlayerId, Msg.ResLeaveAOI, leave);
-        }
+            _downlink.Send(p.PlayerId, Msg.ResLeaveAOI, new ResLeaveAOI { WorldIds = _idBuf.ToArray() });
 
-        // 进入视野的
         for (int i = 0; i < newViewIds.Count; i++)
         {
             long wid = newViewIds[i];
             if (p.ViewSet.Contains(wid)) continue;
 
-            var node = FindNode(wid);
-            if (node == null) continue;
-
-            _downlink.Send(p.PlayerId, Msg.ResEntityEnter, new ResEntityEnter
-            {
-                Entity = BuildView((PlayerEntity)node.Entity),
-            });
+            if (!_nodeIndex.TryGetValue(wid, out var node)) continue;
+            _downlink.Send(p.PlayerId, Msg.ResEntityEnter, new ResEntityEnter { Entity = BuildView(node) });
         }
 
         p.ViewSet.Clear();
         foreach (var wid in newViewIds) p.ViewSet.Add(wid);
 
         // ---------- B. 别人看我的变化 ----------
-        var afterObservers = SnapshotObservers(p);
-
-        // 之前能看到我、现在看不到 → 发 leave
+        var afterObservers = SnapshotObservers(p.Node);
         var leaveView = new ResEntityLeave { WorldId = p.WorldId };
+        var enterView = BuildView(p.Node);
+
         foreach (var pid in beforeObservers)
             if (!afterObservers.Contains(pid))
                 _downlink.Send(pid, Msg.ResEntityLeave, leaveView);
 
-        // 之前看不到、现在能看到 → 发 enter
-        var enterView = BuildView(p);
         foreach (var pid in afterObservers)
             if (!beforeObservers.Contains(pid))
                 _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
-    }
-
-    private AoiNode FindNode(long worldId)
-    {
-        // 视野很小（通常 < 50），线性找足够
-        foreach (var n in _nodeBuf)
-            if (n.WorldId == worldId) return n;
-        return null;
     }
 
     private void BroadcastPositions()
@@ -389,10 +432,12 @@ public sealed class WorldScene : SceneActor
         {
             if (!p.Moving) continue;
 
-            GetObservers(p, _observerBuf);
-            if (_observerBuf.Count == 0) continue;
+            var recipients = ToList(SnapshotObservers(p.Node));
 
-            _downlink.Broadcast(_observerBuf, Msg.ResMoveTo, new ResMoveTo
+            // 自己也收一份：客户端拿它做位置校正（否则永远不知道自己在哪）
+            if (!recipients.Contains(p.PlayerId)) recipients.Add(p.PlayerId);
+
+            _downlink.Broadcast(recipients, Msg.ResMoveTo, new ResMoveTo
             {
                 WorldId = p.WorldId,
                 X = p.X,
@@ -403,39 +448,92 @@ public sealed class WorldScene : SceneActor
 
     // ---------------------------------------------------------------- 工具
 
-    /// <summary>能看到 p 的其他玩家（3×3 格内，不含自己）。</summary>
-    private void GetObservers(PlayerEntity p, List<long> result)
+    /// <summary>能看到某个 node 的玩家（3×3 格内，排除自己）。</summary>
+    private HashSet<long> SnapshotObservers(AoiNode node)
     {
-        result.Clear();
-        _grid.Query9(p.Node, _nodeBuf0);
+        var set = new HashSet<long>();
+        _grid.Query9(node, _nodeBuf0);
         for (int i = 0; i < _nodeBuf0.Count; i++)
         {
             var n = _nodeBuf0[i];
             if (n.Kind != EntityKind.Player) continue;
-            result.Add(((PlayerEntity)n.Entity).PlayerId);
+            if (n.WorldId == node.WorldId) continue;
+            set.Add(((PlayerEntity)n.Entity).PlayerId);
         }
+        return set;
     }
 
     private readonly List<AoiNode> _nodeBuf0 = new();
+    private readonly List<long> _pidBuf = new();
 
-    private static EntityView BuildView(PlayerEntity p) => new()
+    private List<long> ToList(HashSet<long> set)
     {
-        WorldId = p.WorldId,
-        PlayerId = p.PlayerId,
-        Name = p.Name,
-        Kind = (byte)EntityKind.Player,
-        X = p.X,
-        Z = p.Z,
-        Dir = p.Dir,
-        Hp = p.Hp,
-        MaxHp = p.MaxHp,
-        Level = p.Level,
-    };
+        _pidBuf.Clear();
+        foreach (var v in set) _pidBuf.Add(v);
+        return _pidBuf;
+    }
+
+    /// <summary>按节点类型构建 AOI 视图。</summary>
+    private EntityView BuildView(AoiNode n)
+    {
+        switch (n.Kind)
+        {
+            case EntityKind.Monster:
+            {
+                var m = (MonsterEntity)n.Entity;
+                return new EntityView
+                {
+                    WorldId = m.WorldId,
+                    PlayerId = 0,
+                    Name = m.Name,
+                    Kind = (byte)EntityKind.Monster,
+                    X = m.X,
+                    Z = m.Z,
+                    Dir = m.Dir,
+                    Hp = m.Hp,
+                    MaxHp = m.MaxHp,
+                    Level = m.Level,
+                };
+            }
+            case EntityKind.Drop:
+            {
+                var d = (DropEntity)n.Entity;
+                return new EntityView
+                {
+                    WorldId = d.WorldId,
+                    Kind = (byte)EntityKind.Drop,
+                    X = d.X,
+                    Z = d.Z,
+                    Tid = d.Tid,
+                    Num = d.Num,
+                    OwnerPlayerId = d.OwnerPlayerId,
+                };
+            }
+            default:
+            {
+                var p = (PlayerEntity)n.Entity;
+                return new EntityView
+                {
+                    WorldId = p.WorldId,
+                    PlayerId = p.PlayerId,
+                    Name = p.Name,
+                    Kind = (byte)EntityKind.Player,
+                    X = p.X,
+                    Z = p.Z,
+                    Dir = p.Dir,
+                    Hp = p.Hp,
+                    MaxHp = p.MaxHp,
+                    Level = p.Level,
+                };
+            }
+        }
+    }
 
     public override void OnClosed()
     {
         _grid.Clear();
         _players.Clear();
+        _nodeIndex.Clear();
     }
 
     /// <summary>诊断用：当前在线玩家数。</summary>

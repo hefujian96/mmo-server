@@ -265,6 +265,16 @@ public sealed class FilePlayerStore : IPlayerStore
     }
 
     /// <summary>把物品加进背包（M1 只做内存 + 标记脏）。</summary>
+    public void UpdateProgress(long playerId, int level, long exp)
+    {
+        if (_data.Players.TryGetValue(playerId, out var p))
+        {
+            p.Level = level;
+            p.Exp = exp;
+            p.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        }
+    }
+
     public bool AddItem(long playerId, int tid, int num)
     {
         if (tid <= 0 || num <= 0) return false;

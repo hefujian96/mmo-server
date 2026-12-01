@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Threading.Tasks;
 using Mmo.Core.Actor;
 using Mmo.Core.Diagnostics;
@@ -9,8 +8,10 @@ using Mmo.Shared.Contracts;
 namespace Mmo.Server.Scene;
 
 /// <summary>
-/// 场景服务门面。M1 是同进程直调；M4 换成 RPC 后接口不变。
+/// 场景服务门面。M2 仍是同进程直调；M4 换成 RPC 后接口不变。
+/// <para>
 /// 所有世界状态操作都通过 <see cref="SceneActor.Post"/> 投递，绝不直接改。
+/// </para>
 /// </summary>
 public sealed class SceneService : ISceneService
 {
@@ -18,10 +19,7 @@ public sealed class SceneService : ISceneService
 
     private readonly WorldScene _scene;
 
-    public SceneService(WorldScene scene)
-    {
-        _scene = scene;
-    }
+    public SceneService(WorldScene scene) => _scene = scene;
 
     public WorldScene Scene => _scene;
 
@@ -39,25 +37,41 @@ public sealed class SceneService : ISceneService
     }
 
     public void LeaveScene(long playerId, LeaveReason reason)
-    {
-        _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason));
-    }
+        => _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason));
 
     public void MoveTo(long playerId, float x, float z)
-    {
-        _scene.Post(new SceneMessage(
-            SceneMsgKind.PlayerMove,
-            playerId,
-            new MovePayload { X = x, Z = z }));
-    }
+        => _scene.Post(new SceneMessage(SceneMsgKind.PlayerMove, playerId, new MovePayload { X = x, Z = z }));
+
+    // ---- M2：战斗 ----
+
+    public void Cast(long playerId, int skillId, long targetWorldId)
+        => _scene.Post(new SceneMessage(SceneMsgKind.CastSkill, playerId,
+            new CastPayload { SkillId = skillId, TargetWorldId = targetWorldId }));
+
+    public void Attack(long playerId, long targetWorldId)
+        => _scene.Post(new SceneMessage(SceneMsgKind.MeleeAttack, playerId,
+            new TargetPayload { TargetWorldId = targetWorldId }));
+
+    public void Pickup(long playerId, long dropWorldId)
+        => _scene.Post(new SceneMessage(SceneMsgKind.Pickup, playerId,
+            new TargetPayload { TargetWorldId = dropWorldId }));
+
+    public void SetTarget(long playerId, long targetWorldId)
+        => _scene.Post(new SceneMessage(SceneMsgKind.SetTarget, playerId,
+            new TargetPayload { TargetWorldId = targetWorldId }));
 
     public int OnlinePlayers => _scene.OnlinePlayers;
 
     private static async Task<T> WithTimeout<T>(Task<T> task, int timeoutMs, T fallback)
     {
-        var completed = await Task.WhenAny(task, Task.Delay(timeoutMs)).ConfigureAwait(false);
+        // 用可取消的定时器，避免每次进场景都留下一个 5 秒的空定时器
+        using var cts = new System.Threading.CancellationTokenSource(timeoutMs);
+        var delay = Task.Delay(System.Threading.Timeout.Infinite, cts.Token);
+
+        var completed = await Task.WhenAny(task, delay).ConfigureAwait(false);
         if (completed == task)
         {
+            cts.Cancel();
             try { return await task.ConfigureAwait(false); }
             catch (Exception ex)
             {

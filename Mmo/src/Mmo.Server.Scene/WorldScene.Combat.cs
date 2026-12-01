@@ -1,0 +1,1172 @@
+using System;
+using System.Collections.Generic;
+using Mmo.Core.Actor;
+using Mmo.Core.Diagnostics;
+using Mmo.Core.Timing;
+using Mmo.Game.Combat;
+using Mmo.Game.Items;
+using Mmo.Game.Players;
+using Mmo.Game.World;
+using Mmo.Shared.Common;
+using Mmo.Shared.Messages;
+using Mmo.Shared.Protocol;
+
+namespace Mmo.Server.Scene;
+
+/// <summary>
+/// 战斗/怪物/掉落部分（M2）。
+/// <para>
+/// 和移动一样：**只在 looper 线程上跑**，无锁。
+/// </para>
+/// </summary>
+public sealed partial class WorldScene
+{
+    private static readonly CombatConfig FallbackConfig = CombatConfig.Empty;
+
+    /// <summary>战斗配置（可从外部替换做热更）。</summary>
+    private CombatConfig _config;
+    public CombatConfig Config => _config ?? FallbackConfig;
+    public void SetConfig(CombatConfig cfg) => _config = cfg ?? FallbackConfig;
+
+    // ---------------- 怪物 ----------------
+    private readonly Dictionary<long, MonsterEntity> _monsters = new();
+    private readonly List<MonsterEntity> _monsterList = new();
+    private readonly List<MonsterEntity> _respawnBuf = new();
+
+    // ---------------- 掉落 ----------------
+    private readonly Dictionary<long, DropEntity> _drops = new();
+
+    // ---------------- 复用缓冲（避免每帧分配）----------------
+    private readonly List<CombatEvent> _events = new();
+    private readonly List<ICombatEntity> _aoeTargets = new();
+    private readonly List<AuraChange> _auraExpired = new();
+    private readonly List<long> _broadcastIds = new();
+
+    /// <summary>由外部在调度器启动后调用；内部只是投递，真正的刷怪在 looper 线程上。</summary>
+    public void Startup() => Post(new SceneMessage(SceneMsgKind.Startup, 0));
+
+    public int MonsterCount => _monsters.Count;
+    public int DropCount => _drops.Count;
+
+    // ================================================================
+    //  刷怪
+    // ================================================================
+
+    /// <summary>按配置里的 spawn 点铺怪。启动时调用一次。</summary>
+    public void SpawnFromConfig()
+    {
+        var cfg = Config;
+        if (cfg?.Spawns == null) return;
+
+        for (int i = 0; i < cfg.Spawns.Length; i++)
+        {
+            var sp = cfg.Spawns[i];
+            if (sp.MapId != _mapId) continue;
+
+            var tpl = cfg.Monster(sp.TemplateId);
+            _respawnSecs[i] = sp.RespawnSec;
+            if (tpl == null)
+            {
+                Log.Warn($"[{Name}] spawn 引用了不存在的怪物模板 {sp.TemplateId}");
+                continue;
+            }
+
+            for (int k = 0; k < Math.Max(1, sp.MaxCount); k++)
+                SpawnMonster(tpl, sp, i);
+        }
+
+        Log.Info($"[{Name}] 刷出 {_monsters.Count} 只怪（{cfg.Spawns.Length} 个刷新点配置）");
+    }
+
+    private MonsterEntity SpawnMonster(MonsterTemplate tpl, MonsterSpawn sp, int spawnIndex)
+    {
+        float angle = _rng.NextFloat() * MathF.PI * 2f;
+        float r = _rng.NextFloat() * sp.Radius;
+
+        var node = new AoiNode
+        {
+            WorldId = _nextWorldId++,
+            Kind = EntityKind.Monster,
+            X = sp.X + MathF.Cos(angle) * r,
+            Z = sp.Z + MathF.Sin(angle) * r,
+        };
+
+        var m = new MonsterEntity
+        {
+            WorldId = node.WorldId,
+            TemplateId = tpl.Id,
+            Node = node,
+            SpawnPointIndex = spawnIndex,
+            SpawnX = sp.X,
+            SpawnZ = sp.Z,
+            MoveTargetX = node.X,
+            MoveTargetZ = node.Z,
+        };
+        m.Init(tpl, tpl.MaxHp);
+        node.Entity = m;
+
+        _monsters[m.WorldId] = m;
+        _monsterList.Add(m);
+        _grid.Insert(node);
+        _nodeIndex[node.WorldId] = node;
+
+        return m;
+    }
+
+    // ================================================================
+    //  每帧战斗推进
+    // ================================================================
+
+    private void CombatTick(long nowMs, ref bool anyMoved)
+    {
+        UpdateAuras(nowMs);
+        UpdateMonsters(nowMs, ref anyMoved);
+        UpdateDrops(nowMs);
+
+        // 怪物状态同步 5Hz（20 / 4）
+        if (Frame % 4 == 0) BroadcastMonsterStates();
+    }
+
+    // ---------------------------------------------------------------- Buff
+
+    private void UpdateAuras(long nowMs)
+    {
+        foreach (var p in _players.Values)
+        {
+            if (p.Auras == null || p.Auras.Count == 0) continue;
+
+            _auraExpired.Clear();
+            p.Auras.Update(nowMs, _auraExpired, OnAuraTick);
+
+            for (int i = 0; i < _auraExpired.Count; i++)
+            {
+                var ch = _auraExpired[i];
+                SendToAll(p, Msg.ResAuraChange, new ResAuraChange
+                {
+                    WorldId = p.WorldId,
+                    AuraId = ch.AuraId,
+                    Removed = true,
+                });
+            }
+
+            CombatSystem.RefreshState(p);
+        }
+
+        for (int i = 0; i < _monsterList.Count; i++)
+        {
+            var m = _monsterList[i];
+            if (!m.IsAlive || m.Auras == null || m.Auras.Count == 0) continue;
+
+            _auraExpired.Clear();
+            m.Auras.Update(nowMs, _auraExpired, OnAuraTick);
+            CombatSystem.RefreshState(m);
+        }
+    }
+
+    /// <summary>DoT / HoT 结算。</summary>
+    private void OnAuraTick(AuraDef def, Aura aura)
+    {
+        var effect = Config?.Effect(def.TickEffectId);
+        if (effect == null) return;
+
+        var owner = FindEntity(aura.CasterWorldId);
+        var victim = FindEntityByAuraOwner(aura, def);
+        if (victim == null) return;
+
+        _events.Clear();
+        if (effect.Type == EffectType.Damage)
+        {
+            CombatSystem.ApplyDamage(owner ?? victim, victim, null, effect, _rng, _events, skipRangeCheck: true);
+        }
+        else if (effect.Type == EffectType.Heal)
+        {
+            CombatSystem.ApplyHeal(owner ?? victim, victim, effect, _events);
+        }
+
+        BroadcastEvents(_events);
+        CheckDeaths(_events);
+    }
+
+    /// <summary>因为 Aura 回调只给了 def/aura，需要知道挂在谁身上。</summary>
+    private ICombatEntity FindEntityByAuraOwner(Aura aura, AuraDef def)
+    {
+        // Aura 对象本身不带宿主引用，这里用"谁的容器里有这个对象"反查。
+        // 数量少（单体 Buff），线性扫描可接受。
+        foreach (var p in _players.Values)
+            if (ContainsAura(p.Auras, aura)) return p;
+
+        for (int i = 0; i < _monsterList.Count; i++)
+            if (ContainsAura(_monsterList[i].Auras, aura)) return _monsterList[i];
+
+        return null;
+    }
+
+    private static bool ContainsAura(AuraContainer c, Aura aura)
+    {
+        if (c == null) return false;
+        var all = c.All;
+        for (int i = 0; i < all.Count; i++)
+            if (ReferenceEquals(all[i], aura)) return true;
+        return false;
+    }
+
+    // ---------------------------------------------------------------- 怪物 AI
+
+    private void UpdateMonsters(long nowMs, ref bool anyMoved)
+    {
+        if (_monsterList.Count == 0) return;
+
+        // 分帧：每帧只跑 1/4 的怪，峰值降 4 倍，反应慢 0~200ms（可接受）
+        int batch = (int)(Frame % 4);
+
+        for (int i = 0; i < _monsterList.Count; i++)
+        {
+            var m = _monsterList[i];
+
+            // 死亡等待重生
+            if (!m.IsAlive)
+            {
+                if (m.RespawnAtMs > 0 && m.RespawnAtMs <= nowMs) RespawnMonster(m);
+                continue;
+            }
+
+            if ((m.WorldId & 3) != batch) continue;
+
+            StepMonsterAi(m, nowMs, ref anyMoved);
+        }
+    }
+
+    private void StepMonsterAi(MonsterEntity m, long nowMs, ref bool anyMoved)
+    {
+        var tpl = m.Template;
+        if (tpl == null) return;
+
+        switch (m.Ai)
+        {
+            case AiState.Idle:
+            {
+                // 找最近的敌对目标
+                var target = FindNearestPlayer(m, tpl.AggroRange);
+                if (target != null)
+                {
+                    m.TargetWorldId = target.WorldId;
+                    m.Ai = AiState.Chase;
+                    m.LastCombatMs = nowMs;
+                }
+                break;
+            }
+
+            case AiState.Chase:
+            {
+                var target = FindPlayerByWorldId(m.TargetWorldId);
+                if (target == null || !target.IsAlive || TooFarFromSpawn(m, tpl))
+                {
+                    m.Ai = AiState.Return;
+                    m.TargetWorldId = 0;
+                    break;
+                }
+
+                float distSq = MonsterEntity.DistanceSq(m.X, m.Z, target.X, target.Z);
+                if (distSq <= tpl.AttackRange * tpl.AttackRange)
+                {
+                    m.Ai = AiState.Attack;
+                    break;
+                }
+
+                // 追：朝目标走一小步
+                MoveMonsterToward(m, target.X, target.Z, tpl.Speed, nowMs, ref anyMoved);
+                break;
+            }
+
+            case AiState.Attack:
+            {
+                var target = FindPlayerByWorldId(m.TargetWorldId);
+                if (target == null || !target.IsAlive || TooFarFromSpawn(m, tpl))
+                {
+                    m.Ai = AiState.Return;
+                    m.TargetWorldId = 0;
+                    break;
+                }
+
+                float distSq = MonsterEntity.DistanceSq(m.X, m.Z, target.X, target.Z);
+                if (distSq > tpl.AttackRange * tpl.AttackRange * 1.44f)   // 1.2^2，留迟滞
+                {
+                    m.Ai = AiState.Chase;
+                    break;
+                }
+
+                if (nowMs >= m.NextAttackMs)
+                {
+                    m.NextAttackMs = nowMs + (long)(tpl.AttackInterval * 1000f);
+                    MonsterAttackPlayer(m, target);
+                }
+                break;
+            }
+
+            case AiState.Return:
+            {
+                float distSq = MonsterEntity.DistanceSq(m.X, m.Z, m.SpawnX, m.SpawnZ);
+                if (distSq <= 1f)
+                {
+                    m.Ai = AiState.Idle;
+                    m.Hp = m.MaxHp;
+                    m.MoveTargetX = m.X;
+                    m.MoveTargetZ = m.Z;
+                    m.Threat.Clear();
+                    break;
+                }
+
+                MoveMonsterToward(m, m.SpawnX, m.SpawnZ, tpl.Speed * 1.5f, nowMs, ref anyMoved);
+                break;
+            }
+        }
+    }
+
+    private bool TooFarFromSpawn(MonsterEntity m, MonsterTemplate tpl)
+    {
+        return MonsterEntity.DistanceSq(m.X, m.Z, m.SpawnX, m.SpawnZ) > tpl.LeashRange * tpl.LeashRange;
+    }
+
+    private void MoveMonsterToward(MonsterEntity m, float tx, float tz, float speed, long nowMs, ref bool anyMoved)
+    {
+        float dx = tx - m.X;
+        float dz = tz - m.Z;
+        float distSq = dx * dx + dz * dz;
+        if (distSq < 0.0001f) return;
+
+        float step = speed * (_frameDeltaMs / 1000f);
+        float inv = 1f / MathF.Sqrt(distSq);
+
+        float nx, nz;
+        if (distSq <= step * step) { nx = tx; nz = tz; }
+        else { nx = m.X + dx * inv * step; nz = m.Z + dz * inv * step; }
+
+        m.Dir = MathF.Atan2(dx, dz);
+        m.MoveTargetX = nx;
+        m.MoveTargetZ = nz;
+
+        var before = SnapshotObservers(m.Node);
+        bool crossed = _grid.Move(m.Node, nx, nz);
+
+        if (crossed) NotifyEntityCrossCell(m.Node, before, BuildView(m.Node));
+
+        anyMoved = true;
+    }
+
+    /// <summary>怪物/掉落物跨格时，只做"别人看它"的差分。</summary>
+    private void NotifyEntityCrossCell(AoiNode node, HashSet<long> before, EntityView view)
+    {
+        var after = SnapshotObservers(node);
+
+        var leave = new ResEntityLeave { WorldId = node.WorldId };
+        foreach (var pid in before)
+            if (!after.Contains(pid))
+                _downlink.Send(pid, Msg.ResEntityLeave, leave);
+
+        foreach (var pid in after)
+            if (!before.Contains(pid))
+                _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
+    }
+
+    private void MonsterAttackPlayer(MonsterEntity m, PlayerEntity target)
+    {
+        var skill = Config?.Skill(m.Template.MeleeSkillId) ?? MakeFallbackMeleeSkill(m);
+
+        _events.Clear();
+        CombatSystem.ApplyDamage(m, target, skill, null, _rng, _events);
+
+        // 挨打会打断读条（回退 25%）
+        if (target.Combat == CombatState.Casting) PushbackCast(target, 0.25f);
+
+        target.LastCombatMs = NowMs;
+
+        BroadcastEvents(_events);
+        CheckDeaths(_events);
+    }
+
+    private long NowMs => Frame * (long)_frameDeltaMs;
+
+    private static SkillDef MakeFallbackMeleeSkill(MonsterEntity m) => new()
+    {
+        Id = 0,
+        Name = "普攻",
+        Range = m.Template?.AttackRange ?? 2.5f,
+    };
+
+    // ---------------------------------------------------------------- 掉落
+
+    private void UpdateDrops(long nowMs)
+    {
+        if (_drops.Count == 0) return;
+
+        _dropExpired.Clear();
+        foreach (var d in _drops.Values)
+            if (d.ExpireMs > 0 && d.ExpireMs <= nowMs) _dropExpired.Add(d);
+
+        for (int i = 0; i < _dropExpired.Count; i++)
+        {
+            var d = _dropExpired[i];
+            var before = SnapshotObservers(d.Node);
+            _grid.Remove(d.Node);
+            _nodeIndex.Remove(d.WorldId);
+            _drops.Remove(d.WorldId);
+
+            var leave = new ResEntityLeave { WorldId = d.WorldId };
+            foreach (var pid in before) _downlink.Send(pid, Msg.ResEntityLeave, leave);
+        }
+    }
+
+    private readonly List<DropEntity> _dropExpired = new();
+
+    private void SpawnDrop(int tid, int num, float x, float z, long ownerPlayerId, long instanceId)
+    {
+        var node = new AoiNode
+        {
+            WorldId = _nextWorldId++,
+            Kind = EntityKind.Drop,
+            X = x,
+            Z = z,
+        };
+
+        var d = new DropEntity
+        {
+            WorldId = node.WorldId,
+            Node = node,
+            Tid = tid,
+            Num = num,
+            InstanceId = instanceId,
+            OwnerPlayerId = ownerPlayerId,
+            ExpireMs = NowMs + 60_000,   // 60 秒后消失
+        };
+        node.Entity = d;
+
+        _drops[d.WorldId] = d;
+        _grid.Insert(node);
+        _nodeIndex[node.WorldId] = node;
+
+        // 通知能看到掉落点的玩家
+        var view = BuildView(node);
+        foreach (var pid in SnapshotObservers(node))
+            _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
+    }
+
+    // ================================================================
+    //  客户端请求
+    // ================================================================
+
+    private void HandleCastRequest(long playerId, int skillId, long targetWorldId)
+    {
+        if (!_players.TryGetValue(playerId, out var p)) return;
+
+        var skill = Config?.Skill(skillId);
+        if (skill == null)
+        {
+            SendCastFail(p, skillId, ErrorCode.NotFound);
+            return;
+        }
+
+        long now = NowMs;
+
+        // ① 状态
+        CombatSystem.RefreshState(p);
+        if (!CombatRules.CanCast(p.Combat))
+        {
+            SendCastFail(p, skillId, ErrorCode.InvalidState);
+            return;
+        }
+
+        // ② 冷却
+        if (p.Cooldowns.TryGetValue(skillId, out long cdEnd) && now < cdEnd)
+        {
+            SendCastFail(p, skillId, ErrorCode.OnCooldown);
+            return;
+        }
+
+        // ③ GCD
+        if (now < p.GcdEndMs && !skill.IsMelee)
+        {
+            SendCastFail(p, skillId, ErrorCode.OnCooldown);
+            return;
+        }
+
+        // ④ 蓝
+        if (p.Mp < skill.CostMp)
+        {
+            SendCastFail(p, skillId, ErrorCode.NotEnoughMp);
+            return;
+        }
+
+        // ⑤ 目标
+        var target = FindEntity(targetWorldId) as ICombatEntity;
+        if (skill.Target != TargetType.Self && skill.Target != TargetType.Circle && skill.Target != TargetType.Cone)
+        {
+            if (target == null || !target.IsAlive)
+            {
+                SendCastFail(p, skillId, ErrorCode.NotFound);
+                return;
+            }
+
+            if (CombatSystem.DistSq(p, target) > skill.Range * skill.Range)
+            {
+                SendCastFail(p, skillId, ErrorCode.OutOfRange);
+                return;
+            }
+        }
+
+        // ⑥ 扣蓝 + 冷却
+        p.Mp -= skill.CostMp;
+        if (skill.Cooldown > 0f)
+            p.Cooldowns[skillId] = now + (long)(skill.Cooldown * 1000f);
+
+        if (!skill.IsMelee && skill.Cooldown <= 0f)
+            p.GcdEndMs = now + 1500;      // 公共冷却 1.5s
+
+        p.TargetWorldId = target?.WorldId ?? 0;
+
+        // ⑦ 读条 or 瞬发
+        if (skill.CastTime > 0.001f)
+        {
+            int frames = Math.Max(1, (int)MathF.Ceiling(skill.CastTime * MmoConst.TickRate));
+
+            p.Combat = CombatState.Casting;
+            p.Cast = new CastContext
+            {
+                SkillId = skillId,
+                TargetWorldId = target?.WorldId ?? 0,
+                StartMs = now,
+                EndMs = now + (long)(skill.CastTime * 1000f),
+            };
+            p.Cast.TimerHandle = _timers.Schedule(Frame, frames, p.PlayerId, p.Generation, TimerKind.CastEnd, skillId);
+
+            // 广播读条
+            var start = new ResCastStart
+            {
+                CasterWorldId = p.WorldId,
+                SkillId = skillId,
+                TargetWorldId = p.TargetWorldId,
+                CastTimeMs = (int)(skill.CastTime * 1000f),
+            };
+            SendToAll(p, Msg.ResCastStart, start);
+        }
+        else
+        {
+            ResolveSkill(p, skill, target);
+        }
+
+        _downlink.Send(p.PlayerId, Msg.ResCast, new ResCast
+        {
+            Code = ErrorCode.Ok,
+            SkillId = skillId,
+            TargetWorldId = p.TargetWorldId,
+        });
+    }
+
+    private void HandleMeleeRequest(long playerId, long targetWorldId)
+    {
+        if (!_players.TryGetValue(playerId, out var p)) return;
+        if (!CombatRules.CanMelee(p.Combat)) return;
+
+        long now = NowMs;
+        if (now < p.NextMeleeMs) return;
+
+        var target = FindEntity(targetWorldId) as ICombatEntity;
+        if (target == null || !target.IsAlive) return;
+
+        // 普攻射程用近战距离 3
+        if (CombatSystem.DistSq(p, target) > 9f) return;
+
+        p.NextMeleeMs = now + 1200;
+        p.TargetWorldId = target.WorldId;
+        p.GcdEndMs = now + 1200;
+
+        var skill = Config?.Skill(1) ?? new SkillDef { Id = 1, Name = "普通攻击", Range = 3f };
+        ResolveSkill(p, skill, target);
+
+        _downlink.Send(p.PlayerId, Msg.ResCast, new ResCast
+        {
+            Code = ErrorCode.Ok,
+            SkillId = skill.Id,
+            TargetWorldId = target.WorldId,
+        });
+    }
+
+    private void HandlePickup(long playerId, long dropWorldId)
+    {
+        if (!_players.TryGetValue(playerId, out var p)) return;
+
+        if (!_drops.TryGetValue(dropWorldId, out var d))
+        {
+            _downlink.Send(p.PlayerId, Msg.ResPickup, new ResPickup { Code = ErrorCode.NotFound });
+            return;
+        }
+
+        // 距离（5 米内）
+        if (MonsterEntity.DistanceSq(p.X, p.Z, d.X, d.Z) > 25f)
+        {
+            _downlink.Send(p.PlayerId, Msg.ResPickup, new ResPickup { Code = ErrorCode.OutOfRange });
+            return;
+        }
+
+        // 归属保护
+        if (d.OwnerPlayerId != 0 && d.OwnerPlayerId != p.PlayerId)
+        {
+            _downlink.Send(p.PlayerId, Msg.ResPickup, new ResPickup { Code = ErrorCode.NoPermission });
+            return;
+        }
+
+        // 从场景移除
+        var before = SnapshotObservers(d.Node);
+        _grid.Remove(d.Node);
+        _nodeIndex.Remove(d.WorldId);
+        _drops.Remove(d.WorldId);
+
+        var leave = new ResEntityLeave { WorldId = d.WorldId };
+        foreach (var pid in before) _downlink.Send(pid, Msg.ResEntityLeave, leave);
+
+        // 生成物品实例并通知 Base（M3 会换成走 DataService）
+        if (d.InstanceId <= 0) d.InstanceId = ItemIdGen.Next();
+        OnPlayerGainItem?.Invoke(p.PlayerId, d.Tid, d.Num, d.InstanceId);
+
+        _downlink.Send(p.PlayerId, Msg.ResPickup, new ResPickup
+        {
+            Code = ErrorCode.Ok,
+            Tid = d.Tid,
+            Num = d.Num,
+            InstanceId = d.InstanceId,
+        });
+
+        Log.Info($"[{Name}] pickup player={p.PlayerId} tid={d.Tid} num={d.Num} inst={d.InstanceId}");
+    }
+
+    // ================================================================
+    //  技能结算
+    // ================================================================
+
+    private void CompleteCast(PlayerEntity p, int skillId)
+    {
+        if (p.Combat != CombatState.Casting || p.Cast == null || p.Cast.SkillId != skillId)
+            return;
+
+        var skill = Config?.Skill(skillId);
+        if (skill == null) { InterruptCast(p, CastInterruptReason.Unknown); return; }
+
+        var target = FindEntity(p.Cast.TargetWorldId) as ICombatEntity;
+        p.Cast = null;
+        p.Combat = CombatState.Idle;
+
+        ResolveSkill(p, skill, target);
+    }
+
+    private void ResolveSkill(PlayerEntity caster, SkillDef skill, ICombatEntity mainTarget)
+    {
+        _events.Clear();
+
+        var effects = skill.EffectIds;
+        for (int i = 0; i < effects.Length; i++)
+        {
+            var effect = Config?.Effect(effects[i]);
+            if (effect == null) continue;
+
+            switch (effect.Type)
+            {
+                case EffectType.Damage:
+                {
+                    if (effect.Radius > 0f)
+                    {
+                        CollectAoETargets(caster, mainTarget, effect.Radius, effect.MaxTargets);
+                        for (int k = 0; k < _aoeTargets.Count; k++)
+                        {
+                            var t = _aoeTargets[k];
+                            if (t.Faction == caster.Faction) continue;
+                            CombatSystem.ApplyDamage(caster, t, skill, effect, _rng, _events, skipRangeCheck: true);
+                            AddThreat(t, caster.WorldId, (int)(caster.Attack * effect.Value));
+                        }
+                    }
+                    else if (mainTarget != null)
+                    {
+                        CombatSystem.ApplyDamage(caster, mainTarget, skill, effect, _rng, _events);
+                        AddThreat(mainTarget, caster.WorldId, (int)(caster.Attack * effect.Value));
+                    }
+                    break;
+                }
+
+                case EffectType.Heal:
+                {
+                    var t = mainTarget ?? caster;
+                    CombatSystem.ApplyHeal(caster, t, effect, _events);
+                    break;
+                }
+
+                case EffectType.ApplyAura:
+                {
+                    var targets = effect.Radius > 0f
+                        ? CollectAoETargets(caster, mainTarget, effect.Radius, effect.MaxTargets)
+                        : null;
+
+                    if (targets != null)
+                    {
+                        for (int k = 0; k < targets.Count; k++)
+                            CombatSystem.ApplyAura(caster, targets[k], effect, Config, NowMs, _events);
+                    }
+                    else
+                    {
+                        CombatSystem.ApplyAura(caster, mainTarget ?? caster, effect, Config, NowMs, _events);
+                    }
+                    break;
+                }
+
+                case EffectType.RemoveAura:
+                    CombatSystem.RemoveAura(mainTarget ?? caster, effect.AuraId, _events);
+                    break;
+
+                case EffectType.Teleport:
+                    if (mainTarget is PlayerEntity tp)
+                    {
+                        tp.TargetX = tp.X + effect.Value;
+                        tp.Moving = true;
+                    }
+                    break;
+
+                // Summon / Knockback / TriggerSkill：M2 先留空，扩展原子时再实现
+            }
+        }
+
+        BroadcastEvents(_events);
+        CheckDeaths(_events);
+        CombatSystem.RefreshState(caster);
+    }
+
+    private readonly List<ICombatEntity> _aoeResult = new();
+
+    private List<ICombatEntity> CollectAoETargets(ICombatEntity caster, ICombatEntity center, float radius, int maxTargets)
+    {
+        _aoeResult.Clear();
+        var origin = center ?? caster;
+        if (origin == null) return _aoeResult;
+
+        // 半径 < 24（格子大小），3×3 查询足够
+        _grid.Query9(NodeOf(origin), _nodeBuf);
+        float r2 = radius * radius;
+
+        for (int i = 0; i < _nodeBuf.Count && _aoeResult.Count < maxTargets; i++)
+        {
+            var n = _nodeBuf[i];
+            if (n.Entity is not ICombatEntity e) continue;
+            if (e.WorldId == origin.WorldId) continue;
+            if (MonsterEntity.DistanceSq(e.X, e.Z, origin.X, origin.Z) > r2) continue;
+            _aoeResult.Add(e);
+        }
+
+        return _aoeResult;
+    }
+
+    private void AddThreat(ICombatEntity target, long attackerWorldId, int amount)
+    {
+        if (target is MonsterEntity m && m.IsAlive)
+            m.Threat.Add(attackerWorldId, amount);
+    }
+
+    // ================================================================
+    //  死亡 / 经验 / 掉落
+    // ================================================================
+
+    private void CheckDeaths(List<CombatEvent> events)
+    {
+        for (int i = 0; i < events.Count; i++)
+        {
+            var e = events[i];
+            if (e.Type != CombatEventType.Death) continue;
+
+            if (_monsters.TryGetValue(e.TargetWorldId, out var m))
+                OnMonsterDied(m, e.AttackerWorldId);
+            else if (_players.TryGetValue(e.TargetWorldId, out var p))
+                OnPlayerDied(p, e.AttackerWorldId);
+        }
+    }
+
+    private void OnMonsterDied(MonsterEntity m, long killerWorldId)
+    {
+        var tpl = m.Template;
+        m.Combat = CombatState.Dead;
+        m.Ai = AiState.Dead;
+        m.RespawnAtMs = NowMs + (tpl != null ? GetRespawnSec(m) * 1000L : 30_000);
+
+        // 从 AOI 移除（尸体不占格子）
+        var before = SnapshotObservers(m.Node);
+        _grid.Remove(m.Node);
+        _nodeIndex.Remove(m.WorldId);
+
+        var death = new ResDeath { WorldId = m.WorldId, KillerWorldId = killerWorldId };
+        foreach (var pid in before) _downlink.Send(pid, Msg.ResDeath, death);
+
+        // 经验 + 掉落给最后一击的玩家
+        var killer = FindPlayerByWorldId(killerWorldId);
+        if (killer != null && tpl != null)
+        {
+            GrantExp(killer, tpl.Exp);
+            RollDrops(tpl, killer, m.X, m.Z);
+        }
+
+        Log.Info($"[{Name}] monster died world={m.WorldId} tpl={m.TemplateId} killer={killerWorldId}");
+    }
+
+    private readonly Dictionary<int, int> _respawnSecs = new();
+
+    private int GetRespawnSec(MonsterEntity m)
+    {
+        if (_respawnSecs.TryGetValue(m.SpawnPointIndex, out int s)) return s;
+        return 30;
+    }
+
+    public void SetRespawnTable(Dictionary<int, int> table)
+    {
+        _respawnSecs.Clear();
+        if (table != null)
+            foreach (var kv in table) _respawnSecs[kv.Key] = kv.Value;
+    }
+
+    private void RespawnMonster(MonsterEntity m)
+    {
+        m.RespawnAtMs = 0;
+        m.ResetHp();
+
+        float angle = _rng.NextFloat() * MathF.PI * 2f;
+        var node = m.Node;
+        _grid.Insert(node);
+        _nodeIndex[m.WorldId] = node;
+
+        // 通知周围玩家
+        var view = BuildView(node);
+        foreach (var pid in SnapshotObservers(node))
+            _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
+
+        Log.Debug($"[{Name}] monster respawn world={m.WorldId}");
+    }
+
+    private void OnPlayerDied(PlayerEntity p, long killerWorldId)
+    {
+        p.Combat = CombatState.Dead;
+        p.Moving = false;
+        p.Auras?.Clear();
+
+        var death = new ResDeath { WorldId = p.WorldId, KillerWorldId = killerWorldId };
+        SendToAll(p, Msg.ResDeath, death);
+
+        Log.Info($"[{Name}] player died player={p.PlayerId} killer={killerWorldId}");
+
+        // M2 简化：5 秒后原地满血复活（M3 接墓地/复活点）
+        _timers.Schedule(Frame, MmoConst.TickRate * 5, p.PlayerId, p.Generation, TimerKind.Custom, (int)TimerKind.Custom);
+        p.Generation++;
+        p.Hp = p.MaxHp;
+        p.Mp = p.MaxMp;
+        p.Combat = CombatState.Idle;
+    }
+
+    private void GrantExp(PlayerEntity p, int exp)
+    {
+        if (exp <= 0) return;
+
+        p.Exp += exp;
+        bool levelUp = false;
+
+        while (p.Exp >= p.ExpNext)
+        {
+            p.Exp -= p.ExpNext;
+            p.Level++;
+            p.ExpNext = DamagePipeline.ExpToNext(p.Level);
+            levelUp = true;
+        }
+
+        if (levelUp)
+        {
+            p.RecalcStats();
+            p.Hp = p.MaxHp;
+            p.Mp = p.MaxMp;
+        }
+
+        _downlink.Send(p.PlayerId, Msg.ResExpGain, new ResExpGain
+        {
+            Exp = exp,
+            Level = p.Level,
+            ExpNow = p.Exp,
+            ExpNext = p.ExpNext,
+            LevelUp = levelUp,
+        });
+
+        OnPlayerGainExp?.Invoke(p.PlayerId, exp, p.Level, levelUp ? 1 : 0);
+    }
+
+    private readonly List<(int tid, int num)> _dropRolls = new();
+
+    private void RollDrops(MonsterTemplate tpl, PlayerEntity killer, float x, float z)
+    {
+        var table = Config?.Drop(tpl.DropTableId);
+        if (table == null || table.Entries == null) return;
+
+        _dropRolls.Clear();
+        for (int i = 0; i < table.Entries.Length; i++)
+        {
+            var e = table.Entries[i];
+            if (!_rng.Chance(e.Chance)) continue;
+            int num = _rng.NextInt(e.MinNum, e.MaxNum + 1);
+            if (num > 0) _dropRolls.Add((e.Tid, num));
+        }
+
+        // 保底
+        if (_dropRolls.Count == 0 && table.Guaranteed && table.Entries.Length > 0)
+        {
+            var e = table.Entries[0];
+            _dropRolls.Add((e.Tid, Math.Max(1, e.MinNum)));
+        }
+
+        for (int i = 0; i < _dropRolls.Count; i++)
+        {
+            var (tid, num) = _dropRolls[i];
+            float off = 1.5f;
+            float dx = (_rng.NextFloat() - 0.5f) * off;
+            float dz = (_rng.NextFloat() - 0.5f) * off;
+            SpawnDrop(tid, num, x + dx, z + dz, killer.PlayerId, 0);
+        }
+    }
+
+    // ================================================================
+    //  广播
+    // ================================================================
+
+    private void BroadcastEvents(List<CombatEvent> events)
+    {
+        for (int i = 0; i < events.Count; i++)
+        {
+            var e = events[i];
+            switch (e.Type)
+            {
+                case CombatEventType.Damage:
+                {
+                    var node = NodeOfWorldId(e.TargetWorldId);
+                    if (node == null) break;
+
+                    var msg = new ResDamage
+                    {
+                        AttackerWorldId = e.AttackerWorldId,
+                        TargetWorldId = e.TargetWorldId,
+                        Damage = e.Amount,
+                        Crit = e.Crit,
+                        Miss = e.Miss,
+                        SkillId = e.SkillId,
+                    };
+
+                    if (FindEntityByWorldId(e.TargetWorldId) is ICombatEntity t)
+                    {
+                        msg.TargetHp = t.Hp;
+                        msg.TargetMaxHp = t.MaxHp;
+                    }
+
+                    BroadcastAround(node, Msg.ResDamage, msg);
+                    break;
+                }
+
+                case CombatEventType.Heal:
+                {
+                    var node = NodeOfWorldId(e.TargetWorldId);
+                    if (node == null) break;
+
+                    var msg = new ResHeal
+                    {
+                        CasterWorldId = e.AttackerWorldId,
+                        TargetWorldId = e.TargetWorldId,
+                        Amount = e.Amount,
+                    };
+                    if (FindEntityByWorldId(e.TargetWorldId) is ICombatEntity t)
+                        msg.TargetHp = t.Hp;
+                    msg.TargetMaxHp = (FindEntityByWorldId(e.TargetWorldId) as ICombatEntity)?.MaxHp ?? 0;
+
+                    BroadcastAround(node, Msg.ResHeal, msg);
+                    break;
+                }
+
+                case CombatEventType.AuraChanged:
+                {
+                    var node = NodeOfWorldId(e.TargetWorldId);
+                    if (node == null) break;
+
+                    var msg = new ResAuraChange
+                    {
+                        WorldId = e.TargetWorldId,
+                        AuraId = e.AuraId,
+                        Stacks = e.Stacks,
+                        RemainMs = e.RemainMs,
+                        Removed = e.Removed,
+                        CasterWorldId = e.AttackerWorldId,
+                    };
+                    BroadcastAround(node, Msg.ResAuraChange, msg);
+                    break;
+                }
+
+                // Death 由 CheckDeaths 单独处理（要联动经验/掉落）
+            }
+        }
+    }
+
+    /// <summary>发给"能看到这个节点"的所有玩家（含自己）。</summary>
+    private void BroadcastAround(AoiNode node, uint msgId, IMessage msg)
+    {
+        _broadcastIds.Clear();
+        _grid.Query9(node, _nodeBuf0);
+        for (int i = 0; i < _nodeBuf0.Count; i++)
+        {
+            var n = _nodeBuf0[i];
+            if (n.Kind != EntityKind.Player) continue;
+            _broadcastIds.Add(((PlayerEntity)n.Entity).PlayerId);
+        }
+
+        if (_broadcastIds.Count > 0) _downlink.Broadcast(_broadcastIds, msgId, msg);
+    }
+
+    /// <summary>发给玩家自己 + 周围能看见他的人。</summary>
+    private void SendToAll(PlayerEntity p, uint msgId, IMessage msg)
+    {
+        _downlink.Send(p.PlayerId, msgId, msg);
+        BroadcastAround(p.Node, msgId, msg);
+    }
+
+    private void BroadcastMonsterStates()
+    {
+        if (_monsterList.Count == 0) return;
+
+        for (int i = 0; i < _monsterList.Count; i++)
+        {
+            var m = _monsterList[i];
+            if (!m.IsAlive) continue;
+
+            var node = m.Node;
+            _broadcastIds.Clear();
+            _grid.Query9(node, _nodeBuf0);
+            for (int k = 0; k < _nodeBuf0.Count; k++)
+            {
+                var n = _nodeBuf0[k];
+                if (n.Kind != EntityKind.Player) continue;
+                _broadcastIds.Add(((PlayerEntity)n.Entity).PlayerId);
+            }
+
+            if (_broadcastIds.Count == 0) continue;
+
+            _downlink.Broadcast(_broadcastIds, Msg.ResMonsterState, new ResMonsterState
+            {
+                WorldId = m.WorldId,
+                Hp = m.Hp,
+                MaxHp = m.MaxHp,
+                AiState = (byte)m.Ai,
+                X = m.X,
+                Z = m.Z,
+                TargetWorldId = m.TargetWorldId,
+            });
+        }
+    }
+
+    // ================================================================
+    //  读条打断
+    // ================================================================
+
+    private void InterruptCast(PlayerEntity p, CastInterruptReason reason)
+    {
+        if (p.Cast == null) return;
+
+        int skillId = p.Cast.SkillId;
+        _timers.Cancel(p.Cast.TimerHandle);
+        p.Cast = null;
+        p.Combat = CombatState.Idle;
+
+        var msg = new ResCastInterrupt
+        {
+            CasterWorldId = p.WorldId,
+            SkillId = skillId,
+            Reason = (byte)reason,
+        };
+        SendToAll(p, Msg.ResCastInterrupt, msg);
+    }
+
+    /// <summary>读条被击退：取消原定时器，按剩余时间 ×(1+pushback) 重排。</summary>
+    private void PushbackCast(PlayerEntity p, float ratio)
+    {
+        if (p.Cast == null) return;
+
+        long now = NowMs;
+        long remain = p.Cast.EndMs - now;
+        if (remain <= 0) return;
+
+        _timers.Cancel(p.Cast.TimerHandle);
+
+        long newEnd = now + (long)(remain * (1f + ratio));
+        int frames = Math.Max(1, (int)((newEnd - now) / _frameDeltaMs));
+
+        p.Cast.EndMs = newEnd;
+        p.Cast.TimerHandle = _timers.Schedule(Frame, frames, p.PlayerId, p.Generation, TimerKind.CastEnd, p.Cast.SkillId);
+    }
+
+    private void SendCastFail(PlayerEntity p, int skillId, int code)
+    {
+        _downlink.Send(p.PlayerId, Msg.ResCast, new ResCast
+        {
+            Code = code,
+            SkillId = skillId,
+        });
+    }
+
+    // ================================================================
+    //  实体查找
+    // ================================================================
+
+    private ICombatEntity FindEntity(long worldId)
+    {
+        if (worldId == 0) return null;
+        return FindEntityByWorldId(worldId);
+    }
+
+    private ICombatEntity FindEntityByWorldId(long worldId)
+    {
+        if (_nodeIndex.TryGetValue(worldId, out var node))
+            return node.Entity as ICombatEntity;
+        return null;
+    }
+
+    private PlayerEntity FindPlayerByWorldId(long worldId)
+    {
+        if (worldId == 0) return null;
+        if (_nodeIndex.TryGetValue(worldId, out var node) && node.Entity is PlayerEntity p)
+            return p;
+        return null;
+    }
+
+    private PlayerEntity FindNearestPlayer(MonsterEntity m, float range)
+    {
+        PlayerEntity best = null;
+        float bestSq = range * range;
+
+        _grid.Query9(m.Node, _nodeBuf0);
+        for (int i = 0; i < _nodeBuf0.Count; i++)
+        {
+            var n = _nodeBuf0[i];
+            if (n.Kind != EntityKind.Player) continue;
+
+            var p = (PlayerEntity)n.Entity;
+            if (!p.IsAlive) continue;
+
+            float d = MonsterEntity.DistanceSq(m.X, m.Z, p.X, p.Z);
+            if (d < bestSq) { bestSq = d; best = p; }
+        }
+
+        return best;
+    }
+
+    private AoiNode NodeOf(ICombatEntity e)
+    {
+        if (e == null) return null;
+        if (_nodeIndex.TryGetValue(e.WorldId, out var n)) return n;
+        return null;
+    }
+
+    private AoiNode NodeOfWorldId(long worldId)
+    {
+        return _nodeIndex.TryGetValue(worldId, out var n) ? n : null;
+    }
+}

@@ -27,6 +27,9 @@ public interface IPlayerStore : IDisposable
 
     bool AddItem(long playerId, int tid, int num);
 
+    /// <summary>更新等级/经验（M2 打怪升级用）。</summary>
+    void UpdateProgress(long playerId, int level, long exp);
+
     int PlayerCount { get; }
 
     int AccountCount { get; }

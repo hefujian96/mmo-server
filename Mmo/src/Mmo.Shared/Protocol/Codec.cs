@@ -58,6 +58,24 @@ public sealed class MessageRegistry
         r.Add(Msg.ResEntityEnter, typeof(ResEntityEnter));
         r.Add(Msg.ResEntityLeave, typeof(ResEntityLeave));
 
+        // ---- M2 战斗 ----
+        r.Add(Msg.ResExpGain, typeof(ResExpGain));
+        r.Add(Msg.ReqAttack, typeof(ReqAttack));
+        r.Add(Msg.ReqPickup, typeof(ReqPickup));
+        r.Add(Msg.ResPickup, typeof(ResPickup));
+        r.Add(Msg.ResMonsterState, typeof(ResMonsterState));
+        r.Add(Msg.ResDropSpawn, typeof(ResDropSpawn));
+
+        r.Add(Msg.ReqCast, typeof(ReqCast));
+        r.Add(Msg.ResCast, typeof(ResCast));
+        r.Add(Msg.ResCastStart, typeof(ResCastStart));
+        r.Add(Msg.ResCastInterrupt, typeof(ResCastInterrupt));
+        r.Add(Msg.ResDamage, typeof(ResDamage));
+        r.Add(Msg.ResHeal, typeof(ResHeal));
+        r.Add(Msg.ResAuraChange, typeof(ResAuraChange));
+        r.Add(Msg.ResDeath, typeof(ResDeath));
+        r.Add(Msg.ResRevive, typeof(ResRevive));
+
         return r;
     }
 }
