@@ -99,6 +99,8 @@ public static class GlobalCmd
     // Mail
     public const ushort ReqMailList = 100;
     public const ushort ResMailList = 101;
+    public const ushort ReqMailSend = 104;
+    public const ushort ResMailSend = 105;
     public const ushort ReqMailClaim = 102;
     public const ushort ResMailClaim = 103;
 
@@ -204,6 +206,8 @@ public static class Msg
 
     public static readonly uint ReqMailList = MsgId.Make(Module.Mail, GlobalCmd.ReqMailList);
     public static readonly uint ResMailList = MsgId.Make(Module.Mail, GlobalCmd.ResMailList);
+    public static readonly uint ReqMailSend = MsgId.Make(Module.Mail, GlobalCmd.ReqMailSend);
+    public static readonly uint ResMailSend = MsgId.Make(Module.Mail, GlobalCmd.ResMailSend);
     public static readonly uint ReqMailClaim = MsgId.Make(Module.Mail, GlobalCmd.ReqMailClaim);
     public static readonly uint ResMailClaim = MsgId.Make(Module.Mail, GlobalCmd.ResMailClaim);
 

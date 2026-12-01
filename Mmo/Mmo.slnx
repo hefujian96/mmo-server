@@ -15,6 +15,7 @@
     <Project Path="tests/Mmo.SelfTest/Mmo.SelfTest.csproj" />
   </Folder>
   <Folder Name="/tools/">
+    <Project Path="tools/GlobalTest/GlobalTest.csproj" />
     <Project Path="tools/Rollback/Rollback.csproj" />
   </Folder>
 </Solution>

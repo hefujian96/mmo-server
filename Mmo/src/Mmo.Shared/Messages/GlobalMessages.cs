@@ -138,6 +138,8 @@ public sealed class ReqAuctionSell : IMessage
 {
     [ProtoMember(1)] public long InstanceId { get; set; }
     [ProtoMember(2)] public long Price { get; set; }
+    [ProtoMember(3)] public int Tid { get; set; }
+    [ProtoMember(4)] public int Num { get; set; }
 }
 
 [ProtoContract]
@@ -180,6 +182,15 @@ public sealed class MailInfo
     [ProtoMember(7)] public int ItemNum { get; set; }
     [ProtoMember(8)] public byte Status { get; set; }   // 0 未读 1 已读 2 已领
     [ProtoMember(9)] public long CreatedAt { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqMailSend : IMessage
+{
+    [ProtoMember(1)] public long ToPid { get; set; }
+    [ProtoMember(2)] public string Title { get; set; }
+    [ProtoMember(3)] public string Content { get; set; }
+    [ProtoMember(4)] public long Coin { get; set; }
 }
 
 [ProtoContract]

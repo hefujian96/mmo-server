@@ -111,6 +111,8 @@ public sealed class MessageRegistry
 
         r.Add(Msg.ReqMailList, typeof(ReqMailList));
         r.Add(Msg.ResMailList, typeof(ResMail));
+        r.Add(Msg.ReqMailSend, typeof(ReqMailSend));
+        r.Add(Msg.ResMailSend, typeof(ResMail));
         r.Add(Msg.ReqMailClaim, typeof(ReqMailClaim));
         r.Add(Msg.ResMailClaim, typeof(ResMail));
 

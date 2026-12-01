@@ -156,6 +156,7 @@ public sealed class GlobalService : IDisposable
 
         _trade.Register(RpcMethod.MailList, req => Handle(req, Req<ReqMailList>(), MailList));
         _trade.Register(RpcMethod.MailClaim, req => Handle(req, Req<ReqMailClaim>(), MailClaim));
+        _trade.Register(RpcMethod.MailSend, req => Handle(req, Req<ReqMailSend>(), MailSend));
 
         _chat.Register(RpcMethod.ChatSend, req => Handle(req, Req<ReqChatSend>(), ChatSend));
         _chat.Register(RpcMethod.ChatHistory, req => Handle(req, Req<ReqChatHistory>(), ChatHistory));
@@ -434,8 +435,8 @@ public sealed class GlobalService : IDisposable
                 Id = _nextAuctionId++,
                 SellerPid = pid,
                 InstanceId = req.InstanceId,
-                Tid = 0,          // 由网关用真实物品信息填充
-                Num = 1,
+                Tid = req.Tid,
+                Num = req.Num <= 0 ? 1 : req.Num,
                 Price = req.Price,
                 Status = 0,
                 ExpireAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 48 * 3600,
@@ -458,9 +459,14 @@ public sealed class GlobalService : IDisposable
             a.Status = 1;
             SaveAuction(a);
 
-            // 税 5%，余额通过邮件发给卖家（托管模式：上架即扣，售出即邮）
+            // 托管模式：上架时物品已从卖家扣走，成交后
+            //   买家 → 邮件收物品
+            //   卖家 → 邮件收钱（扣 5% 税）
             long income = a.Price - a.Price * 5 / 100;
             SendMailInternal(a.SellerPid, 0, "拍卖成交", $"你的物品已售出", income, 0, 0, 0);
+            SendMailInternal(pid, a.SellerPid, "拍卖购得", $"你买下了 {a.Price} 金币的物品", 0, a.Tid, a.Num, a.InstanceId);
+
+            Log.Info($"[trade] auction {a.Id} sold: seller={a.SellerPid} buyer={pid} price={a.Price} tax={a.Price - income}");
 
             return new ResAuction { Code = 0, AuctionId = a.Id };
         }
@@ -476,6 +482,10 @@ public sealed class GlobalService : IDisposable
 
             a.Status = 2;
             SaveAuction(a);
+
+            // 下架：把托管的东西寄回卖家
+            SendMailInternal(a.SellerPid, 0, "拍卖下架", "物品已退回", 0, a.Tid, a.Num, a.InstanceId);
+
             return new ResAuction { Code = 0, AuctionId = a.Id };
         }
     }
@@ -507,6 +517,20 @@ public sealed class GlobalService : IDisposable
                 .ToArray();
 
             return new ResMail { Code = 0, Mails = list };
+        }
+    }
+
+    private IMessage MailSend(long pid, ReqMailSend req)
+    {
+        if (req.ToPid <= 0) return new ResMail { Code = ErrorCode.InvalidParam };
+
+        lock (_lock)
+        {
+            long id = SendMailInternal(req.ToPid, pid,
+                string.IsNullOrWhiteSpace(req.Title) ? "无标题" : req.Title,
+                req.Content ?? "", req.Coin, 0, 0, 0);
+
+            return new ResMail { Code = 0, MailId = id };
         }
     }
 

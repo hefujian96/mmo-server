@@ -513,7 +513,7 @@ public sealed partial class GatewayService : IClientDownlink
         if (frame != null) session.Conn.Send(frame);
     }
 
-    private byte[] EncodeFrame(uint msgId, IMessage msg)
+    private byte[] EncodeFrame(uint msgId, IMessage msg)   // 调试：encode 失败要能看见
     {
         var scratch = _scratch ??= new byte[FrameHeader.MaxFrameLength];
         int n = _codec.Encode(msgId, 0, Channel.Reliable, msg, scratch);
