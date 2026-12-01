@@ -22,18 +22,15 @@ namespace Mmo.Server.Launcher;
 /// </summary>
 public sealed class Launcher
 {
-    public const int GatewayPort = 7001;
-    public const int HttpPort = 8080;
-    private const int LooperCount = 2;
-    private const int TargetFps = 20;
     private const string Secret = "mmo-dev-secret-change-me";
 
-    private readonly string _dataPath;
+    private readonly string _fallbackDataPath;
 
+    private MmoConfig _cfg;
     private SceneScheduler _scheduler;
     private WorldScene _scene;
     private SceneService _sceneService;
-    private PlayerStore _store;
+    private IPlayerStore _store;
     private BaseService _baseService;
     private TokenService _tokens;
     private AuthService _authService;
@@ -42,23 +39,29 @@ public sealed class Launcher
 
     private CancellationTokenSource _cts;
 
-    public Launcher(string dataPath)
+    public Launcher(string fallbackDataPath)
     {
-        _dataPath = dataPath;
+        _fallbackDataPath = fallbackDataPath;
     }
 
     public async Task RunAsync()
     {
         Log.MinLevel = LogLevel.Info;
-        Log.FilePath = Path.Combine(Path.GetDirectoryName(_dataPath) ?? ".", "launcher.log");
+
+        var baseDir = AppContext.BaseDirectory;
+        _cfg = MmoConfig.Load(baseDir);
 
         Log.Info("================ M1 启动 ================");
-        Log.Info($"数据文件: {_dataPath}");
+        Log.Info($"配置: gateway={_cfg.GatewayPort} http={_cfg.HttpPort} looper={_cfg.LooperCount} fps={_cfg.TargetFps}");
 
         ItemIdGen.Configure(1);
 
+        string dataFile = string.IsNullOrWhiteSpace(_cfg.DataFile) ? _fallbackDataPath : _cfg.DataFile;
+        Log.Info($"文件存储路径: {dataFile}");
+        Log.Info($"MySQL: {MySqlPlayerStore.SafeDescription(_cfg.MySql)}");
+
         // ---- 存储与业务 ----
-        _store = new PlayerStore(_dataPath);
+        _store = StoreFactory.Create(_cfg.MySql, dataFile);
         _baseService = new BaseService(_store);
 
         _tokens = new TokenService(Secret);
@@ -70,24 +73,21 @@ public sealed class Launcher
         _sceneService = new SceneService(_scene);
         _scene.OnPlayerLeft = (pid, mapId, x, z) => _baseService.SavePosition(pid, mapId, x, z);
 
-        _scheduler = new SceneScheduler(LooperCount, TargetFps);
+        _scheduler = new SceneScheduler(_cfg.LooperCount, _cfg.TargetFps);
         _scheduler.Attach(_scene);
         _scheduler.Start();
 
         // ---- 网关 ----
-        _gateway = new GatewayService(GatewayPort, _authService, _baseService, _sceneService);
+        _gateway = new GatewayService(_cfg.GatewayPort, _authService, _baseService, _sceneService);
         downlinkRef.Target = _gateway;
 
         // ---- HTTP 登录服 ----
-        _http = new LoginHttpServer(_store, _tokens, HttpPort, "127.0.0.1", GatewayPort);
+        _http = new LoginHttpServer(_store, _tokens, _cfg.HttpPort, "127.0.0.1", _cfg.GatewayPort);
         _http.Start();
 
         _cts = new CancellationTokenSource();
-
-        // ---- 指标循环 ----
         _ = Task.Run(() => StatsLoopAsync(_cts.Token));
 
-        // ---- 优雅退出 ----
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true;
@@ -95,7 +95,7 @@ public sealed class Launcher
             _cts.Cancel();
         };
 
-        Log.Info($"网关 :{GatewayPort}  HTTP :{HttpPort}  场景: {_scene.Name} looper={_scheduler.LooperCount} fps={TargetFps}");
+        Log.Info($"网关 :{_cfg.GatewayPort}  HTTP :{_cfg.HttpPort}  场景: {_scene.Name} looper={_scheduler.LooperCount} fps={_cfg.TargetFps}  存储={_store.Kind}");
         Log.Info("================ 启动完成 ================");
 
         try
@@ -128,19 +128,10 @@ public sealed class Launcher
         try { _gateway?.Stop(); } catch { }
         try { _http?.Stop(); } catch { }
         try { _scheduler?.Dispose(); } catch { }
+        try { _store?.Flush(); } catch (Exception ex) { Log.Error("[shutdown] flush failed", ex); }
 
-        // 把场景里所有玩家位置写回，再落盘
-        try
-        {
-            _store?.Flush();
-        }
-        catch (Exception ex)
-        {
-            Log.Error("[shutdown] flush failed", ex);
-        }
-
-        Log.Info($"关闭完成。账号 {_store?.AccountCount} / 角色 {_store?.PlayerCount}");
-        _store?.Dispose();
+        Log.Info("关闭完成。");
+        try { _store?.Dispose(); } catch { }
     }
 
     /// <summary>

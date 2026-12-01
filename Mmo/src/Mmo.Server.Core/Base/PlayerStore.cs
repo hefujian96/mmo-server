@@ -56,7 +56,7 @@ public sealed class PlayerRecord
 /// 所以先用文件跑通链路。接口按将来换 MySQL 的形状设计，M3 替换实现即可。
 /// </para>
 /// </summary>
-public sealed class PlayerStore : IDisposable
+public sealed class FilePlayerStore : IPlayerStore
 {
     private sealed class StoreFile
     {
@@ -79,7 +79,9 @@ public sealed class PlayerStore : IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    public PlayerStore(string path, int autoSaveMs = 2000)
+    public string Kind => "file";
+
+    public FilePlayerStore(string path, int autoSaveMs = 2000)
     {
         _path = path;
         Load();

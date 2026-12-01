@@ -21,7 +21,7 @@ namespace Mmo.Server.Core.Http;
 /// </summary>
 public sealed class LoginHttpServer
 {
-    private readonly PlayerStore _store;
+    private readonly IPlayerStore _store;
     private readonly TokenService _tokens;
     private readonly int _port;
     private readonly string _gatewayHost;
@@ -30,7 +30,7 @@ public sealed class LoginHttpServer
     private TcpListener _listener;
     private CancellationTokenSource _cts;
 
-    public LoginHttpServer(PlayerStore store, TokenService tokens,
+    public LoginHttpServer(IPlayerStore store, TokenService tokens,
                            int port, string gatewayHost, int gatewayPort)
     {
         _store = store;

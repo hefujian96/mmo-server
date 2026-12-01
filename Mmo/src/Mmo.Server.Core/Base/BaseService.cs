@@ -14,10 +14,10 @@ namespace Mmo.Server.Core.Base;
 /// </summary>
 public sealed class BaseService : IBaseService
 {
-    private readonly PlayerStore _store;
+    private readonly IPlayerStore _store;
     private readonly Random _rng = new();
 
-    public BaseService(PlayerStore store)
+    public BaseService(IPlayerStore store)
     {
         _store = store;
     }
