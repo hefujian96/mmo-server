@@ -46,7 +46,15 @@ public sealed class LoginHttpServer
     {
         _cts = new CancellationTokenSource();
         _listener = new TcpListener(IPAddress.Any, _port);
-        _listener.Start(64);
+
+        // Linux 上必须设 SO_REUSEADDR：否则服务重启时，8080 端口上还留着
+        // TIME_WAIT 的连接，bind 会直接失败（Address already in use）。
+        // 注意 Windows 语义不同（它允许"抢占"已绑定端口），但两边都受益于快速重启。
+        _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+
+        // backlog 从 64 提到 512：开服登录风暴时 64 的 accept 队列会溢出，
+        // 多余的 SYN 被内核丢弃，客户端表现为"连接被拒绝"。
+        _listener.Start(512);
         _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
         Log.Info($"[http] login server on 0.0.0.0:{_port}");
     }

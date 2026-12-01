@@ -224,8 +224,12 @@ public sealed class TcpServer
 
             var conn = new TcpConnection(socket);
             Metrics.ConnOpen();
-            conn.Start();
+
+            // 顺序很重要：必须先挂 OnFrame 再启动读循环。
+            // 否则读循环可能先读到客户端连上就发的第一个包（如 ReqAuth），
+            // 此时 OnFrame 还是 null，这个包会被静默丢掉。
             OnAccepted?.Invoke(conn);
+            conn.Start();
         }
     }
 
