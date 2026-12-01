@@ -1,0 +1,268 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+
+using Mmo.Shared.Protocol;
+using ProtoBuf;
+
+namespace Mmo.Shared.Rpc;
+
+/// <summary>
+/// RPC 信封。复用游戏那套 16 字节帧头，消息体就是它。
+/// </summary>
+[ProtoContract]
+public sealed class RpcEnvelope : IMessage
+{
+    /// <summary>请求 id，用于响应关联。</summary>
+    [ProtoMember(1)] public long RequestId { get; set; }
+
+    /// <summary>服务名（base / center / trade / chat / data）。</summary>
+    [ProtoMember(2)] public string Service { get; set; } = "";
+
+    /// <summary>方法 id（每个服务自己编号）。</summary>
+    [ProtoMember(3)] public int Method { get; set; }
+
+    /// <summary>业务载荷（protobuf 序列化后的 request/response）。</summary>
+    [ProtoMember(4)] public byte[] Payload { get; set; }
+
+    /// <summary>幂等键：写操作必须带，接收方去重。</summary>
+    [ProtoMember(5)] public string OpId { get; set; } = "";
+
+    /// <summary>traceId，贯穿全链路。</summary>
+    [ProtoMember(6)] public string TraceId { get; set; } = "";
+
+    /// <summary>0 = 成功。</summary>
+    [ProtoMember(7)] public int Code { get; set; }
+
+    [ProtoMember(8)] public string Error { get; set; } = "";
+
+    /// <summary>true 表示这是响应。</summary>
+    [ProtoMember(9)] public bool IsResponse { get; set; }
+}
+
+public enum RpcMethod : int
+{
+    // ---- Center: 公会 ----
+    GuildCreate = 101,
+    GuildApply = 102,
+    GuildApprove = 103,
+    GuildLeave = 104,
+    GuildInfo = 105,
+
+    // ---- Center: 好友 ----
+    FriendAdd = 201,
+    FriendRemove = 202,
+    FriendList = 203,
+
+    // ---- Center: 排行 ----
+    RankTop = 301,
+    RankMyRank = 302,
+
+    // ---- Trade: 拍卖 ----
+    AuctionList = 401,
+    AuctionSell = 402,
+    AuctionBuy = 403,
+    AuctionCancel = 404,
+
+    // ---- Trade: 邮件 ----
+    MailList = 501,
+    MailRead = 502,
+    MailClaim = 503,
+    MailSend = 504,
+
+    // ---- Chat ----
+    ChatSend = 601,
+    ChatHistory = 602,
+}
+
+/// <summary>
+/// 服务注册表。M4 用进程内字典；换成 Redis 只需替换实现（TTL + 心跳）。
+/// </summary>
+public sealed class ServiceRegistry
+{
+    private static readonly ConcurrentDictionary<string, (string host, int port)> _map = new();
+
+    public static void Register(string service, string host, int port) => _map[service] = (host, port);
+
+    public static bool TryResolve(string service, out string host, out int port)
+    {
+        if (_map.TryGetValue(service, out var v)) { host = v.host; port = v.port; return true; }
+        host = null; port = 0; return false;
+    }
+
+    public static IReadOnlyDictionary<string, (string host, int port)> All => _map;
+}
+
+/// <summary>
+/// RPC 服务端：一个 TCP 监听 + 方法表。
+/// <para>
+/// 幂等：写操作带 OpId，<see cref="OpCache"/> 记住最近的结果，重复请求直接返回上次结果。
+/// </para>
+/// </summary>
+public sealed class RpcServer : IDisposable
+{
+    public const int MaxFrame = 256 * 1024;
+
+    private readonly string _service;
+    private readonly int _port;
+    private readonly MessageRegistry _registry = MessageRegistry.CreateDefault();
+    private readonly ProtobufNetCodec _codec;
+
+    private readonly Dictionary<int, Func<RpcEnvelope, RpcEnvelope>> _handlers = new();
+    private readonly ConcurrentDictionary<string, RpcEnvelope> _opCache = new();
+    private readonly Queue<string> _opOrder = new();
+
+    private Socket _listener;
+    private CancellationTokenSource _cts;
+
+    public string Name => _service;
+    public int Port => _port;
+
+    public RpcServer(string service, int port)
+    {
+        _service = service;
+        _port = port;
+        _codec = new ProtobufNetCodec(_registry);
+        _registry.Add(Msg.RpcEnvelopeId, typeof(RpcEnvelope));
+    }
+
+    public void Register(RpcMethod method, Func<RpcEnvelope, RpcEnvelope> handler)
+        => _handlers[(int)method] = handler;
+
+    public void Start()
+    {
+        _cts = new CancellationTokenSource();
+
+        _listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        _listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        _listener.Bind(new IPEndPoint(IPAddress.Any, _port));
+        _listener.Listen(128);
+
+        ServiceRegistry.Register(_service, "127.0.0.1", _port);
+
+        _ = Task.Run(() => AcceptLoop(_cts.Token));
+        RpcLog.Info($"[rpc] {_service} 监听 :{_port}，方法 {_handlers.Count} 个");
+    }
+
+    private async Task AcceptLoop(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            Socket socket;
+            try { socket = await _listener.AcceptAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex) { RpcLog.Error("[rpc] accept failed", ex); continue; }
+
+            _ = Task.Run(() => ServeAsync(socket, ct));
+        }
+    }
+
+    private async Task ServeAsync(Socket socket, CancellationToken ct)
+    {
+        using (socket)
+        {
+            var buf = new byte[64 * 1024];
+            int len = 0;
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    int n = await socket.ReceiveAsync(buf.AsMemory(len), SocketFlags.None, ct).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    len += n;
+
+                    int offset = 0;
+                    while (len - offset >= FrameHeader.Size)
+                    {
+                        var span = buf.AsSpan(offset, len - offset);
+                        if (!FrameHeader.TryRead(span, out var header)) return;
+
+                        int total = (int)header.Length;
+                        if (span.Length < total) break;
+
+                        var req = _codec.Decode(in header, span.Slice(FrameHeader.Size, total - FrameHeader.Size)) as RpcEnvelope;
+                        offset += total;
+
+                        if (req == null) continue;
+
+                        var resp = Handle(req);
+                        resp.RequestId = req.RequestId;
+                        resp.IsResponse = true;
+                        resp.Service = req.Service;
+                        resp.TraceId = req.TraceId;
+
+                        await SendAsync(socket, resp, ct).ConfigureAwait(false);
+                    }
+
+                    if (offset > 0)
+                    {
+                        int remain = len - offset;
+                        if (remain > 0) Buffer.BlockCopy(buf, offset, buf, 0, remain);
+                        len = remain;
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { RpcLog.Debug($"[rpc] serve error: {ex.Message}"); }
+        }
+    }
+
+    private RpcEnvelope Handle(RpcEnvelope req)
+    {
+        // 幂等：同一个 OpId 直接返回上次结果
+        if (!string.IsNullOrEmpty(req.OpId) && _opCache.TryGetValue(req.OpId, out var cached))
+        {
+            RpcLog.Debug($"[rpc] 幂等命中 {req.Service}/{req.Method} op={req.OpId}");
+            return new RpcEnvelope { Code = cached.Code, Payload = cached.Payload, IsResponse = true };
+        }
+
+        if (!_handlers.TryGetValue(req.Method, out var handler))
+            return new RpcEnvelope { Code = 404, Error = $"method {req.Method} not found" };
+
+        RpcEnvelope resp;
+        try { resp = handler(req) ?? new RpcEnvelope(); }
+        catch (Exception ex)
+        {
+            RpcLog.Error($"[rpc] {req.Service}/{req.Method} 处理失败", ex);
+            return new RpcEnvelope { Code = 500, Error = ex.Message };
+        }
+
+        if (!string.IsNullOrEmpty(req.OpId))
+        {
+            _opCache[req.OpId] = new RpcEnvelope { Code = resp.Code, Payload = resp.Payload };
+            _opOrder.Enqueue(req.OpId);
+
+            // 只保留最近 1 万个幂等键
+            while (_opOrder.Count > 10000)
+            {
+                var old = _opOrder.Dequeue();
+                _opCache.TryRemove(old, out _);
+            }
+        }
+
+        return resp;
+    }
+
+    private async Task SendAsync(Socket socket, RpcEnvelope msg, CancellationToken ct)
+    {
+        var scratch = new byte[MaxFrame];
+        int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, msg, scratch);
+        if (n <= 0) return;
+
+        var frame = new byte[n];
+        Buffer.BlockCopy(scratch, 0, frame, 0, n);
+
+        await socket.SendAsync(frame, SocketFlags.None, ct).ConfigureAwait(false);
+    }
+
+    public void Dispose()
+    {
+        try { _cts?.Cancel(); } catch { }
+        try { _listener?.Close(); } catch { }
+    }
+}

@@ -70,6 +70,53 @@ public static class SceneCmd
     public const ushort ResDropSpawn = 126;     // 掉落物出现
 }
 
+/// <summary>M4 全局服务命令号。</summary>
+public static class GlobalCmd
+{
+    // Chat
+    public const ushort ReqChatSend = 100;
+    public const ushort ResChatSend = 101;
+    public const ushort ReqChatHistory = 102;
+    public const ushort ResChatHistory = 103;
+
+    // Social：好友 100~199，公会 200~299
+    public const ushort ReqFriendAdd = 100;
+    public const ushort ResFriendAdd = 101;
+    public const ushort ReqFriendRemove = 102;
+    public const ushort ResFriendRemove = 103;
+    public const ushort ReqFriendList = 104;
+    public const ushort ResFriendList = 105;
+
+    public const ushort ReqGuildCreate = 200;
+    public const ushort ResGuildCreate = 201;
+    public const ushort ReqGuildJoin = 202;
+    public const ushort ResGuildJoin = 203;
+    public const ushort ReqGuildLeave = 204;
+    public const ushort ResGuildLeave = 205;
+    public const ushort ReqGuildInfo = 206;
+    public const ushort ResGuildInfo = 207;
+
+    // Mail
+    public const ushort ReqMailList = 100;
+    public const ushort ResMailList = 101;
+    public const ushort ReqMailClaim = 102;
+    public const ushort ResMailClaim = 103;
+
+    // Trade（拍卖）
+    public const ushort ReqAuctionList = 100;
+    public const ushort ResAuctionList = 101;
+    public const ushort ReqAuctionSell = 102;
+    public const ushort ResAuctionSell = 103;
+    public const ushort ReqAuctionBuy = 104;
+    public const ushort ResAuctionBuy = 105;
+    public const ushort ReqAuctionCancel = 106;
+    public const ushort ResAuctionCancel = 107;
+
+    // Rank
+    public const ushort ReqRankTop = 100;
+    public const ushort ResRankTop = 101;
+}
+
 /// <summary>Item 模块命令号（M3）。</summary>
 public static class ItemCmd
 {
@@ -101,6 +148,9 @@ public static class FightCmd
 /// <summary>常用消息号的便捷常量。</summary>
 public static class Msg
 {
+    /// <summary>RPC 信封保留号（不走模块表）。</summary>
+    public const uint RpcEnvelopeId = 0x00FF0001;
+
     public static readonly uint ReqHeartbeat = MsgId.Make(Module.System, SystemCmd.ReqHeartbeat);
     public static readonly uint ResHeartbeat = MsgId.Make(Module.System, SystemCmd.ResHeartbeat);
     public static readonly uint ReqAuth = MsgId.Make(Module.System, SystemCmd.ReqAuth);
@@ -129,6 +179,45 @@ public static class Msg
     public static readonly uint ResPickup = MsgId.Make(Module.Scene, SceneCmd.ResPickup);
     public static readonly uint ResMonsterState = MsgId.Make(Module.Scene, SceneCmd.ResMonsterState);
     public static readonly uint ResDropSpawn = MsgId.Make(Module.Scene, SceneCmd.ResDropSpawn);
+
+    // ---- M4 ----
+    public static readonly uint ReqChatSend = MsgId.Make(Module.Chat, GlobalCmd.ReqChatSend);
+    public static readonly uint ResChatSend = MsgId.Make(Module.Chat, GlobalCmd.ResChatSend);
+    public static readonly uint ReqChatHistory = MsgId.Make(Module.Chat, GlobalCmd.ReqChatHistory);
+    public static readonly uint ResChatHistory = MsgId.Make(Module.Chat, GlobalCmd.ResChatHistory);
+
+    public static readonly uint ReqFriendAdd = MsgId.Make(Module.Social, GlobalCmd.ReqFriendAdd);
+    public static readonly uint ResFriendAdd = MsgId.Make(Module.Social, GlobalCmd.ResFriendAdd);
+    public static readonly uint ReqFriendRemove = MsgId.Make(Module.Social, GlobalCmd.ReqFriendRemove);
+    public static readonly uint ResFriendRemove = MsgId.Make(Module.Social, GlobalCmd.ResFriendRemove);
+    public static readonly uint ReqFriendList = MsgId.Make(Module.Social, GlobalCmd.ReqFriendList);
+    public static readonly uint ResFriendList = MsgId.Make(Module.Social, GlobalCmd.ResFriendList);
+
+    public static readonly uint ReqGuildCreate = MsgId.Make(Module.Social, GlobalCmd.ReqGuildCreate);
+    public static readonly uint ResGuildCreate = MsgId.Make(Module.Social, GlobalCmd.ResGuildCreate);
+    public static readonly uint ReqGuildJoin = MsgId.Make(Module.Social, GlobalCmd.ReqGuildJoin);
+    public static readonly uint ResGuildJoin = MsgId.Make(Module.Social, GlobalCmd.ResGuildJoin);
+    public static readonly uint ReqGuildLeave = MsgId.Make(Module.Social, GlobalCmd.ReqGuildLeave);
+    public static readonly uint ResGuildLeave = MsgId.Make(Module.Social, GlobalCmd.ResGuildLeave);
+    public static readonly uint ReqGuildInfo = MsgId.Make(Module.Social, GlobalCmd.ReqGuildInfo);
+    public static readonly uint ResGuildInfo = MsgId.Make(Module.Social, GlobalCmd.ResGuildInfo);
+
+    public static readonly uint ReqMailList = MsgId.Make(Module.Mail, GlobalCmd.ReqMailList);
+    public static readonly uint ResMailList = MsgId.Make(Module.Mail, GlobalCmd.ResMailList);
+    public static readonly uint ReqMailClaim = MsgId.Make(Module.Mail, GlobalCmd.ReqMailClaim);
+    public static readonly uint ResMailClaim = MsgId.Make(Module.Mail, GlobalCmd.ResMailClaim);
+
+    public static readonly uint ReqAuctionList = MsgId.Make(Module.Trade, GlobalCmd.ReqAuctionList);
+    public static readonly uint ResAuctionList = MsgId.Make(Module.Trade, GlobalCmd.ResAuctionList);
+    public static readonly uint ReqAuctionSell = MsgId.Make(Module.Trade, GlobalCmd.ReqAuctionSell);
+    public static readonly uint ResAuctionSell = MsgId.Make(Module.Trade, GlobalCmd.ResAuctionSell);
+    public static readonly uint ReqAuctionBuy = MsgId.Make(Module.Trade, GlobalCmd.ReqAuctionBuy);
+    public static readonly uint ResAuctionBuy = MsgId.Make(Module.Trade, GlobalCmd.ResAuctionBuy);
+    public static readonly uint ReqAuctionCancel = MsgId.Make(Module.Trade, GlobalCmd.ReqAuctionCancel);
+    public static readonly uint ResAuctionCancel = MsgId.Make(Module.Trade, GlobalCmd.ResAuctionCancel);
+
+    public static readonly uint ReqRankTop = MsgId.Make(Module.Rank, GlobalCmd.ReqRankTop);
+    public static readonly uint ResRankTop = MsgId.Make(Module.Rank, GlobalCmd.ResRankTop);
 
     public static readonly uint ReqPullBackpack = MsgId.Make(Module.Item, ItemCmd.ReqPullBackpack);
     public static readonly uint ResBackpack = MsgId.Make(Module.Item, ItemCmd.ResBackpack);

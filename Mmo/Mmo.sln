@@ -29,6 +29,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tools", "tools", "{07C2787E
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Rollback", "tools\Rollback\Rollback.csproj", "{4CC03103-B2C6-482F-9B2C-360D3ADE03A7}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Mmo.Server.Global", "src\Mmo.Server.Global\Mmo.Server.Global.csproj", "{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -171,6 +173,18 @@ Global
 		{4CC03103-B2C6-482F-9B2C-360D3ADE03A7}.Release|x64.Build.0 = Release|Any CPU
 		{4CC03103-B2C6-482F-9B2C-360D3ADE03A7}.Release|x86.ActiveCfg = Release|Any CPU
 		{4CC03103-B2C6-482F-9B2C-360D3ADE03A7}.Release|x86.Build.0 = Release|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Debug|x64.Build.0 = Debug|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Debug|x86.Build.0 = Debug|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Release|x64.ActiveCfg = Release|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Release|x64.Build.0 = Release|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Release|x86.ActiveCfg = Release|Any CPU
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -178,5 +192,6 @@ Global
 	GlobalSection(NestedProjects) = preSolution
 		{504AA7BA-BF21-43FD-B560-3DE487A5B14F} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{4CC03103-B2C6-482F-9B2C-360D3ADE03A7} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
+		{7DB2A6C2-D280-4AF3-821C-A1D2C70DEFED} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

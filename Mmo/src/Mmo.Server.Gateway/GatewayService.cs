@@ -20,7 +20,7 @@ namespace Mmo.Server.Gateway;
 /// 上行只做"反序列化 + 分发"，下行只做"编码一次 + 多人复用"。
 /// </para>
 /// </summary>
-public sealed class GatewayService : IClientDownlink
+public sealed partial class GatewayService : IClientDownlink
 {
     private readonly MessageRegistry _registry;
     private readonly ProtobufNetCodec _codec;
@@ -147,6 +147,11 @@ public sealed class GatewayService : IClientDownlink
 
             case var _ when msgId == Msg.ReqMoveTo:
                 HandleMoveTo(session, (ReqMoveTo)msg);
+                break;
+
+            // ---- M4：全局服务（统一转发到 RPC）----
+            case var _ when GatewayGlobalMap.ContainsKey(msgId):
+                HandleGlobal(session, msgId, msg);
                 break;
 
             // ---- M3：物品 ----

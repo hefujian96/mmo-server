@@ -13,6 +13,11 @@ public sealed class MmoConfig
     public int GatewayPort { get; set; } = 7001;
     public int HttpPort { get; set; } = 8080;
 
+    // ---- M4 全局服务端口 ----
+    public int CenterPort { get; set; } = 7101;
+    public int TradePort { get; set; } = 7102;
+    public int ChatPort { get; set; } = 7103;
+
     /// <summary>为空则强制使用文件存储。</summary>
     public string MySql { get; set; } =
         "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +

@@ -7,6 +7,7 @@ using Mmo.Core.Actor;
 using Mmo.Core.Diagnostics;
 using Mmo.Game.Combat;
 using Mmo.Server.Data;
+using Mmo.Server.Global;
 using Mmo.Game.Items;
 using Mmo.Server.Core.Auth;
 using Mmo.Server.Core.Base;
@@ -38,6 +39,7 @@ public sealed class Launcher
     private DataService _dataService;
     private AssetService _assets;
     private SnapshotService _snapshot;
+    private GlobalService _global;
     private ItemConfig _itemConfig;
     private TokenService _tokens;
     private AuthService _authService;
@@ -95,6 +97,10 @@ public sealed class Launcher
         _snapshot = new SnapshotService(_cfg.MySql, () => _assets.SnapshotAll());
         _snapshot.Start();
 
+        // ---- M4 全局服务（center / trade / chat 三个 RPC 端口）----
+        _global = new GlobalService(_cfg.MySql, _cfg.CenterPort, _cfg.TradePort, _cfg.ChatPort);
+        _global.Start();
+
         _tokens = new TokenService(Secret);
         _authService = new AuthService(_tokens);
 
@@ -119,7 +125,12 @@ public sealed class Launcher
         _scene = new WorldScene(1, mapId: 1, downlink: downlinkRef, lineIndex: 0);
         _scene.SetConfig(CombatConfig.Current);
         _sceneService = new SceneService(_scene);
-        _scene.OnPlayerLeft = (pid, mapId, x, z) => _baseService.SavePosition(pid, mapId, x, z);
+        _scene.OnPlayerLeft = (pid, mapId, x, z) =>
+        {
+            _baseService.SavePosition(pid, mapId, x, z);
+            _global?.SetOnline(pid, false);
+            _assets?.Unload(pid);
+        };
         // ⚠️ 这两个回调是在 looper 线程上触发的，里面绝对不能做 IO。
         // 查库/写库一律甩到线程池，否则一帧就被 DB 卡住（M3 会换成 DataService 批量写）。
         _scene.OnPlayerGainExp = (pid, exp, level, levelUp) =>
@@ -234,6 +245,7 @@ public sealed class Launcher
         try { _gateway?.Stop(); } catch { }
         try { _http?.Stop(); } catch { }
         try { _scheduler?.Dispose(); } catch { }
+        try { _global?.Dispose(); } catch { }
         try { _snapshot?.Dispose(); } catch { }
         try { _assets?.Dispose(); } catch (Exception ex) { Log.Error("[shutdown] asset flush failed", ex); }
         try { _dataService?.Dispose(); } catch (Exception ex) { Log.Error("[shutdown] data flush failed", ex); }

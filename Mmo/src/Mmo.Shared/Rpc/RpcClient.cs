@@ -1,0 +1,260 @@
+using System;
+using System.Collections.Concurrent;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+
+using Mmo.Shared.Protocol;
+
+namespace Mmo.Shared.Rpc;
+
+/// <summary>
+/// RPC 客户端：一条到目标服务的长连接 + 请求响应关联。
+/// <para>
+/// 语义（对应设计 §2.1）：
+/// ① 超时 3 秒
+/// ② 只对**幂等**操作重试，最多 1 次
+/// ③ 写操作必须带 OpId（接收方去重）
+/// ④ 断连时在途请求立即失败
+/// ⑤ 单连接在途上限 4096（背压）
+/// </para>
+/// </summary>
+public sealed class RpcClient : IDisposable
+{
+    public const int DefaultTimeoutMs = 3000;
+    public const int MaxInFlight = 4096;
+
+    private static readonly ConcurrentDictionary<string, RpcClient> _pool = new();
+
+    private readonly string _service;
+    private readonly MessageRegistry _registry = MessageRegistry.CreateDefault();
+    private readonly ProtobufNetCodec _codec;
+
+    private readonly ConcurrentDictionary<long, TaskCompletionSource<RpcEnvelope>> _pending = new();
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
+
+    private Socket _socket;
+    private long _reqId;
+    private int _inFlight;
+    private volatile bool _running;
+
+    private RpcClient(string service)
+    {
+        _service = service;
+        _codec = new ProtobufNetCodec(_registry);
+        _registry.Add(Msg.RpcEnvelopeId, typeof(RpcEnvelope));
+    }
+
+    /// <summary>按服务名拿客户端（进程内共享连接）。</summary>
+    public static RpcClient For(string service)
+        => _pool.GetOrAdd(service, s => new RpcClient(s));
+
+    // ================================================================
+    //  调用
+    // ================================================================
+
+    public async Task<RpcEnvelope> CallAsync(RpcMethod method, IMessage req,
+                                             int timeoutMs = DefaultTimeoutMs,
+                                             bool idempotent = false,
+                                             string opId = null,
+                                             string traceId = null)
+    {
+        if (Interlocked.Increment(ref _inFlight) > MaxInFlight)
+        {
+            Interlocked.Decrement(ref _inFlight);
+            return new RpcEnvelope { Code = 503, Error = "in-flight limit" };
+        }
+
+        try
+        {
+            var resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId).ConfigureAwait(false);
+
+            // 超时/断连 且 幂等 → 重试一次
+            if (idempotent && resp != null && resp.Code == 504)
+            {
+                RpcLog.Warn($"[rpc] {_service}/{method} 超时，幂等重试一次");
+                resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId).ConfigureAwait(false);
+            }
+
+            return resp ?? new RpcEnvelope { Code = 500, Error = "no response" };
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _inFlight);
+        }
+    }
+
+    private async Task<RpcEnvelope> CallOnceAsync(RpcMethod method, IMessage req, int timeoutMs, string opId, string traceId)
+    {
+        if (!await EnsureConnectedAsync(timeoutMs).ConfigureAwait(false))
+            return new RpcEnvelope { Code = 502, Error = "connect failed" };
+
+        long id = Interlocked.Increment(ref _reqId);
+
+        var tcs = new TaskCompletionSource<RpcEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pending[id] = tcs;
+
+        var env = new RpcEnvelope
+        {
+            RequestId = id,
+            Service = _service,
+            Method = (int)method,
+            Payload = Serialize(req),
+            OpId = opId ?? "",
+            TraceId = traceId ?? "",
+        };
+
+        try
+        {
+            await SendAsync(env).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _pending.TryRemove(id, out _);
+            RpcLog.Warn($"[rpc] {_service}/{method} 发送失败：{ex.Message}");
+            return new RpcEnvelope { Code = 502, Error = ex.Message };
+        }
+
+        // 超时
+        using var cts = new CancellationTokenSource(timeoutMs);
+        var timeoutTask = Task.Delay(Timeout.Infinite, cts.Token);
+
+        var done = await Task.WhenAny(tcs.Task, timeoutTask).ConfigureAwait(false);
+        if (done == tcs.Task)
+        {
+            cts.Cancel();
+            _pending.TryRemove(id, out _);
+            return await tcs.Task.ConfigureAwait(false);
+        }
+
+        _pending.TryRemove(id, out _);
+        return new RpcEnvelope { Code = 504, Error = "timeout" };
+    }
+
+    private byte[] Serialize(IMessage msg)
+    {
+        var buf = new byte[64 * 1024];
+        int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, msg, buf);
+        if (n <= FrameHeader.Size) return Array.Empty<byte>();
+        var payload = new byte[n - FrameHeader.Size];
+        Buffer.BlockCopy(buf, FrameHeader.Size, payload, 0, payload.Length);
+        return payload;
+    }
+
+    // ================================================================
+    //  连接
+    // ================================================================
+
+    private async Task<bool> EnsureConnectedAsync(int timeoutMs)
+    {
+        if (_socket != null && _running) return true;
+
+        if (!ServiceRegistry.TryResolve(_service, out string host, out int port))
+        {
+            RpcLog.Warn($"[rpc] 服务 {_service} 未注册");
+            return false;
+        }
+
+        try
+        {
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.NoDelay = true;
+
+            using var cts = new CancellationTokenSource(timeoutMs);
+            await socket.ConnectAsync(host, port, cts.Token).ConfigureAwait(false);
+
+            _socket = socket;
+            _running = true;
+
+            _ = Task.Run(ReceiveLoopAsync);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RpcLog.Warn($"[rpc] 连接 {_service} @{host}:{port} 失败：{ex.Message}");
+            return false;
+        }
+    }
+
+    private async Task ReceiveLoopAsync()
+    {
+        var socket = _socket;
+        var buf = new byte[64 * 1024];
+        int len = 0;
+
+        try
+        {
+            while (_running && socket.Connected)
+            {
+                int n = await socket.ReceiveAsync(buf.AsMemory(len), SocketFlags.None).ConfigureAwait(false);
+                if (n <= 0) break;
+                len += n;
+
+                int offset = 0;
+                while (len - offset >= FrameHeader.Size)
+                {
+                    var span = buf.AsSpan(offset, len - offset);
+                    if (!FrameHeader.TryRead(span, out var header)) { _running = false; return; }
+
+                    int total = (int)header.Length;
+                    if (span.Length < total) break;
+
+                    var resp = _codec.Decode(in header, span.Slice(FrameHeader.Size, total - FrameHeader.Size)) as RpcEnvelope;
+                    offset += total;
+
+                    if (resp != null && _pending.TryRemove(resp.RequestId, out var tcs))
+                        tcs.TrySetResult(resp);
+                }
+
+                if (offset > 0)
+                {
+                    int remain = len - offset;
+                    if (remain > 0) Buffer.BlockCopy(buf, offset, buf, 0, remain);
+                    len = remain;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RpcLog.Debug($"[rpc] {_service} 接收循环结束：{ex.Message}");
+        }
+        finally
+        {
+            _running = false;
+
+            // 在途请求立即失败（不能永远挂着）
+            foreach (var kv in _pending)
+            {
+                kv.Value.TrySetResult(new RpcEnvelope { Code = 502, Error = "disconnected", RequestId = kv.Key });
+                _pending.TryRemove(kv.Key, out _);
+            }
+        }
+    }
+
+    private async Task SendAsync(RpcEnvelope env)
+    {
+        var scratch = new byte[256 * 1024];
+        int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, env, scratch);
+        if (n <= 0) throw new InvalidOperationException("encode failed");
+
+        var frame = new byte[n];
+        Buffer.BlockCopy(scratch, 0, frame, 0, n);
+
+        await _sendLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var socket = _socket ?? throw new InvalidOperationException("not connected");
+            await socket.SendAsync(frame, SocketFlags.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    public void Dispose()
+    {
+        _running = false;
+        try { _socket?.Close(); } catch { }
+    }
+}

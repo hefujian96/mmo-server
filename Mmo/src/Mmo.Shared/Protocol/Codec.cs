@@ -87,6 +87,45 @@ public sealed class MessageRegistry
         r.Add(Msg.ResDestroyItem, typeof(ResDestroyItem));
         r.Add(Msg.ResItemChanged, typeof(ResItemChanged));
 
+        // ---- M4 全局 ----
+        r.Add(Msg.ReqChatSend, typeof(ReqChatSend));
+        r.Add(Msg.ResChatSend, typeof(ResChat));
+        r.Add(Msg.ReqChatHistory, typeof(ReqChatHistory));
+        r.Add(Msg.ResChatHistory, typeof(ResChat));
+
+        r.Add(Msg.ReqFriendAdd, typeof(ReqFriendAdd));
+        r.Add(Msg.ResFriendAdd, typeof(ResFriend));
+        r.Add(Msg.ReqFriendRemove, typeof(ReqFriendRemove));
+        r.Add(Msg.ResFriendRemove, typeof(ResFriend));
+        r.Add(Msg.ReqFriendList, typeof(ReqFriendList));
+        r.Add(Msg.ResFriendList, typeof(ResFriend));
+
+        r.Add(Msg.ReqGuildCreate, typeof(ReqGuildCreate));
+        r.Add(Msg.ResGuildCreate, typeof(ResGuild));
+        r.Add(Msg.ReqGuildJoin, typeof(ReqGuildJoin));
+        r.Add(Msg.ResGuildJoin, typeof(ResGuild));
+        r.Add(Msg.ReqGuildLeave, typeof(ReqGuildLeave));
+        r.Add(Msg.ResGuildLeave, typeof(ResGuild));
+        r.Add(Msg.ReqGuildInfo, typeof(ReqGuildInfo));
+        r.Add(Msg.ResGuildInfo, typeof(ResGuild));
+
+        r.Add(Msg.ReqMailList, typeof(ReqMailList));
+        r.Add(Msg.ResMailList, typeof(ResMail));
+        r.Add(Msg.ReqMailClaim, typeof(ReqMailClaim));
+        r.Add(Msg.ResMailClaim, typeof(ResMail));
+
+        r.Add(Msg.ReqAuctionList, typeof(ReqAuctionList));
+        r.Add(Msg.ResAuctionList, typeof(ResAuction));
+        r.Add(Msg.ReqAuctionSell, typeof(ReqAuctionSell));
+        r.Add(Msg.ResAuctionSell, typeof(ResAuction));
+        r.Add(Msg.ReqAuctionBuy, typeof(ReqAuctionBuy));
+        r.Add(Msg.ResAuctionBuy, typeof(ResAuction));
+        r.Add(Msg.ReqAuctionCancel, typeof(ReqAuctionCancel));
+        r.Add(Msg.ResAuctionCancel, typeof(ResAuction));
+
+        r.Add(Msg.ReqRankTop, typeof(ReqRankTop));
+        r.Add(Msg.ResRankTop, typeof(ResRank));
+
         return r;
     }
 }
