@@ -40,7 +40,7 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
-        Console.OutputEncoding = Encoding.UTF8;
+        try { Console.OutputEncoding = Encoding.UTF8; } catch { }
 
         int httpPort = args.Length > 0 ? int.Parse(args[0]) : 8080;
         string name = args.Length > 1 ? args[1] : "bot";

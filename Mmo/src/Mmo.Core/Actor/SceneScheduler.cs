@@ -41,8 +41,13 @@ public sealed class SceneScheduler : IDisposable
             {
                 Name = $"looper-{i}",
                 IsBackground = true,
-                Priority = ThreadPriority.AboveNormal,
             };
+
+            // Linux 上 Thread.Priority 不生效（.NET 不映射到 nice），部分平台还会抛异常。
+            // 所以：能设就设，设不上就忽略——不能因为优先级让服务起不来。
+            try { looper.Thread.Priority = ThreadPriority.AboveNormal; }
+            catch (PlatformNotSupportedException) { }
+            catch (Exception) { }
             _loopers[i] = looper;
         }
     }

@@ -130,8 +130,11 @@ public sealed class FilePlayerStore : IPlayerStore
 
                 var tmp = _path + ".tmp";
                 File.WriteAllText(tmp, JsonSerializer.Serialize(_data, JsonOpts));
-                if (File.Exists(_path)) File.Delete(_path);
-                File.Move(tmp, _path);
+                // 跨平台原子替换：
+                //   Unix  → rename()，原子
+                //   Windows → MoveFileEx(REPLACE_EXISTING)
+                // 旧写法"先 Delete 再 Move"在两步之间崩溃会丢掉整个存档。
+                File.Move(tmp, _path, overwrite: true);
 
                 _dirty = false;
                 Interlocked.Increment(ref Metrics.StoreSave);

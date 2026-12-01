@@ -1,0 +1,47 @@
+[Unit]
+Description=MmoLite Game Server
+Documentation=file:///opt/mmolite/README-linux.md
+After=network-online.target mysql.service redis.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mmo
+Group=mmo
+WorkingDirectory=/opt/mmolite
+ExecStart=/usr/bin/dotnet /opt/mmolite/Mmo.Server.Launcher.dll
+
+# ---- 关键：优雅关闭 ----
+# 默认 KillSignal 就是 SIGTERM，这里显式写出来提醒：
+# 程序必须注册 SIGTERM，否则 30 秒后会被 SIGKILL，内存数据丢失。
+KillSignal=SIGTERM
+# 给程序 30 秒把所有在线玩家的数据 flush 完
+TimeoutStopSec=30
+# 万一 SIGTERM 没生效，再补一个 SIGINT
+SendSIGKILL=yes
+
+# ---- 重启策略 ----
+Restart=always
+RestartSec=3
+
+# ---- 资源 ----
+# 万人单区约需 15~20 核；这里先给宽松上限，按实测调
+LimitNOFILE=65535
+LimitCORE=infinity
+
+# ---- 环境 ----
+Environment=DOTNET_TIEREDPGO=1
+# 容器/精简系统没有 ICU 时兜底（csproj 里已设 InvariantGlobalization）
+Environment=DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+Environment=LANG=C.UTF-8
+# 需要覆盖配置时用环境变量（优先级高于 server.json）
+#Environment=MMO_MYSQL=Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;SslMode=None;AllowPublicKeyRetrieval=True;
+#Environment=MMO_GATEWAY_PORT=7001
+#Environment=MMO_HTTP_PORT=8080
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mmolite
+
+[Install]
+WantedBy=multi-user.target

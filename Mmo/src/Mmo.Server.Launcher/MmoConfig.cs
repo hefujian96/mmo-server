@@ -54,6 +54,41 @@ public sealed class MmoConfig
             }
         }
 
+        ApplyEnvironmentOverrides(cfg);
         return cfg;
+    }
+
+    /// <summary>
+    /// 环境变量覆盖。容器/systemd 里改配置不用重新打镜像：
+    /// <code>
+    /// MMO_MYSQL          完整连接串
+    /// MMO_GATEWAY_PORT   网关端口
+    /// MMO_HTTP_PORT      登录服端口
+    /// MMO_LOOPER         looper 线程数
+    /// MMO_FPS            逻辑帧率
+    /// MMO_DATA_FILE      文件存储兜底路径
+    /// </code>
+    /// </summary>
+    private static void ApplyEnvironmentOverrides(MmoConfig cfg)
+    {
+        string env;
+
+        env = Environment.GetEnvironmentVariable("MMO_MYSQL");
+        if (!string.IsNullOrWhiteSpace(env)) cfg.MySql = env;
+
+        env = Environment.GetEnvironmentVariable("MMO_GATEWAY_PORT");
+        if (int.TryParse(env, out int gw) && gw > 0) cfg.GatewayPort = gw;
+
+        env = Environment.GetEnvironmentVariable("MMO_HTTP_PORT");
+        if (int.TryParse(env, out int http) && http > 0) cfg.HttpPort = http;
+
+        env = Environment.GetEnvironmentVariable("MMO_LOOPER");
+        if (int.TryParse(env, out int looper) && looper > 0) cfg.LooperCount = looper;
+
+        env = Environment.GetEnvironmentVariable("MMO_FPS");
+        if (int.TryParse(env, out int fps) && fps > 0) cfg.TargetFps = fps;
+
+        env = Environment.GetEnvironmentVariable("MMO_DATA_FILE");
+        if (!string.IsNullOrWhiteSpace(env)) cfg.DataFile = env;
     }
 }

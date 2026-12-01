@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Mmo.Core.Actor;
@@ -38,6 +39,8 @@ public sealed class Launcher
     private LoginHttpServer _http;
 
     private CancellationTokenSource _cts;
+    private PosixSignalRegistration _sigtermReg;
+    private int _shutdownRequested;
 
     public Launcher(string fallbackDataPath)
     {
@@ -88,12 +91,7 @@ public sealed class Launcher
         _cts = new CancellationTokenSource();
         _ = Task.Run(() => StatsLoopAsync(_cts.Token));
 
-        Console.CancelKeyPress += (_, e) =>
-        {
-            e.Cancel = true;
-            Log.Info("收到 Ctrl+C，开始关闭…");
-            _cts.Cancel();
-        };
+        RegisterShutdownHandlers();
 
         Log.Info($"网关 :{_cfg.GatewayPort}  HTTP :{_cfg.HttpPort}  场景: {_scene.Name} looper={_scheduler.LooperCount} fps={_cfg.TargetFps}  存储={_store.Kind}");
         Log.Info("================ 启动完成 ================");
@@ -105,6 +103,50 @@ public sealed class Launcher
         catch (OperationCanceledException) { }
 
         Shutdown();
+    }
+
+    /// <summary>
+    /// 注册关闭信号。
+    /// <para>
+    /// Windows：Ctrl+C → CancelKeyPress。
+    /// Linux：kill / systemd stop / docker stop 发的是 **SIGTERM**，
+    ///        必须显式注册，否则进程被直接杀掉，内存数据来不及 flush。
+    /// </para>
+    /// </summary>
+    private void RegisterShutdownHandlers()
+    {
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            RequestShutdown("Ctrl+C / SIGINT");
+        };
+
+        try
+        {
+            _sigtermReg = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+            {
+                ctx.Cancel = true;              // 阻止默认的立即退出
+                RequestShutdown("SIGTERM");
+            });
+            Log.Info("[shutdown] 已注册 SIGTERM（Linux kill / systemd / docker stop）");
+        }
+        catch (PlatformNotSupportedException)
+        {
+            Log.Debug("[shutdown] 本平台不支持 SIGTERM 注册");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[shutdown] SIGTERM 注册失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>幂等：多个信号源同时到达只关一次。</summary>
+    private void RequestShutdown(string source)
+    {
+        if (Interlocked.Exchange(ref _shutdownRequested, 1) != 0) return;
+
+        Log.Info($"收到关闭信号（{source}），开始关闭…");
+        try { _cts?.Cancel(); } catch { }
     }
 
     private async Task StatsLoopAsync(CancellationToken ct)
@@ -125,6 +167,7 @@ public sealed class Launcher
     {
         Log.Info("正在关闭…");
 
+        try { _sigtermReg?.Dispose(); } catch { }
         try { _gateway?.Stop(); } catch { }
         try { _http?.Stop(); } catch { }
         try { _scheduler?.Dispose(); } catch { }
