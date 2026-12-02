@@ -14,9 +14,9 @@ public sealed class MmoConfig
     public int HttpPort { get; set; } = 8080;
 
     // ---- M4 全局服务端口 ----
-    public int CenterPort { get; set; } = 7101;
-    public int TradePort { get; set; } = 7102;
-    public int ChatPort { get; set; } = 7103;
+    public int CenterPort { get; set; } = 7204;
+    public int TradePort { get; set; } = 7205;
+    public int ChatPort { get; set; } = 7206;
 
     /// <summary>为空则强制使用文件存储。</summary>
     public string MySql { get; set; } =

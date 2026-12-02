@@ -74,6 +74,20 @@ public enum RpcMethod : int
     MailClaim = 503,
     MailSend = 504,
 
+    // ---- Base（M5 拆进程）----
+    PlayerList = 1001,
+    SelectPlayer = 1002,
+    GetSpatial = 1003,
+    Backpack = 1004,
+    Equip = 1005,
+    Unequip = 1006,
+    DestroyItem = 1007,
+    SavePosition = 1008,
+    AddItem = 1009,
+    AddCoin = 1010,
+    GainExp = 1011,
+    Offline = 1012,
+
     // ---- Chat ----
     ChatSend = 601,
     ChatHistory = 602,

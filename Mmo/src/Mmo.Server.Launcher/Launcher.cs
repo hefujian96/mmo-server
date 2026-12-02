@@ -8,6 +8,9 @@ using Mmo.Core.Diagnostics;
 using Mmo.Game.Combat;
 using Mmo.Server.Data;
 using Mmo.Server.Global;
+using Mmo.Server.Gateway.Rpc;
+using Mmo.Shared.Rpc;
+using Mmo.Shared.Messages;
 using Mmo.Game.Items;
 using Mmo.Server.Core.Auth;
 using Mmo.Server.Core.Base;
@@ -35,9 +38,9 @@ public sealed class Launcher
     private WorldScene _scene;
     private SceneService _sceneService;
     private IPlayerStore _store;
-    private BaseService _baseService;
+    private Mmo.Shared.Contracts.IBaseService _baseService;
     private DataService _dataService;
-    private AssetService _assets;
+    private Mmo.Shared.Contracts.IAssetService _assets;
     private SnapshotService _snapshot;
     private GlobalService _global;
     private ItemConfig _itemConfig;
@@ -67,35 +70,31 @@ public sealed class Launcher
 
         ItemIdGen.Configure(1);
 
+        // ---- M5：服务发现（静态配置，所有进程读同一份 services.json）----
+        var catalogPath = ServiceCatalog.FindDefault(baseDir);
+        if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
+
         string dataFile = string.IsNullOrWhiteSpace(_cfg.DataFile) ? _fallbackDataPath : _cfg.DataFile;
         Log.Info($"文件存储路径: {dataFile}");
         Log.Info($"MySQL: {MySqlPlayerStore.SafeDescription(_cfg.MySql)}");
 
         // ---- 存储与业务 ----
         _store = StoreFactory.Create(_cfg.MySql, dataFile);
-        _baseService = new BaseService(_store);
+        // BaseService 已迁到 Base 进程（见 Mmo.Server.Base）
 
-        // ---- M3 数据层 ----
+        // ---- M5：Base 是独立进程，网关只拿它的远程实现 ----
+        var baseClient = new BaseRpcClient();
+        _baseService = baseClient;
+        _assets = baseClient;
+
+        // 物品配置仍然需要（网关要响应客户端查询时做轻校验）
         var itemCfgPath = ItemConfig.FindDefaultFile(baseDir);
         if (itemCfgPath != null)
         {
             _itemConfig = ItemConfig.LoadFromFile(itemCfgPath);
-            if (_itemConfig != null)
-            {
-                ItemConfig.Current = _itemConfig;
-                Log.Info($"[config] 物品表 v{_itemConfig.Version}: {_itemConfig.Count} 项  ← {itemCfgPath}");
-            }
+            if (_itemConfig != null) ItemConfig.Current = _itemConfig;
         }
         _itemConfig ??= ItemConfig.Empty;
-
-        _dataService = new DataService(_cfg.MySql);
-        _dataService.Start();
-
-        var repo = new PlayerDataRepository(_cfg.MySql, _itemConfig);
-        _assets = new AssetService(repo, _dataService, _itemConfig);
-
-        _snapshot = new SnapshotService(_cfg.MySql, () => _assets.SnapshotAll());
-        _snapshot.Start();
 
         // ---- M4 全局服务（center / trade / chat 三个 RPC 端口）----
         _global = new GlobalService(_cfg.MySql, _cfg.CenterPort, _cfg.TradePort, _cfg.ChatPort);
@@ -127,14 +126,33 @@ public sealed class Launcher
         _sceneService = new SceneService(_scene);
         _scene.OnPlayerLeft = (pid, mapId, x, z) =>
         {
-            _baseService.SavePosition(pid, mapId, x, z);
             _global?.SetOnline(pid, false);
-            _assets?.Unload(pid);
+
+            // Base 是独立进程：位置和下线都用 RPC 通知
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    string trace = Mmo.Shared.Common.Trace.Next();
+                    var op = RpcCodec.MakeOpId(pid, 0, trace);
+
+                    await RpcClient.For("base").CallAsync(RpcMethod.SavePosition,
+                        new RpcSavePosReq { MapId = mapId, X = x, Z = z }, 2000, true, op).ConfigureAwait(false);
+
+                    await RpcClient.For("base").CallAsync(RpcMethod.Offline,
+                        new RpcOfflineReq { PlayerId = pid }, 2000, true, op).ConfigureAwait(false);
+                }
+                catch (Exception ex) { Log.Warn($"[base-rpc] leave notify failed: {ex.Message}"); }
+            });
         };
         // ⚠️ 这两个回调是在 looper 线程上触发的，里面绝对不能做 IO。
         // 查库/写库一律甩到线程池，否则一帧就被 DB 卡住（M3 会换成 DataService 批量写）。
         _scene.OnPlayerGainExp = (pid, exp, level, levelUp) =>
-            _ = Task.Run(() => _baseService.GainExp(pid, exp, level));
+            _ = Task.Run(() => RpcClient.For("base").CallAsync(
+                    RpcMethod.GainExp,
+                    new Mmo.Shared.Messages.RpcGainExpReq { Exp = exp, Level = level },
+                    2000, idempotent: true,
+                    opId: RpcCodec.MakeOpId(pid, 0, Mmo.Shared.Common.Trace.Next())));
 
         _scene.OnPlayerGainItem = (pid, tid, num, instId) =>
             _ = Task.Run(() =>
@@ -233,7 +251,7 @@ public sealed class Launcher
                      $"looper[{_scheduler.Describe()}]");
             Log.Info($"[stats] {Metrics.Snapshot()}");
             Log.Info($"[stats] {Metrics.SceneSnapshot()}");
-            if (_dataService != null) Log.Info($"[stats] data: {_dataService.Stats}");
+
         }
     }
 
@@ -246,9 +264,6 @@ public sealed class Launcher
         try { _http?.Stop(); } catch { }
         try { _scheduler?.Dispose(); } catch { }
         try { _global?.Dispose(); } catch { }
-        try { _snapshot?.Dispose(); } catch { }
-        try { _assets?.Dispose(); } catch (Exception ex) { Log.Error("[shutdown] asset flush failed", ex); }
-        try { _dataService?.Dispose(); } catch (Exception ex) { Log.Error("[shutdown] data flush failed", ex); }
         try { _store?.Flush(); } catch (Exception ex) { Log.Error("[shutdown] flush failed", ex); }
 
         Log.Info("关闭完成。");
