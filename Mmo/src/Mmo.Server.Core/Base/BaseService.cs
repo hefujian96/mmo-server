@@ -17,6 +17,35 @@ public sealed class BaseService : IBaseService
     private readonly IPlayerStore _store;
     private readonly Random _rng = new();
 
+    /// <summary>
+    /// 短 TTL 的玩家档案缓存（M5-12）。
+    /// <para>
+    /// 登录链路会连续查同一个玩家两次：<c>SelectPlayer</c> 一次、<c>GetSpatial</c> 再一次。
+    /// 这里缓存 30 秒，把"进图"的那次查询消掉。
+    /// </para>
+    /// <para>
+    /// **只缓存读结果**，写路径（位置/经验/物品）都会主动失效，不会有脏读。
+    /// </para>
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, (PlayerRecord rec, long expireAt)> _recent = new();
+
+    private const int RecentTtlMs = 30_000;
+
+    private static long NowMs() => Environment.TickCount64;
+
+    private async Task<PlayerRecord> LoadPlayerAsync(long playerId)
+    {
+        if (_recent.TryGetValue(playerId, out var hit) && hit.expireAt > NowMs())
+            return hit.rec;
+
+        var p = await _store.GetPlayerAsync(playerId).ConfigureAwait(false);
+        if (p != null) _recent[playerId] = (p, NowMs() + RecentTtlMs);
+        return p;
+    }
+
+    /// <summary>写路径后失效缓存。</summary>
+    private void Invalidate(long playerId) => _recent.TryRemove(playerId, out _);
+
     public BaseService(IPlayerStore store)
     {
         _store = store;
@@ -63,7 +92,7 @@ public sealed class BaseService : IBaseService
 
     public async Task<SelectResult> SelectPlayerAsync(long playerId)
     {
-        var p = await _store.GetPlayerAsync(playerId).ConfigureAwait(false);
+        var p = await LoadPlayerAsync(playerId).ConfigureAwait(false);
         if (p == null)
             return new SelectResult { Code = ErrorCode.PlayerNotFound };
 
@@ -87,7 +116,7 @@ public sealed class BaseService : IBaseService
 
     public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId)
     {
-        var p = await _store.GetPlayerAsync(playerId).ConfigureAwait(false);
+        var p = await LoadPlayerAsync(playerId).ConfigureAwait(false);
         if (p == null) return null;
 
         // M1：进场景时回满血（没有战斗，先这样）
@@ -125,6 +154,7 @@ public sealed class BaseService : IBaseService
     /// <summary>打怪获得经验（M2：直接写库；M3 换 DataService 批量写）。</summary>
     public void GainExp(long playerId, long exp, int level)
     {
+        Invalidate(playerId);
         var p = _store.GetPlayer(playerId);
         if (p == null) return;
         long newExp = p.Exp + exp;
@@ -140,5 +170,8 @@ public sealed class BaseService : IBaseService
     }
 
     public void SavePosition(long playerId, int mapId, float x, float z)
-        => _store.UpdatePosition(playerId, mapId, x, z);
+    {
+        Invalidate(playerId);
+        _store.UpdatePosition(playerId, mapId, x, z);
+    }
 }
