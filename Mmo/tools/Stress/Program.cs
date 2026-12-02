@@ -45,9 +45,10 @@ internal static class Program
         int count = args.Length > 1 ? int.Parse(args[1]) : 200;
         int seconds = args.Length > 2 ? int.Parse(args[2]) : 30;
         int rampPerSec = args.Length > 3 ? int.Parse(args[3]) : 50;
+        string prefix = args.Length > 4 ? args[4] : "s";   // 多压测进程时避免重名
 
         Console.WriteLine("================ Mmo 压测 ================");
-        Console.WriteLine($"目标 http://127.0.0.1:{httpPort}  并发={count}  时长={seconds}s  放量={rampPerSec}/s");
+        Console.WriteLine($"目标 http://127.0.0.1:{httpPort}  并发={count}  时长={seconds}s  放量={rampPerSec}/s  前缀={prefix}");
         Console.WriteLine();
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(seconds + 60));
@@ -71,7 +72,7 @@ internal static class Program
         {
             if (cts.IsCancellationRequested) break;
 
-            clients.Add(new StressClient(i, httpPort));
+            clients.Add(new StressClient(i, httpPort, prefix));
 
             if ((i + 1) % rampPerSec == 0)
             {
@@ -156,10 +157,13 @@ internal static class Program
 
         private TaskCompletionSource<ResPlayerList> _listTcs;
 
-        public StressClient(int index, int httpPort)
+        private readonly string _prefix;
+
+        public StressClient(int index, int httpPort, string prefix)
         {
             _index = index;
             _httpPort = httpPort;
+            _prefix = prefix;
             _rng = new Random(index * 7919 + 13);
             _ = Task.Run(RunAsync);
         }
@@ -171,7 +175,7 @@ internal static class Program
                 var sw = Stopwatch.StartNew();
 
                 // 1) HTTP 登录
-                string name = $"s{_index}_{DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 100000}";
+                string name = $"{_prefix}{_index}_{DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 100000}";
                 var loginResp = await Http.PostAsync($"http://127.0.0.1:{_httpPort}/login",
                     new StringContent(JsonSerializer.Serialize(new { name }), Encoding.UTF8, "application/json"),
                     _cts.Token).ConfigureAwait(false);
