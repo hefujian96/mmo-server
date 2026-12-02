@@ -78,7 +78,7 @@ public sealed class Launcher
         _assets = new BaseRpcClient();
 
         // ---- 网关 ----
-        _gateway = new GatewayService(_cfg.GatewayPort, _authService, new BaseRpcClient(), _sceneService, _assets);
+        _gateway = new GatewayService(_cfg.GatewayPort, _authService, new BaseRpcClient(), _sceneService);
 
         // ---- 场景反向推送入口 ----
         _pushServer = new GatewayPushServer(_cfg.GatewayRpcPort,

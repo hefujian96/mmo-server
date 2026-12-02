@@ -119,6 +119,27 @@ public sealed class AssetService : IAssetService, IDisposable
         }
     }
 
+    /// <summary>
+    /// 托管：把物品从背包原子扣走，返回它的 tid/num。
+    /// <para>拍卖上架用它——**扣物品这件事只在 Base 里做**，Trade 不碰资产。</para>
+    /// </summary>
+    public int Escrow(long playerId, long instanceId, out int tid, out int num)
+    {
+        tid = 0;
+        num = 0;
+
+        var p = Get(playerId);
+        if (p == null) return ErrorCode.PlayerNotFound;
+
+        var item = p.Bag.Get(instanceId);
+        if (item == null) return ErrorCode.ItemNotFound;
+
+        tid = item.Tid;
+        num = item.Num;
+
+        return Destroy(playerId, instanceId, num, Trace.Next());
+    }
+
     /// <summary>销毁物品。</summary>
     public int Destroy(long playerId, long instanceId, int num, string traceId)
     {

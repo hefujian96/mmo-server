@@ -89,6 +89,9 @@ public enum RpcMethod : int
     GainExp = 1011,
     Offline = 1012,
 
+    /// <summary>托管：从背包原子扣走一件物品，返回 tid/num（拍卖上架用）。</summary>
+    EscrowItem = 1013,
+
     // ---- Scene（M5-2 拆进程）----
     EnterScene = 2001,
     LeaveScene = 2002,

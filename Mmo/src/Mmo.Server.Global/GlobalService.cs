@@ -488,9 +488,40 @@ public sealed class GlobalService : IDisposable
         }
     }
 
+    /// <summary>调 Base 的 RPC（Trade 不直接碰资产）。</summary>
+    private static RpcEnvelope CallBase(RpcMethod method, IMessage req, long pid)
+    {
+        try
+        {
+            return RpcClient.For("base")
+                .CallAsync(method, req, 3000, idempotent: false,
+                           opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()))
+                .GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[trade] 调 Base {method} 失败", ex);
+            return new RpcEnvelope { Code = ErrorCode.SystemErr };
+        }
+    }
+
     private IMessage AuctionSell(long pid, ReqAuctionSell req)
     {
         if (req.Price <= 0) return new ResAuction { Code = ErrorCode.InvalidParam, Message = "价格非法" };
+
+        // 托管：物品从卖家背包原子扣走（在 Base 里完成，Trade 不碰资产）
+        var escrowResp = CallBase(RpcMethod.EscrowItem, new RpcEscrowReq { InstanceId = req.InstanceId }, pid);
+        var escrow = RpcCodec.Deserialize<RpcEscrowResp>(escrowResp.Payload);
+
+        if (escrowResp.Code != 0 || escrow.Code != 0)
+        {
+            int code = escrow.Code != 0 ? escrow.Code : escrowResp.Code;
+            Log.Warn($"[trade] 托管失败 pid={pid} inst={req.InstanceId} code={code}");
+            return new ResAuction { Code = code, Message = "上架失败" };
+        }
+
+        int escrowTid = escrow.Tid;
+        int escrowNum = escrow.Num;
 
         lock (_lock)
         {
@@ -499,8 +530,8 @@ public sealed class GlobalService : IDisposable
                 Id = _nextAuctionId++,
                 SellerPid = pid,
                 InstanceId = req.InstanceId,
-                Tid = req.Tid,
-                Num = req.Num <= 0 ? 1 : req.Num,
+                Tid = escrowTid,
+                Num = escrowNum <= 0 ? 1 : escrowNum,
                 Price = req.Price,
                 Status = 0,
                 ExpireAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 48 * 3600,
@@ -621,6 +652,14 @@ public sealed class GlobalService : IDisposable
 
             m.Status = 2;
             SaveMail(m);
+
+            // 发放附件：Trade 只负责"发起发放"，真正加资产在 Base
+            if (m.Coin > 0)
+                CallBase(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = m.Coin, Reason = "mail_claim" }, m.ToPid);
+
+            if (m.ItemTid > 0 && m.ItemNum > 0)
+                CallBase(RpcMethod.AddItem,
+                    new RpcAddItemReq { Tid = m.ItemTid, Num = m.ItemNum, Reason = "mail_claim" }, m.ToPid);
 
             return new ResMail
             {

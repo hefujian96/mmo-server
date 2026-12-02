@@ -245,6 +245,15 @@ internal static class Program
             return Ok(new RpcAck());
         });
 
+        _rpc.Register(RpcMethod.EscrowItem, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<RpcEscrowReq>(env.Payload);
+
+            int code = _assets.Escrow(pid, req.InstanceId, out int tid, out int num);
+            return Ok(new RpcEscrowResp { Code = code, Tid = tid, Num = num });
+        });
+
         _rpc.Register(RpcMethod.Offline, env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);

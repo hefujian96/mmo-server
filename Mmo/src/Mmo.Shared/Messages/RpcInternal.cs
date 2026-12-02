@@ -76,3 +76,18 @@ public sealed class RpcOfflineReq : IMessage
 {
     [ProtoMember(1)] public long PlayerId { get; set; }
 }
+/// <summary>托管请求（Trade → Base）。</summary>
+[ProtoContract]
+public sealed class RpcEscrowReq : IMessage
+{
+    [ProtoMember(1)] public long InstanceId { get; set; }
+    [ProtoMember(2)] public int Num { get; set; }
+}
+
+[ProtoContract]
+public sealed class RpcEscrowResp : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public int Tid { get; set; }
+    [ProtoMember(3)] public int Num { get; set; }
+}
