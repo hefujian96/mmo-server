@@ -1,57 +1,65 @@
-# 启动分布式服务（M5）
-# 用法： .\run-all.ps1            启动全部
-#        .\run-all.ps1 -Only base  只启动某个
+# Start all Mmo service processes (M5 distributed)
+# Usage: .\run-all.ps1          start all and keep alive
+#        .\run-all.ps1 -Stop    stop all
 param(
-    [string]$Only = "",
+    [switch]$Stop,
     [string]$Config = "Debug"
 )
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Procs = @()
 
-function Start-Svc([string]$name, [string]$proj, [int]$port, [string[]]$argsList) {
-    $dir = Join-Path $Root "src\$proj\bin\$Config\net8.0"
-    if (-not (Test-Path $dir)) {
-        Write-Host "  [跳过] $name —— 先编译：dotnet build $proj" -ForegroundColor Yellow
-        return $null
+$Services = @(
+    @{ Name = "Base";    Exe = "Mmo.Server.BaseHost";   Proj = "Mmo.Server.Base";      Port = 7201 },
+    @{ Name = "Scene";   Exe = "Mmo.Server.SceneHost";  Proj = "Mmo.Server.SceneHost"; Port = 7202 },
+    @{ Name = "Center";  Exe = "Mmo.Server.CenterHost"; Proj = "Mmo.Server.CenterHost";Port = 7204 },
+    @{ Name = "Trade";   Exe = "Mmo.Server.TradeHost";  Proj = "Mmo.Server.TradeHost"; Port = 7205 },
+    @{ Name = "Chat";    Exe = "Mmo.Server.ChatHost";   Proj = "Mmo.Server.ChatHost";  Port = 7206 },
+    @{ Name = "Gateway"; Exe = "Mmo.Server.Launcher";   Proj = "Mmo.Server.Launcher";  Port = 7001 }
+)
+
+if ($Stop) {
+    Get-Process "Mmo.Server.*" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Write-Host "all services stopped"
+    return
+}
+
+Write-Host "================ starting distributed services ================"
+
+foreach ($s in $Services) {
+    $dir = Join-Path $Root ("src\" + $s.Proj + "\bin\" + $Config + "\net8.0")
+    $exe = Join-Path $dir ($s.Exe + ".exe")
+
+    if (-not (Test-Path $exe)) {
+        Write-Host ("  [skip] {0,-8} not built yet" -f $s.Name)
+        continue
     }
 
-    $exe = Join-Path $dir "$name.exe"
-    if (-not (Test-Path $exe)) { Write-Host "  [跳过] $name 找不到 $exe" -ForegroundColor Yellow; return $null }
-
-    $p = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory $dir -PassThru -WindowStyle Hidden
-    Write-Host ("  [启动] {0,-10} pid={1,-6} port={2}" -f $name, $p.Id, $port)
-    return $p
-}
-
-Write-Host "================ 启动分布式服务 ================" -ForegroundColor Cyan
-
-if ($Only -eq "" -or $Only -eq "base") {
-    $p = Start-Svc "Mmo.Server.BaseHost" "Mmo.Server.Base" 7201 @()
-    if ($p) { $Procs += $p }
-}
-
-Start-Sleep -Milliseconds 800
-
-if ($Only -eq "" -or $Only -eq "launcher") {
-    # Launcher 目前承载：Gateway(7001) + Login(8080) + Scene
-    $p = Start-Svc "Mmo.Server.Launcher" "Mmo.Server.Launcher" 7001 @()
-    if ($p) { $Procs += $p }
+    $p = Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru -WindowStyle Hidden
+    Write-Host ("  [start] {0,-8} pid={1,-6} port={2}" -f $s.Name, $p.Id, $s.Port)
+    Start-Sleep -Milliseconds 700
 }
 
 Start-Sleep -Seconds 3
 
 Write-Host ""
-Write-Host "端口检查：" -ForegroundColor Cyan
-foreach ($pt in 8080, 7001, 7201) {
+Write-Host "port check:"
+foreach ($pt in 7001, 7002, 7201, 7202, 7204, 7205, 7206, 8080) {
     try {
         $c = New-Object System.Net.Sockets.TcpClient
         $c.Connect('127.0.0.1', $pt)
-        Write-Host "  $pt 已监听" -ForegroundColor Green
+        Write-Host ("  {0} listening" -f $pt)
         $c.Close()
-    } catch { Write-Host "  $pt 未监听" -ForegroundColor Red }
+    } catch {
+        Write-Host ("  {0} DOWN" -f $pt)
+    }
 }
 
 Write-Host ""
-Write-Host "停止： Get-Process Mmo.Server.* | Stop-Process -Force" -ForegroundColor DarkGray
+Write-Host "keeping processes alive (Ctrl+C or .\run-all.ps1 -Stop)"
+
+while ($true) {
+    Start-Sleep -Seconds 10
+    $alive = (Get-Process "Mmo.Server.*" -ErrorAction SilentlyContinue | Measure-Object).Count
+    if ($alive -eq 0) { Write-Host "all processes exited"; break }
+}

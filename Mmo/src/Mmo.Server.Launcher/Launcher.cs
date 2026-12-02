@@ -12,7 +12,6 @@ using Mmo.Server.Core.Http;
 using Mmo.Server.Data;
 using Mmo.Server.Gateway;
 using Mmo.Server.Gateway.Rpc;
-using Mmo.Server.Global;
 using Mmo.Shared.Contracts;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Rpc;
@@ -39,8 +38,8 @@ public sealed class Launcher
     private AuthService _authService;
     private GatewayService _gateway;
     private GatewayPushServer _pushServer;
+    private Mmo.Shared.Redis.RedisServiceRegistry _gwRegistry;
     private LoginHttpServer _http;
-    private GlobalService _global;
 
     private ISceneService _sceneService;
     private IAssetService _assets;
@@ -86,13 +85,16 @@ public sealed class Launcher
             (pid, msgId, body) => _gateway.PushRaw(pid, msgId, body));
         _pushServer.Start();
 
+        // 网关注册表：报自己的**游戏端口**和连接数，/enter 会选最闲的一台
+        Mmo.Shared.Redis.RedisBus.Init();
+        _gwRegistry = new Mmo.Shared.Redis.RedisServiceRegistry("gateway", "127.0.0.1", _cfg.GatewayPort);
+        _gwRegistry.Start();
+
         // ---- HTTP 登录 ----
         _http = new LoginHttpServer(_store, _tokens, _cfg.HttpPort, "127.0.0.1", _cfg.GatewayPort);
         _http.Start();
 
-        // ---- M4 全局服务（M5-3 会搬出去）----
-        _global = new GlobalService(_cfg.MySql, _cfg.CenterPort, _cfg.TradePort, _cfg.ChatPort);
-        _global.Start();
+        // Center / Trade / Chat 已经是独立进程（M5-3），网关只通过 RPC 访问
 
         _cts = new CancellationTokenSource();
         _ = Task.Run(() => StatsLoopAsync(_cts.Token));
@@ -139,6 +141,8 @@ public sealed class Launcher
             try { await Task.Delay(10_000, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
 
+            _gwRegistry?.ReportLoad(_gateway.Sessions.Count);
+
             Log.Info($"[stats] sessions={_gateway.Sessions.Count} 推送[{_pushServer.Stats}]");
             Log.Info($"[stats] {Metrics.Snapshot()}");
         }
@@ -148,11 +152,11 @@ public sealed class Launcher
     {
         Log.Info("正在关闭…");
 
+        try { _gwRegistry?.Dispose(); } catch { }
         try { _sigtermReg?.Dispose(); } catch { }
         try { _gateway?.Stop(); } catch { }
         try { _pushServer?.Dispose(); } catch { }
         try { _http?.Stop(); } catch { }
-        try { _global?.Dispose(); } catch { }
         try { _store?.Flush(); } catch (Exception ex) { Log.Error("[shutdown] flush failed", ex); }
 
         Log.Info("关闭完成。");

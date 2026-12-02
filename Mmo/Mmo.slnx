@@ -4,6 +4,8 @@
     <Project Path="src/Mmo.Core/Mmo.Core.csproj" />
     <Project Path="src/Mmo.Game/Mmo.Game.csproj" />
     <Project Path="src/Mmo.Server.Base/Mmo.Server.Base.csproj" />
+    <Project Path="src/Mmo.Server.CenterHost/Mmo.Server.CenterHost.csproj" />
+    <Project Path="src/Mmo.Server.ChatHost/Mmo.Server.ChatHost.csproj" />
     <Project Path="src/Mmo.Server.Core/Mmo.Server.Core.csproj" />
     <Project Path="src/Mmo.Server.Data/Mmo.Server.Data.csproj" />
     <Project Path="src/Mmo.Server.Gateway/Mmo.Server.Gateway.csproj" />
@@ -11,6 +13,7 @@
     <Project Path="src/Mmo.Server.Launcher/Mmo.Server.Launcher.csproj" />
     <Project Path="src/Mmo.Server.Scene/Mmo.Server.Scene.csproj" />
     <Project Path="src/Mmo.Server.SceneHost/Mmo.Server.SceneHost.csproj" />
+    <Project Path="src/Mmo.Server.TradeHost/Mmo.Server.TradeHost.csproj" />
     <Project Path="src/Mmo.Shared/Mmo.Shared.csproj" />
   </Folder>
   <Folder Name="/tests/">

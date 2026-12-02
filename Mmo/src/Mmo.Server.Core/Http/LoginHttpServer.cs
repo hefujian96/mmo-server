@@ -163,11 +163,22 @@ public sealed class LoginHttpServer
                 if (!_tokens.TryVerify(token, out _, out string err))
                     return Json(new { code = 1002, message = err ?? "bad token" });
 
+                // 从 Redis 网关注册表选负载最低的一台（M1 §313）；
+                // Redis 不可用或没有注册实例时，退回配置里的固定地址。
+                string host = _gatewayHost;
+                int port = _gatewayPort;
+
+                if (Mmo.Shared.Redis.RedisServiceRegistry.TryResolve("gateway", out string rh, out int rp))
+                {
+                    host = rh;
+                    port = rp;
+                }
+
                 return Json(new
                 {
                     code = 0,
-                    host = _gatewayHost,
-                    port = _gatewayPort,
+                    host,
+                    port,
                 });
             }
 

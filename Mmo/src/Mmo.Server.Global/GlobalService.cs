@@ -81,6 +81,16 @@ public sealed class ChatLineRec
 /// 真正拆分时把这三个类分别搬到独立进程即可，RPC 接口不用改。
 /// </para>
 /// </summary>
+/// <summary>本进程要承载哪几个全局服务。M5-3 起每个进程只跑一个。</summary>
+[Flags]
+public enum GlobalMode
+{
+    Center = 1,
+    Trade = 2,
+    Chat = 4,
+    All = Center | Trade | Chat,
+}
+
 public sealed class GlobalService : IDisposable
 {
     private readonly object _lock = new();
@@ -101,27 +111,33 @@ public sealed class GlobalService : IDisposable
     private readonly HashSet<long> _online = new();
 
     private readonly string _cs;
+    private readonly GlobalMode _mode;
     private readonly RpcServer _center;
     private readonly RpcServer _trade;
     private readonly RpcServer _chat;
 
-    public GlobalService(string connectionString, int centerPort, int tradePort, int chatPort)
+    public GlobalService(string connectionString, int centerPort, int tradePort, int chatPort,
+                         GlobalMode mode = GlobalMode.All)
     {
         _cs = connectionString;
+        _mode = mode;
 
-        _center = new RpcServer("center", centerPort);
-        _trade = new RpcServer("trade", tradePort);
-        _chat = new RpcServer("chat", chatPort);
+        // 只创建本进程负责的服务——不用的服务连 RpcServer 都不建
+        if (mode.HasFlag(GlobalMode.Center)) _center = new RpcServer("center", centerPort);
+        if (mode.HasFlag(GlobalMode.Trade))  _trade  = new RpcServer("trade", tradePort);
+        if (mode.HasFlag(GlobalMode.Chat))   _chat   = new RpcServer("chat", chatPort);
 
         RegisterAll();
-        LoadFromDb();
+
+        // 只有 Center 需要预热公会表；Trade 的拍卖/邮件按需查库
+        if (mode.HasFlag(GlobalMode.Center)) LoadFromDb();
     }
 
     public void Start()
     {
-        _center.Start();
-        _trade.Start();
-        _chat.Start();
+        _center?.Start();
+        _trade?.Start();
+        _chat?.Start();
     }
 
     public void SetOnline(long pid, bool online)
@@ -139,28 +155,28 @@ public sealed class GlobalService : IDisposable
 
     private void RegisterAll()
     {
-        _center.Register(RpcMethod.GuildCreate, req => Handle(req, Req<ReqGuildCreate>(), GuildCreate));
-        _center.Register(RpcMethod.GuildApply, req => Handle(req, Req<ReqGuildJoin>(), GuildJoin));
-        _center.Register(RpcMethod.GuildLeave, req => Handle(req, Req<ReqGuildLeave>(), GuildLeave));
-        _center.Register(RpcMethod.GuildInfo, req => Handle(req, Req<ReqGuildInfo>(), GuildInfo));
+        _center?.Register(RpcMethod.GuildCreate, req => Handle(req, Req<ReqGuildCreate>(), GuildCreate));
+        _center?.Register(RpcMethod.GuildApply, req => Handle(req, Req<ReqGuildJoin>(), GuildJoin));
+        _center?.Register(RpcMethod.GuildLeave, req => Handle(req, Req<ReqGuildLeave>(), GuildLeave));
+        _center?.Register(RpcMethod.GuildInfo, req => Handle(req, Req<ReqGuildInfo>(), GuildInfo));
 
-        _center.Register(RpcMethod.FriendAdd, req => Handle(req, Req<ReqFriendAdd>(), FriendAdd));
-        _center.Register(RpcMethod.FriendRemove, req => Handle(req, Req<ReqFriendRemove>(), FriendRemove));
-        _center.Register(RpcMethod.FriendList, req => Handle(req, Req<ReqFriendList>(), FriendList));
+        _center?.Register(RpcMethod.FriendAdd, req => Handle(req, Req<ReqFriendAdd>(), FriendAdd));
+        _center?.Register(RpcMethod.FriendRemove, req => Handle(req, Req<ReqFriendRemove>(), FriendRemove));
+        _center?.Register(RpcMethod.FriendList, req => Handle(req, Req<ReqFriendList>(), FriendList));
 
-        _center.Register(RpcMethod.RankTop, req => Handle(req, Req<ReqRankTop>(), RankTop));
+        _center?.Register(RpcMethod.RankTop, req => Handle(req, Req<ReqRankTop>(), RankTop));
 
-        _trade.Register(RpcMethod.AuctionList, req => Handle(req, Req<ReqAuctionList>(), AuctionList));
-        _trade.Register(RpcMethod.AuctionSell, req => Handle(req, Req<ReqAuctionSell>(), AuctionSell));
-        _trade.Register(RpcMethod.AuctionBuy, req => Handle(req, Req<ReqAuctionBuy>(), AuctionBuy));
-        _trade.Register(RpcMethod.AuctionCancel, req => Handle(req, Req<ReqAuctionCancel>(), AuctionCancel));
+        _trade?.Register(RpcMethod.AuctionList, req => Handle(req, Req<ReqAuctionList>(), AuctionList));
+        _trade?.Register(RpcMethod.AuctionSell, req => Handle(req, Req<ReqAuctionSell>(), AuctionSell));
+        _trade?.Register(RpcMethod.AuctionBuy, req => Handle(req, Req<ReqAuctionBuy>(), AuctionBuy));
+        _trade?.Register(RpcMethod.AuctionCancel, req => Handle(req, Req<ReqAuctionCancel>(), AuctionCancel));
 
-        _trade.Register(RpcMethod.MailList, req => Handle(req, Req<ReqMailList>(), MailList));
-        _trade.Register(RpcMethod.MailClaim, req => Handle(req, Req<ReqMailClaim>(), MailClaim));
-        _trade.Register(RpcMethod.MailSend, req => Handle(req, Req<ReqMailSend>(), MailSend));
+        _trade?.Register(RpcMethod.MailList, req => Handle(req, Req<ReqMailList>(), MailList));
+        _trade?.Register(RpcMethod.MailClaim, req => Handle(req, Req<ReqMailClaim>(), MailClaim));
+        _trade?.Register(RpcMethod.MailSend, req => Handle(req, Req<ReqMailSend>(), MailSend));
 
-        _chat.Register(RpcMethod.ChatSend, req => Handle(req, Req<ReqChatSend>(), ChatSend));
-        _chat.Register(RpcMethod.ChatHistory, req => Handle(req, Req<ReqChatHistory>(), ChatHistory));
+        _chat?.Register(RpcMethod.ChatSend, req => Handle(req, Req<ReqChatSend>(), ChatSend));
+        _chat?.Register(RpcMethod.ChatHistory, req => Handle(req, Req<ReqChatHistory>(), ChatHistory));
     }
 
     /// <summary>反序列化请求（玩家 id 编码在 OpId 前缀里，形如 "pid:123"）。</summary>
@@ -865,8 +881,8 @@ ON DUPLICATE KEY UPDATE status=VALUES(status)";
 
     public void Dispose()
     {
-        _center.Dispose();
-        _trade.Dispose();
-        _chat.Dispose();
+        _center?.Dispose();
+        _trade?.Dispose();
+        _chat?.Dispose();
     }
 }
