@@ -98,7 +98,7 @@ public sealed class LoginHttpServer
                 var (method, path, body) = await ReadRequestAsync(stream, ct).ConfigureAwait(false);
                 if (method == null) return;
 
-                string response = Route(method, path, body);
+                string response = await RouteAsync(method, path, body).ConfigureAwait(false);
                 await WriteResponseAsync(stream, response, ct).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -110,7 +110,7 @@ public sealed class LoginHttpServer
 
     // ---------------------------------------------------------------- 路由
 
-    private string Route(string method, string path, string body)
+    private async Task<string> RouteAsync(string method, string path, string body)
     {
         try
         {
@@ -136,7 +136,7 @@ public sealed class LoginHttpServer
 
                 if (string.IsNullOrWhiteSpace(name)) name = "guest";
 
-                var acc = _store.GetOrCreateAccount(name, out bool created);
+                var (acc, created) = await _store.GetOrCreateAccountAsync(name).ConfigureAwait(false);
                 string token = _tokens.Issue(acc.AccountId);
 
                 Log.Info($"[http] login account={acc.AccountId} name={name} created={created}");

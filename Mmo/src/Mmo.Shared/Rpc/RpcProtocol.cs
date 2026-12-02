@@ -146,6 +146,16 @@ public sealed class RpcServer : IDisposable
     private readonly ProtobufNetCodec _codec;
 
     private readonly Dictionary<int, Func<RpcEnvelope, RpcEnvelope>> _handlers = new();
+
+    /// <summary>
+    /// 异步处理器（M5-11）。用于内部有 async/await 的方法——
+    /// 同步处理器里 <c>.GetAwaiter().GetResult()</c> 会阻塞线程池线程，
+    /// 高并发下把池吃光就会导致 accept 停滞。
+    /// </summary>
+    private readonly Dictionary<int, Func<RpcEnvelope, Task<RpcEnvelope>>> _asyncHandlers = new();
+
+    /// <summary>幂等缓存的锁（M5-11：handler 已并发执行，Dictionary 必须同步）。</summary>
+    private readonly object _opLock = new();
     private readonly ConcurrentDictionary<string, RpcEnvelope> _opCache = new();
     private readonly Queue<string> _opOrder = new();
 
@@ -167,6 +177,10 @@ public sealed class RpcServer : IDisposable
     public void Register(RpcMethod method, Func<RpcEnvelope, RpcEnvelope> handler)
         => _handlers[(int)method] = handler;
 
+    /// <summary>注册异步处理器（推荐用于任何会碰 IO 的方法）。</summary>
+    public void Register(RpcMethod method, Func<RpcEnvelope, Task<RpcEnvelope>> handler)
+        => _asyncHandlers[(int)method] = handler;
+
     public void Start()
     {
         _cts = new CancellationTokenSource();
@@ -184,7 +198,7 @@ public sealed class RpcServer : IDisposable
         _discovery.Start();
 
         _ = Task.Run(() => AcceptLoop(_cts.Token));
-        RpcLog.Info($"[rpc] {_service} 监听 :{_port}，方法 {_handlers.Count} 个");
+        RpcLog.Info($"[rpc] {_service} 监听 :{_port}，方法 {_handlers.Count + _asyncHandlers.Count} 个");
     }
 
     private async Task AcceptLoop(CancellationToken ct)
@@ -229,13 +243,11 @@ public sealed class RpcServer : IDisposable
 
                         if (req == null) continue;
 
-                        var resp = Handle(req);
-                        resp.RequestId = req.RequestId;
-                        resp.IsResponse = true;
-                        resp.Service = req.Service;
-                        resp.TraceId = req.TraceId;
-
-                        await SendAsync(socket, resp, ct).ConfigureAwait(false);
+                        // M5-11：**读与处理解耦**。
+                        // 以前这里 await 处理完才读下一个请求，导致同一条连接上的
+                        // 请求完全串行——1200 并发登录时队列排到几秒，客户端超时。
+                        // 现在读到就派发，响应按 RequestId 回给客户端（顺序无关）。
+                        Dispatch(socket, req, ct);
                     }
 
                     if (offset > 0)
@@ -251,28 +263,76 @@ public sealed class RpcServer : IDisposable
         }
     }
 
-    private RpcEnvelope Handle(RpcEnvelope req)
+    /// <summary>每条连接一把发送锁：多个 handler 并发完成时要串行写 socket。</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Socket, SemaphoreSlim> _sendGates = new();
+
+    private void Dispatch(Socket socket, RpcEnvelope req, CancellationToken ct)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var resp = await HandleAsync(req).ConfigureAwait(false);
+                resp.RequestId = req.RequestId;
+                resp.IsResponse = true;
+                resp.Service = req.Service;
+                resp.TraceId = req.TraceId;
+
+                var gate = _sendGates.GetOrAdd(socket, _ => new SemaphoreSlim(1, 1));
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try { await SendAsync(socket, resp, ct).ConfigureAwait(false); }
+                finally { gate.Release(); }
+            }
+            catch (ObjectDisposedException) { }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { RpcLog.Error($"[rpc] 派发失败 {req.Method}", ex); }
+        }, ct);
+    }
+
+    private async Task<RpcEnvelope> HandleAsync(RpcEnvelope req)
     {
         // 幂等：同一个 OpId 直接返回上次结果
-        if (!string.IsNullOrEmpty(req.OpId) && _opCache.TryGetValue(req.OpId, out var cached))
+        if (!string.IsNullOrEmpty(req.OpId))
         {
-            RpcLog.Debug($"[rpc] 幂等命中 {req.Service}/{req.Method} op={req.OpId}");
-            return new RpcEnvelope { Code = cached.Code, Payload = cached.Payload, IsResponse = true };
+            RpcEnvelope cached = null;
+            lock (_opLock) { _opCache.TryGetValue(req.OpId, out cached); }
+
+            if (cached != null)
+            {
+                RpcLog.Debug($"[rpc] 幂等命中 {req.Service}/{req.Method} op={req.OpId}");
+                return new RpcEnvelope { Code = cached.Code, Payload = cached.Payload, IsResponse = true };
+            }
         }
 
-        if (!_handlers.TryGetValue(req.Method, out var handler))
-            return new RpcEnvelope { Code = 404, Error = $"method {req.Method} not found" };
-
         RpcEnvelope resp;
-        try { resp = handler(req) ?? new RpcEnvelope(); }
-        catch (Exception ex)
+
+        if (_asyncHandlers.TryGetValue(req.Method, out var asyncHandler))
         {
-            RpcLog.Error($"[rpc] {req.Service}/{req.Method} 处理失败", ex);
-            return new RpcEnvelope { Code = 500, Error = ex.Message };
+            try { resp = await asyncHandler(req).ConfigureAwait(false) ?? new RpcEnvelope(); }
+            catch (Exception ex)
+            {
+                RpcLog.Error($"[rpc] {req.Service}/{req.Method} 处理失败（async）", ex);
+                return new RpcEnvelope { Code = 500, Error = ex.Message };
+            }
+        }
+        else if (_handlers.TryGetValue(req.Method, out var handler))
+        {
+            try { resp = handler(req) ?? new RpcEnvelope(); }
+            catch (Exception ex)
+            {
+                RpcLog.Error($"[rpc] {req.Service}/{req.Method} 处理失败", ex);
+                return new RpcEnvelope { Code = 500, Error = ex.Message };
+            }
+        }
+        else
+        {
+            return new RpcEnvelope { Code = 404, Error = $"method {req.Method} not found" };
         }
 
         if (!string.IsNullOrEmpty(req.OpId))
         {
+            lock (_opLock)
+            {
             _opCache[req.OpId] = new RpcEnvelope { Code = resp.Code, Payload = resp.Payload };
             _opOrder.Enqueue(req.OpId);
 
@@ -281,6 +341,7 @@ public sealed class RpcServer : IDisposable
             {
                 var old = _opOrder.Dequeue();
                 _opCache.TryRemove(old, out _);
+            }
             }
         }
 

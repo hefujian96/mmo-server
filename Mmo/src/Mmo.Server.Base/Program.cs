@@ -28,7 +28,7 @@ internal static class Program
 {
     private const string DefaultCs =
         "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=20;";
+        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=50;";
 
     private static IPlayerStore _store;
     private static BaseService _base;
@@ -113,17 +113,17 @@ internal static class Program
 
     private static void Register()
     {
-        _rpc.Register(RpcMethod.PlayerList, env =>
+        _rpc.Register(RpcMethod.PlayerList, async env =>
         {
             long acc = RpcCodec.AccOf(env.OpId);
-            var r = _base.GetPlayerListAsync(acc).GetAwaiter().GetResult();
+            var r = await _base.GetPlayerListAsync(acc).ConfigureAwait(false);
             return Ok(new ResPlayerList { Code = r.Code, Players = r.Players });
         });
 
-        _rpc.Register(RpcMethod.SelectPlayer, env =>
+        _rpc.Register(RpcMethod.SelectPlayer, async env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
-            var r = _base.SelectPlayerAsync(pid).GetAwaiter().GetResult();
+            var r = await _base.SelectPlayerAsync(pid).ConfigureAwait(false);
             return Ok(new ResSelectPlayer
             {
                 Code = r.Code,
@@ -135,11 +135,11 @@ internal static class Program
             });
         });
 
-        _rpc.Register(RpcMethod.GetSpatial, env =>
+        _rpc.Register(RpcMethod.GetSpatial, async env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcSpatialReq>(env.Payload);
-            var s = _base.GetSpatialAsync(pid, req.MapId).GetAwaiter().GetResult();
+            var s = await _base.GetSpatialAsync(pid, req.MapId).ConfigureAwait(false);
 
             if (s == null) return Ok(new RpcSpatialResp { Code = ErrorCode.PlayerNotFound });
 

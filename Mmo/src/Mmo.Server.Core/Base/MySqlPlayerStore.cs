@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Threading;
+using System.Threading.Tasks;
 using MySqlConnector;
 using Mmo.Core.Diagnostics;
 using Mmo.Game.Items;
@@ -10,9 +10,12 @@ namespace Mmo.Server.Core.Base;
 /// <summary>
 /// MySQL 版玩家数据仓库。
 /// <para>
-/// M1 采用"读时查库、写时直写"的简单模型（没有批量、没有缓存）：
-/// 目标是先把真实数据库接上，验证 schema 与 id 生成。
-/// M3 会换成 DataService 的批量写 + 脏标记。
+/// **M5-11 起核心路径全异步**：所有查询用 <c>*Async</c> ADO 调用，
+/// 同步方法退化为 <c>GetAwaiter().GetResult()</c> 的包装，只为兼容旧调用点。
+/// </para>
+/// <para>
+/// 为什么重要：同步查库会**阻塞线程池线程**。高并发登录时线程池被吃光，
+/// 连 accept 的续体都排不上队 → 端口 backlog 溢出 → 内核回 RST（就是那个 1023 天花板）。
 /// </para>
 /// </summary>
 public sealed class MySqlPlayerStore : IPlayerStore
@@ -21,17 +24,14 @@ public sealed class MySqlPlayerStore : IPlayerStore
 
     public string Kind => "mysql";
 
-    public MySqlPlayerStore(string connectionString)
-    {
-        _cs = connectionString;
-    }
+    public MySqlPlayerStore(string connectionString) => _cs = connectionString;
 
     // ---------------------------------------------------------------- 连接
 
-    private MySqlConnection Open()
+    private async Task<MySqlConnection> OpenAsync()
     {
         var conn = new MySqlConnection(_cs);
-        conn.Open();
+        await conn.OpenAsync().ConfigureAwait(false);
         return conn;
     }
 
@@ -73,75 +73,83 @@ public sealed class MySqlPlayerStore : IPlayerStore
 
     // ---------------------------------------------------------------- 账号
 
-    public AccountRecord GetOrCreateAccount(string name, out bool created)
+    public async Task<(AccountRecord rec, bool created)> GetOrCreateAccountAsync(string name)
     {
-        using var conn = Open();
+        await using var conn = await OpenAsync().ConfigureAwait(false);
 
         // 1) 先查
-        using (var q = conn.CreateCommand())
+        await using (var q = conn.CreateCommand())
         {
             q.CommandText = "SELECT id, name, createdAt FROM account WHERE name = @n LIMIT 1";
             q.Parameters.AddWithValue("@n", name);
-            using var r = q.ExecuteReader();
-            if (r.Read())
+
+            await using var r = await q.ExecuteReaderAsync().ConfigureAwait(false);
+            if (await r.ReadAsync().ConfigureAwait(false))
             {
-                created = false;
-                return new AccountRecord
+                return (new AccountRecord
                 {
                     AccountId = r.GetInt64(0),
                     Name = r.GetString(1),
                     CreatedAt = r.GetInt64(2),
-                };
+                }, false);
             }
         }
 
         // 2) 不存在则插入
         long now = Now();
         long id;
-        using (var ins = conn.CreateCommand())
+
+        await using (var ins = conn.CreateCommand())
         {
             ins.CommandText = "INSERT INTO account (name, createdAt) VALUES (@n, @t)";
             ins.Parameters.AddWithValue("@n", name);
             ins.Parameters.AddWithValue("@t", now);
-            ins.ExecuteNonQuery();
+            await ins.ExecuteNonQueryAsync().ConfigureAwait(false);
             id = ins.LastInsertedId;
         }
 
-        created = true;
         Log.Info($"[store] 新账号 {id}({name})");
+        return (new AccountRecord { AccountId = id, Name = name, CreatedAt = now }, true);
+    }
 
-        return new AccountRecord { AccountId = id, Name = name, CreatedAt = now };
+    public AccountRecord GetOrCreateAccount(string name, out bool created)
+    {
+        var (rec, c) = GetOrCreateAccountAsync(name).GetAwaiter().GetResult();
+        created = c;
+        return rec;
     }
 
     // ---------------------------------------------------------------- 角色
 
-    public PlayerRecord GetOrCreatePlayer(long accountId)
+    public async Task<PlayerRecord> GetOrCreatePlayerAsync(long accountId)
     {
-        var existing = GetPlayerOfAccount(accountId);
+        var existing = await GetPlayerOfAccountAsync(accountId).ConfigureAwait(false);
         if (existing != null) return existing;
 
-        using var conn = Open();
+        await using var conn = await OpenAsync().ConfigureAwait(false);
 
         long now = Now();
         long pid;
-        using (var ins = conn.CreateCommand())
+
+        await using (var ins = conn.CreateCommand())
         {
             ins.CommandText = @"
 INSERT INTO player (accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ, updatedAt)
 VALUES (@a, '', 1, 1, 0, 100, 100, 50, 50, 0, 1, 0, 0, @t)";
             ins.Parameters.AddWithValue("@a", accountId);
             ins.Parameters.AddWithValue("@t", now);
-            ins.ExecuteNonQuery();
+            await ins.ExecuteNonQueryAsync().ConfigureAwait(false);
             pid = ins.LastInsertedId;
         }
 
         string name = "冒险者" + pid;
-        using (var upd = conn.CreateCommand())
+
+        await using (var upd = conn.CreateCommand())
         {
             upd.CommandText = "UPDATE player SET name = @name WHERE id = @id";
             upd.Parameters.AddWithValue("@name", name);
             upd.Parameters.AddWithValue("@id", pid);
-            upd.ExecuteNonQuery();
+            await upd.ExecuteNonQueryAsync().ConfigureAwait(false);
         }
 
         Log.Info($"[store] 新角色 {pid}({name}) account={accountId}");
@@ -162,37 +170,54 @@ VALUES (@a, '', 1, 1, 0, 100, 100, 50, 50, 0, 1, 0, 0, @t)";
         };
     }
 
-    public List<PlayerRecord> GetPlayersOfAccount(long accountId)
+    public PlayerRecord GetOrCreatePlayer(long accountId)
+        => GetOrCreatePlayerAsync(accountId).GetAwaiter().GetResult();
+
+    public async Task<List<PlayerRecord>> GetPlayersOfAccountAsync(long accountId)
     {
         var list = new List<PlayerRecord>();
-        using var conn = Open();
-        using var cmd = conn.CreateCommand();
+
+        await using var conn = await OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
         cmd.CommandText = SelectColumns + " FROM player WHERE accountId = @a ORDER BY id";
         cmd.Parameters.AddWithValue("@a", accountId);
-        using var r = cmd.ExecuteReader();
-        while (r.Read()) list.Add(ReadPlayer(r));
+
+        await using var r = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        while (await r.ReadAsync().ConfigureAwait(false)) list.Add(ReadPlayer(r));
+
         return list;
     }
 
-    public PlayerRecord GetPlayer(long playerId)
+    public List<PlayerRecord> GetPlayersOfAccount(long accountId)
+        => GetPlayersOfAccountAsync(accountId).GetAwaiter().GetResult();
+
+    public async Task<PlayerRecord> GetPlayerAsync(long playerId)
     {
-        using var conn = Open();
-        using var cmd = conn.CreateCommand();
+        await using var conn = await OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
         cmd.CommandText = SelectColumns + " FROM player WHERE id = @id LIMIT 1";
         cmd.Parameters.AddWithValue("@id", playerId);
-        using var r = cmd.ExecuteReader();
-        return r.Read() ? ReadPlayer(r) : null;
+
+        await using var r = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        return await r.ReadAsync().ConfigureAwait(false) ? ReadPlayer(r) : null;
+    }
+
+    public PlayerRecord GetPlayer(long playerId)
+        => GetPlayerAsync(playerId).GetAwaiter().GetResult();
+
+    public async Task<PlayerRecord> GetPlayerOfAccountAsync(long accountId)
+    {
+        await using var conn = await OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = SelectColumns + " FROM player WHERE accountId = @a ORDER BY id LIMIT 1";
+        cmd.Parameters.AddWithValue("@a", accountId);
+
+        await using var r = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+        return await r.ReadAsync().ConfigureAwait(false) ? ReadPlayer(r) : null;
     }
 
     public PlayerRecord GetPlayerOfAccount(long accountId)
-    {
-        using var conn = Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = SelectColumns + " FROM player WHERE accountId = @a ORDER BY id LIMIT 1";
-        cmd.Parameters.AddWithValue("@a", accountId);
-        using var r = cmd.ExecuteReader();
-        return r.Read() ? ReadPlayer(r) : null;
-    }
+        => GetPlayerOfAccountAsync(accountId).GetAwaiter().GetResult();
 
     private const string SelectColumns =
         "SELECT id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, " +
@@ -220,37 +245,43 @@ VALUES (@a, '', 1, 1, 0, 100, 100, 50, 50, 0, 1, 0, 0, @t)";
 
     // ---------------------------------------------------------------- 写
 
-    public void UpdatePosition(long playerId, int mapId, float x, float z)
+    public async Task UpdatePositionAsync(long playerId, int mapId, float x, float z)
     {
-        using var conn = Open();
-        using var cmd = conn.CreateCommand();
+        await using var conn = await OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE player SET mapId=@m, posX=@x, posZ=@z, updatedAt=@t WHERE id=@id";
         cmd.Parameters.AddWithValue("@m", mapId);
         cmd.Parameters.AddWithValue("@x", x);
         cmd.Parameters.AddWithValue("@z", z);
         cmd.Parameters.AddWithValue("@t", Now());
         cmd.Parameters.AddWithValue("@id", playerId);
-        cmd.ExecuteNonQuery();
+        await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
     }
 
-    public void UpdateProgress(long playerId, int level, long exp)
+    public void UpdatePosition(long playerId, int mapId, float x, float z)
+        => UpdatePositionAsync(playerId, mapId, x, z).GetAwaiter().GetResult();
+
+    public async Task UpdateProgressAsync(long playerId, int level, long exp)
     {
-        using var conn = Open();
-        using var cmd = conn.CreateCommand();
+        await using var conn = await OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE player SET level=@l, exp=@e, updatedAt=@t WHERE id=@id";
         cmd.Parameters.AddWithValue("@l", level);
         cmd.Parameters.AddWithValue("@e", exp);
         cmd.Parameters.AddWithValue("@t", Now());
         cmd.Parameters.AddWithValue("@id", playerId);
-        cmd.ExecuteNonQuery();
+        await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
     }
 
-    public bool AddItem(long playerId, int tid, int num)
+    public void UpdateProgress(long playerId, int level, long exp)
+        => UpdateProgressAsync(playerId, level, exp).GetAwaiter().GetResult();
+
+    public async Task<bool> AddItemAsync(long playerId, int tid, int num)
     {
         if (tid <= 0 || num <= 0) return false;
 
-        using var conn = Open();
-        using var cmd = conn.CreateCommand();
+        await using var conn = await OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
 INSERT INTO item_instance (id, ownerId, tid, num, strengthen, bound, affixes, updatedAt)
 VALUES (@id, @owner, @tid, @num, 0, 0, NULL, @t)";
@@ -259,42 +290,31 @@ VALUES (@id, @owner, @tid, @num, 0, 0, NULL, @t)";
         cmd.Parameters.AddWithValue("@tid", tid);
         cmd.Parameters.AddWithValue("@num", num);
         cmd.Parameters.AddWithValue("@t", Now());
-        return cmd.ExecuteNonQuery() > 0;
+        return await cmd.ExecuteNonQueryAsync().ConfigureAwait(false) > 0;
     }
+
+    public bool AddItem(long playerId, int tid, int num)
+        => AddItemAsync(playerId, tid, num).GetAwaiter().GetResult();
 
     // ---------------------------------------------------------------- 统计
 
-    public int PlayerCount
+    public int PlayerCount => Count("player");
+    public int AccountCount => Count("account");
+
+    private int Count(string table)
     {
-        get
+        try
         {
-            try
-            {
-                using var conn = Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT COUNT(*) FROM player";
-                return Convert.ToInt32(cmd.ExecuteScalar());
-            }
-            catch { return -1; }
+            using var conn = new MySqlConnection(_cs);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT COUNT(*) FROM {table}";
+            return Convert.ToInt32(cmd.ExecuteScalar());
         }
+        catch { return -1; }
     }
 
-    public int AccountCount
-    {
-        get
-        {
-            try
-            {
-                using var conn = Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT COUNT(*) FROM account";
-                return Convert.ToInt32(cmd.ExecuteScalar());
-            }
-            catch { return -1; }
-        }
-    }
-
-    /// <summary>M1 是直写，没有待落盘数据。</summary>
+    /// <summary>M5-11 起数据走 DataService 直写，这里没有待落盘数据。</summary>
     public void Flush() { }
 
     public void Dispose() { }

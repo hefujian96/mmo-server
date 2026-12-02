@@ -25,7 +25,7 @@ public sealed class MmoConfig
     public string MySql { get; set; } =
         "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
         "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;" +
-        "MinimumPoolSize=2;MaximumPoolSize=20;ConnectionTimeout=5;";
+        "MinimumPoolSize=2;MaximumPoolSize=50;ConnectionTimeout=5;";
 
     /// <summary>MySQL 不可用时的兜底文件路径（为空则用默认路径）。</summary>
     public string DataFile { get; set; } = "";

@@ -22,10 +22,10 @@ public sealed class BaseService : IBaseService
         _store = store;
     }
 
-    public Task<PlayerListResult> GetPlayerListAsync(long accountId)
+    public async Task<PlayerListResult> GetPlayerListAsync(long accountId)
     {
         var list = new List<PlayerBrief>();
-        foreach (var p in _store.GetPlayersOfAccount(accountId))
+        foreach (var p in await _store.GetPlayersOfAccountAsync(accountId).ConfigureAwait(false))
         {
             list.Add(new PlayerBrief
             {
@@ -40,7 +40,7 @@ public sealed class BaseService : IBaseService
         // 兜底：账号还没有角色就自动建一个
         if (list.Count == 0)
         {
-            var p = _store.GetOrCreatePlayer(accountId);
+            var p = await _store.GetOrCreatePlayerAsync(accountId).ConfigureAwait(false);
             if (p != null)
             {
                 list.Add(new PlayerBrief
@@ -54,20 +54,20 @@ public sealed class BaseService : IBaseService
             }
         }
 
-        return Task.FromResult(new PlayerListResult
+        return new PlayerListResult
         {
             Code = list.Count > 0 ? ErrorCode.Ok : ErrorCode.PlayerNotFound,
             Players = list.ToArray(),
-        });
+        };
     }
 
-    public Task<SelectResult> SelectPlayerAsync(long playerId)
+    public async Task<SelectResult> SelectPlayerAsync(long playerId)
     {
-        var p = _store.GetPlayer(playerId);
+        var p = await _store.GetPlayerAsync(playerId).ConfigureAwait(false);
         if (p == null)
-            return Task.FromResult(new SelectResult { Code = ErrorCode.PlayerNotFound });
+            return new SelectResult { Code = ErrorCode.PlayerNotFound };
 
-        return Task.FromResult(new SelectResult
+        return new SelectResult
         {
             Code = ErrorCode.Ok,
             Player = new PlayerBrief
@@ -82,13 +82,13 @@ public sealed class BaseService : IBaseService
             MaxHp = p.MaxHp,
             Mp = p.Mp,
             MaxMp = p.MaxMp,
-        });
+        };
     }
 
-    public Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId)
+    public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId)
     {
-        var p = _store.GetPlayer(playerId);
-        if (p == null) return Task.FromResult<SpatialSnapshot>(null);
+        var p = await _store.GetPlayerAsync(playerId).ConfigureAwait(false);
+        if (p == null) return null;
 
         // M1：进场景时回满血（没有战斗，先这样）
         p.Hp = p.MaxHp;
@@ -99,7 +99,7 @@ public sealed class BaseService : IBaseService
         float spawnX = (float)(_rng.NextDouble() * 30 - 15);   // 主城原点附近 ±15
         float spawnZ = (float)(_rng.NextDouble() * 30 - 15);
 
-        return Task.FromResult(new SpatialSnapshot
+        return new SpatialSnapshot
         {
             PlayerId = p.PlayerId,
             AccountId = p.AccountId,
@@ -112,7 +112,7 @@ public sealed class BaseService : IBaseService
             MapId = mapId,
             X = spawnX,
             Z = spawnZ,
-        });
+        };
     }
 
     public void MarkOffline(long playerId)
