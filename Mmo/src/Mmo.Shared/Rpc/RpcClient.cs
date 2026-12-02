@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Mmo.Shared.Protocol;
+using Mmo.Shared.Redis;
 
 namespace Mmo.Shared.Rpc;
 
@@ -149,7 +150,9 @@ public sealed class RpcClient : IDisposable
     {
         if (_socket != null && _running) return true;
 
-        if (!ServiceRegistry.TryResolve(_service, out string host, out int port))
+        // 先查 Redis（动态、带负载），失败再退回静态 services.json
+        if (!RedisServiceRegistry.TryResolve(_service, out string host, out int port)
+            && !ServiceRegistry.TryResolve(_service, out host, out port))
         {
             RpcLog.Warn($"[rpc] 服务 {_service} 未注册");
             return false;

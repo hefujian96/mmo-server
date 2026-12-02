@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 
 using Mmo.Shared.Protocol;
 using ProtoBuf;
+using Mmo.Shared.Redis;
 
 namespace Mmo.Shared.Rpc;
 
@@ -88,6 +89,18 @@ public enum RpcMethod : int
     GainExp = 1011,
     Offline = 1012,
 
+    // ---- Scene（M5-2 拆进程）----
+    EnterScene = 2001,
+    LeaveScene = 2002,
+    MoveTo = 2003,
+    CastSkill = 2004,
+    MeleeAttack = 2005,
+    PickupDrop = 2006,
+    SetTargetId = 2007,
+
+    /// <summary>场景 → 网关：反向批量推送。</summary>
+    GatewayPush = 2100,
+
     // ---- Chat ----
     ChatSend = 601,
     ChatHistory = 602,
@@ -132,6 +145,7 @@ public sealed class RpcServer : IDisposable
 
     private Socket _listener;
     private CancellationTokenSource _cts;
+    private RedisServiceRegistry _discovery;
 
     public string Name => _service;
     public int Port => _port;
@@ -157,6 +171,11 @@ public sealed class RpcServer : IDisposable
         _listener.Listen(128);
 
         ServiceRegistry.Register(_service, "127.0.0.1", _port);
+
+        // 注册到 Redis（服务发现）。Redis 不可用时自动只保留静态配置。
+        RedisBus.Init();
+        _discovery = new RedisServiceRegistry(_service, "127.0.0.1", _port);
+        _discovery.Start();
 
         _ = Task.Run(() => AcceptLoop(_cts.Token));
         RpcLog.Info($"[rpc] {_service} 监听 :{_port}，方法 {_handlers.Count} 个");
@@ -276,6 +295,7 @@ public sealed class RpcServer : IDisposable
 
     public void Dispose()
     {
+        try { _discovery?.Dispose(); } catch { }
         try { _cts?.Cancel(); } catch { }
         try { _listener?.Close(); } catch { }
     }

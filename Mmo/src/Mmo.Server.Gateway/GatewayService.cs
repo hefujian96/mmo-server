@@ -505,6 +505,29 @@ public sealed partial class GatewayService : IClientDownlink
         Metrics.Broadcast();
     }
 
+
+    // ---------------------------------------------------------------- M5：场景远程推送
+
+    /// <summary>
+    /// 场景进程推来的原始包体，网关只负责套上帧头写回客户端。
+    /// <para>这里不做任何业务判断——网关在这一步是纯粹的"管道"。</para>
+    /// </summary>
+    public void PushRaw(long playerId, uint msgId, byte[] body)
+    {
+        var session = _sessions.GetByPlayer(playerId);
+        if (session?.Conn == null || session.Conn.IsClosed) return;
+
+        int bodyLen = body?.Length ?? 0;
+        var frame = new byte[FrameHeader.Size + bodyLen];
+
+        var header = new FrameHeader(
+            (uint)frame.Length, msgId, 0, FrameHeader.CurrentVersion, (byte)Channel.Reliable, 0, 0);
+        header.WriteTo(frame);
+
+        if (bodyLen > 0) Buffer.BlockCopy(body, 0, frame, FrameHeader.Size, bodyLen);
+
+        session.Conn.Send(frame);
+    }
     public void Send(Session session, uint msgId, IMessage msg)
     {
         if (session == null || session.Conn == null || session.Conn.IsClosed) return;

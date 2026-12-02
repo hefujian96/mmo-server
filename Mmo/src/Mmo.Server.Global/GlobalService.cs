@@ -10,6 +10,7 @@ using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
 using Mmo.Shared.Rpc;
 using ProtoBuf;
+using Mmo.Shared.Redis;
 
 namespace Mmo.Server.Global;
 
@@ -361,6 +362,17 @@ public sealed class GlobalService : IDisposable
     public void UpdateRank(long pid, string name, int level, long coin)
     {
         lock (_lock) { _ranks[pid] = (level, coin, name); }
+
+        // 同步到 Redis ZSET（多实例共享排行；Redis 不可用时纯内存也能用）
+        if (!RedisBus.IsAvailable) return;
+
+        try
+        {
+            RedisBus.Db.SortedSetAdd(RedisBus.Key("rank:level"), pid, level);
+            RedisBus.Db.SortedSetAdd(RedisBus.Key("rank:coin"), pid, coin);
+            RedisBus.Db.HashSet(RedisBus.Key("rank:name"), pid, name ?? $"玩家{pid}");
+        }
+        catch (Exception ex) { Log.Warn($"[rank] ZADD 失败：{ex.Message}"); }
     }
 
     private IMessage RankTop(long pid, ReqRankTop req)
@@ -369,6 +381,42 @@ public sealed class GlobalService : IDisposable
 
         lock (_lock)
         {
+            // 优先读 Redis ZSET；不可用/为空则退回内存排序
+            if (RedisBus.IsAvailable)
+            {
+                try
+                {
+                    var key = RedisBus.Key(req.Type == 2 ? "rank:coin" : "rank:level");
+                    var zs = RedisBus.Db.SortedSetRangeByRankWithScores(key, 0, count - 1, Order.Descending);
+
+                    if (zs.Length > 0)
+                    {
+                        var names = RedisBus.Db.HashGetAll(RedisBus.Key("rank:name"));
+                        var nameMap = new Dictionary<long, string>();
+                        foreach (var n in names)
+                            if (long.TryParse(n.Name.ToString(), out long np)) nameMap[np] = n.Value.ToString();
+
+                        var cached = new List<RankEntry>();
+                        int rk = 1;
+
+                        foreach (var z in zs)
+                        {
+                            long rpid = (long)z.Element;
+                            cached.Add(new RankEntry
+                            {
+                                Rank = rk++,
+                                PlayerId = rpid,
+                                Name = nameMap.TryGetValue(rpid, out var nm) ? nm : $"玩家{rpid}",
+                                Score = (long)z.Score,
+                            });
+                        }
+
+                        return new ResRank { Code = 0, Entries = cached.ToArray() };
+                    }
+                }
+                catch (Exception ex) { Log.Warn($"[rank] ZREVRANGE 失败，退回内存：{ex.Message}"); }
+            }
+
             var ordered = req.Type == 2
                 ? _ranks.OrderByDescending(kv => kv.Value.coin)
                 : _ranks.OrderByDescending(kv => kv.Value.level).ThenByDescending(kv => kv.Value.coin);
@@ -450,8 +498,16 @@ public sealed class GlobalService : IDisposable
 
     private IMessage AuctionBuy(long pid, ReqAuctionBuy req)
     {
-        lock (_lock)
+        // 分布式锁：多实例部署时防止同一件拍卖被并发买走。
+        // Redis 不可用时 RedisLock 降级为"直接放行"，靠下面的状态检查兜底。
+        string lockToken = RedisLock.Acquire($"auction:{req.AuctionId}", TimeSpan.FromSeconds(5));
+        if (lockToken == null)
+            return new ResAuction { Code = ErrorCode.AuctionSold, Message = "正在被其他玩家购买" };
+
+        try
         {
+            lock (_lock)
+            {
             if (!_auctions.TryGetValue(req.AuctionId, out var a)) return new ResAuction { Code = ErrorCode.NotFound };
             if (a.Status != 0) return new ResAuction { Code = ErrorCode.AuctionSold };
             if (a.SellerPid == pid) return new ResAuction { Code = ErrorCode.InvalidParam, Message = "不能买自己的" };
@@ -469,6 +525,11 @@ public sealed class GlobalService : IDisposable
             Log.Info($"[trade] auction {a.Id} sold: seller={a.SellerPid} buyer={pid} price={a.Price} tax={a.Price - income}");
 
             return new ResAuction { Code = 0, AuctionId = a.Id };
+            }
+        }
+        finally
+        {
+            RedisLock.Release($"auction:{req.AuctionId}", lockToken);
         }
     }
 

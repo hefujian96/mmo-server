@@ -10,6 +10,7 @@
     <Project Path="src/Mmo.Server.Global/Mmo.Server.Global.csproj" />
     <Project Path="src/Mmo.Server.Launcher/Mmo.Server.Launcher.csproj" />
     <Project Path="src/Mmo.Server.Scene/Mmo.Server.Scene.csproj" />
+    <Project Path="src/Mmo.Server.SceneHost/Mmo.Server.SceneHost.csproj" />
     <Project Path="src/Mmo.Shared/Mmo.Shared.csproj" />
   </Folder>
   <Folder Name="/tests/">

@@ -13,6 +13,9 @@ public sealed class MmoConfig
     public int GatewayPort { get; set; } = 7001;
     public int HttpPort { get; set; } = 8080;
 
+    /// <summary>网关的内部 RPC 端口（接收场景推送）。</summary>
+    public int GatewayRpcPort { get; set; } = 7002;
+
     // ---- M4 全局服务端口 ----
     public int CenterPort { get; set; } = 7204;
     public int TradePort { get; set; } = 7205;

@@ -1,0 +1,112 @@
+using System;
+using System.Threading.Tasks;
+using Mmo.Core.Diagnostics;
+using Mmo.Shared.Common;
+using Mmo.Shared.Contracts;
+using Mmo.Shared.Messages;
+using Mmo.Shared.Protocol;
+using Mmo.Shared.Rpc;
+
+namespace Mmo.Server.Gateway.Rpc;
+
+/// <summary>
+/// Scene 服务的**远程实现**（M5-2）。
+/// <para>
+/// 网关不再持有世界状态：所有空间/战斗操作都转发到场景进程。
+/// 场景要发数据包给客户端时，通过 <see cref="GatewayPushServer"/> 反向推回来。
+/// </para>
+/// </summary>
+public sealed class SceneRpcClient : ISceneService
+{
+    private const int TimeoutMs = 3000;
+    private const int EnterTimeoutMs = 5000;
+
+    private static RpcClient Client => RpcClient.For("scene");
+
+    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot s)
+    {
+        var req = new RpcEnterSceneReq
+        {
+            PlayerId = s.PlayerId,
+            AccountId = s.AccountId,
+            Name = s.Name,
+            Level = s.Level,
+            Hp = s.Hp,
+            MaxHp = s.MaxHp,
+            Mp = s.Mp,
+            MaxMp = s.MaxMp,
+            MapId = s.MapId,
+            X = s.X,
+            Z = s.Z,
+        };
+
+        try
+        {
+            var resp = await Client.CallAsync(RpcMethod.EnterScene, req, EnterTimeoutMs,
+                idempotent: false, opId: RpcCodec.MakeOpId(s.PlayerId, s.AccountId, Trace.Next()))
+                .ConfigureAwait(false);
+
+            if (resp.Code != 0)
+                return new EnterSceneResult { Code = resp.Code };
+
+            var r = RpcCodec.Deserialize<RpcEnterSceneResp>(resp.Payload);
+            return new EnterSceneResult
+            {
+                Code = r.Code,
+                WorldId = r.WorldId,
+                SceneId = r.SceneId,
+                X = r.X,
+                Z = r.Z,
+            };
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[scene-rpc] EnterScene 失败", ex);
+            return new EnterSceneResult { Code = ErrorCode.SystemErr };
+        }
+    }
+
+    public void LeaveScene(long playerId, LeaveReason reason)
+        => Fire(RpcMethod.LeaveScene, new RpcLeaveSceneReq { Reason = (byte)reason }, playerId);
+
+    public void MoveTo(long playerId, float x, float z)
+        => Fire(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId);
+
+    public void Cast(long playerId, int skillId, long targetWorldId)
+        => Fire(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId);
+
+    public void Attack(long playerId, long targetWorldId)
+        => Fire(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
+
+    public void Pickup(long playerId, long dropWorldId)
+        => Fire(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId);
+
+    public void SetTarget(long playerId, long targetWorldId)
+        => Fire(RpcMethod.SetTargetId, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
+
+    /// <summary>在线数由场景上报；网关本地不维护（避免两边不一致）。</summary>
+    public int OnlinePlayers => -1;
+
+    /// <summary>
+    /// 单向通知：不等待结果，失败只记日志。
+    /// 高频包（移动/攻击）必须这样，否则 recv 链会被 RPC 阻塞。
+    /// </summary>
+    private static void Fire(RpcMethod method, IMessage req, long pid)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var resp = await Client.CallAsync(method, req, TimeoutMs,
+                    idempotent: false, opId: RpcCodec.MakeOpId(pid, 0, Trace.Next())).ConfigureAwait(false);
+
+                if (resp.Code != 0)
+                    Log.Warn($"[scene-rpc] {method} code={resp.Code} {resp.Error} pid={pid}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[scene-rpc] {method} 异常 pid={pid}: {ex.Message}");
+            }
+        });
+    }
+}
