@@ -71,6 +71,23 @@ public sealed partial class GatewayService
         [Msg.ReqMailClaim] = new() { Service = "trade", Method = RpcMethod.MailClaim, ResponseMsgId = Msg.ResMailClaim, ResponseType = typeof(ResMail) },
     };
 
+    /// <summary>
+    /// 调试专用路由：只在 MMO_DEBUG=1 时存在。
+    /// 生产环境不注册，客户端就算发这个号也只会得到 "unknown msg"。
+    /// </summary>
+    static GatewayService()
+    {
+        if (Environment.GetEnvironmentVariable("MMO_DEBUG") != "1") return;
+
+        GatewayGlobalMap[Msg.ReqDebugGrantItem] = new GlobalRoute
+        {
+            Service = "base",
+            Method = RpcMethod.AddItem,
+            ResponseMsgId = Msg.ResDebugGrantItem,
+            ResponseType = typeof(RpcAck),
+        };
+    }
+
     private void HandleGlobal(Session session, uint msgId, IMessage msg)
     {
         if (!GatewayGlobalMap.TryGetValue(msgId, out var route)) return;

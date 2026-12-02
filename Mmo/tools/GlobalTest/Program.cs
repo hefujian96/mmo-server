@@ -224,11 +224,13 @@ internal static class Program
         });
         Check("价格为 0 被拒", badPrice != null && badPrice.Code != 0, $"code={badPrice?.Code}");
 
-        // ③ 真实上架需要背包里有物品 —— 让 A 先去打怪捡一件
-        int got = await a.LootOneItemAsync(45);
-        if (got <= 0)
+        // ③ 通过调试注入拿一件可交易物品（生产环境不注册该消息）
+        var grant = await a.CallAsync<RpcAck>(Msg.ReqDebugGrantItem, new RpcAddItemReq { Tid = 5004, Num = 1 });
+        Check("调试注入物品", grant != null && grant.Code == 0, $"code={grant?.Code}");
+
+        if (grant == null || grant.Code != 0)
         {
-            Skip("上架→购买→邮件全链路", "A 在 45 秒内没捡到物品（战斗随机性），只验证了负向用例");
+            Skip("上架→购买→邮件全链路", "注入失败（服务端未开 MMO_DEBUG=1？）");
             Console.WriteLine();
             return;
         }
@@ -254,9 +256,11 @@ internal static class Program
         long auctionId = sell?.AuctionId ?? 0;
 
         // ④ 托管：上架后背包少一格
+        //    注意：背包空了以后 protobuf 会把 Items 序列化成 null，不是空数组
         var bag2 = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
-        Check("托管生效：背包少了一件", bag2?.Items?.Length == bagBefore - 1,
-              $"before={bagBefore} after={bag2?.Items?.Length}");
+        int bagCountAfter = bag2?.Items?.Length ?? 0;
+        Check("托管生效：背包少了一件", bagCountAfter == bagBefore - 1,
+              $"before={bagBefore} after={bagCountAfter}");
 
         // ⑤ B 能看到并购买
         var list = await b.CallAsync<ResAuction>(Msg.ReqAuctionList, new ReqAuctionList { Page = 1, PageSize = 50 });
@@ -334,6 +338,7 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqAuctionBuy] = Msg.ResAuctionBuy,
         [Msg.ReqAuctionCancel] = Msg.ResAuctionCancel,
         [Msg.ReqPullBackpack] = Msg.ResBackpack,
+        [Msg.ReqDebugGrantItem] = Msg.ResDebugGrantItem,
     };
     private readonly ConcurrentDictionary<long, (byte kind, float x, float z)> _things = new();
 

@@ -41,6 +41,8 @@ public sealed class MessageRegistry
         r.Add(Msg.ReqAuth, typeof(ReqAuth));
         r.Add(Msg.ResAuth, typeof(ResAuth));
         r.Add(Msg.NotifyKick, typeof(NotifyKick));
+        r.Add(Msg.ReqDebugGrantItem, typeof(RpcAddItemReq));
+        r.Add(Msg.ResDebugGrantItem, typeof(RpcAck));
 
         r.Add(Msg.ReqPlayerList, typeof(ReqPlayerList));
         r.Add(Msg.ResPlayerList, typeof(ResPlayerList));

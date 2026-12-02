@@ -35,6 +35,10 @@ public static class SystemCmd
     public const ushort ReqAuth = 3;
     public const ushort ResAuth = 4;
     public const ushort NotifyKick = 5;
+
+    /// <summary>仅调试模式开放：给当前玩家注入一件物品（压测/端到端测试用）。</summary>
+    public const ushort ReqDebugGrantItem = 90;
+    public const ushort ResDebugGrantItem = 91;
 }
 
 /// <summary>Player 模块命令号。</summary>
@@ -158,6 +162,8 @@ public static class Msg
     public static readonly uint ReqAuth = MsgId.Make(Module.System, SystemCmd.ReqAuth);
     public static readonly uint ResAuth = MsgId.Make(Module.System, SystemCmd.ResAuth);
     public static readonly uint NotifyKick = MsgId.Make(Module.System, SystemCmd.NotifyKick);
+    public static readonly uint ReqDebugGrantItem = MsgId.Make(Module.System, SystemCmd.ReqDebugGrantItem);
+    public static readonly uint ResDebugGrantItem = MsgId.Make(Module.System, SystemCmd.ResDebugGrantItem);
 
     public static readonly uint ReqPlayerList = MsgId.Make(Module.Player, PlayerCmd.ReqPlayerList);
     public static readonly uint ResPlayerList = MsgId.Make(Module.Player, PlayerCmd.ResPlayerList);
