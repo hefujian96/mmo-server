@@ -57,15 +57,34 @@ public sealed class Launcher
         var baseDir = AppContext.BaseDirectory;
         _cfg = MmoConfig.Load(baseDir);
 
-        // 登录链路里有同步 MySQL 调用，会阻塞线程池线程。
-        // 不抬高最小线程数的话，高并发登录时线程池会被吃光，
-        // 连 accept 的续体都排不上队 → 8080 backlog 溢出 → 内核 RST。
+        // ═══════════════════════════════════════════════════════════════
+        //  线程池下限 —— 这一行**不是**"开 200 个线程让它跑得快"。
+        //
+        //  它解决的是"线程饥饿"，代价是常驻线程变多（每线程预留 ~1MB 栈）。
+        //
+        //  实测证据（1200 并发 / 4 个压测进程，同一台机器）：
+        //    · 不加这段：登录失败 893 / 1200，进图 p99 ≈ 3700ms
+        //    · 加上这段：登录失败   0 / 1200，进图 p99 ≈ 1000ms
+        //
+        //  为什么删不掉：虽然登录主链路（GetOrCreateAccountAsync /
+        //  GetPlayerListAsync / GetSpatialAsync）已经是 async，但仍有部分
+        //  路径会在高并发瞬间占住池线程，而线程池默认从 CPU 核数（这里 12）
+        //  起步、每秒只补充 1~2 条，来不及应付突发 → 任务在队列里排到客户端
+        //  5 秒超时。
+        //
+        //  具体是哪些路径占住线程，尚未逐条定位。已知仍是同步的：
+        //    · Base 宿主还有 10 个同步 RPC 处理器（Backpack/Equip/AddItem...）
+        //    · PlayerDataRepository.Load() 完全同步（被 AssetService 首次加载调用）
+        //
+        //  ⚠️ 这是"止血"，不是"根治"。根治 = 把上面两处也异步化，然后删掉这段。
+        //     在删之前，请先跑一遍 1200 并发压测确认登录失败仍为 0。
+        // ═══════════════════════════════════════════════════════════════
         ThreadPool.GetMinThreads(out int minW, out int minIo);
         ThreadPool.SetMinThreads(Math.Max(minW, 200), Math.Max(minIo, 200));
         ThreadPool.GetMinThreads(out int newW, out int newIo);
 
         Log.Info("================ 网关启动 ================");
-        Log.Info($"[threadpool] min worker {minW}→{newW}, min io {minIo}→{newIo}");
+        Log.Info($"[threadpool] 下限 worker {minW}→{newW}, io {minIo}→{newIo}（防饥饿，非提速）");
         Log.Info($"配置: gateway={_cfg.GatewayPort} http={_cfg.HttpPort} rpc={_cfg.GatewayRpcPort}");
 
         ItemIdGen.Configure(1);

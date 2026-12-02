@@ -50,7 +50,8 @@ internal static class Program
 
         ItemIdGen.Configure(1);
 
-        // Base 全是同步查库，必须给足线程，否则 RPC 处理会排队
+        // 同网关：Base 仍有 10 个同步 RPC 处理器，高并发下需要池线程兜底。
+        // 详见 Launcher.cs 里的说明与实测数据。
         ThreadPool.GetMinThreads(out int bw, out int bio);
         ThreadPool.SetMinThreads(Math.Max(bw, 200), Math.Max(bio, 200));
 
