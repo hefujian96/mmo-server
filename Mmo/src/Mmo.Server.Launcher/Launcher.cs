@@ -73,13 +73,14 @@ public sealed class Launcher
         //     MySQL max_connections = 151，而各进程连接池上限之和约 140。
         //     压测中出现过的成批登录失败，更可能是连接数打满，而非线程饥饿。
         //     排查登录失败时两个都要看。
-        // ═══════════════════════════════════════════════════════════════        ThreadPool.GetMinThreads(out int minW, out int minIo);
+        // ═══════════════════════════════════════════════════════════════
+        ThreadPool.GetMinThreads(out int minW, out int minIo);
         bool useFloor = Environment.GetEnvironmentVariable("MMO_TP_FLOOR") != "0";
         if (useFloor) ThreadPool.SetMinThreads(Math.Max(minW, 200), Math.Max(minIo, 200));
         ThreadPool.GetMinThreads(out int newW, out int newIo);
 
         Log.Info("================ 网关启动 ================");
-        Log.Info($"[threadpool] 下限 {minW}/{minIo} → {newW}/{newIo}（开关 MMO_TP_FLOOR={(useFloor ? "1" : "0")}，防饥饿非提速）");
+        Log.Info($"[threadpool] 下限 {minW}/{minIo} → {newW}/{newIo}（开关 MMO_TP_FLOOR={(useFloor ? "1" : "0")}，影响连接建立率而非处理速度）");
         Log.Info($"配置: gateway={_cfg.GatewayPort} http={_cfg.HttpPort} rpc={_cfg.GatewayRpcPort}");
 
         ItemIdGen.Configure(1);
