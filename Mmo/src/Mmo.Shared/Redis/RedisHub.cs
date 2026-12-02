@@ -283,3 +283,34 @@ public sealed class RedisServiceRegistry : IDisposable
         try { RedisBus.Db.HashDelete(HashKey(_service), _instanceId); } catch { }
     }
 }
+/// <summary>
+/// 排行榜写入器（M4 §2.5）。
+/// <para>
+/// **由 Base 进程调用**——它拥有玩家数据（名字/等级/金币），
+/// 写完 ZSET 后 Center 的 RankTop 直接读 Redis，多实例天然一致。
+/// Redis 不可用时静默跳过，Center 会退回内存排序。
+/// </para>
+/// </summary>
+public static class RankWriter
+{
+    private static long _lastWriteMs;
+
+    public static void Publish(long pid, string name, int level, long coin)
+    {
+        if (!RedisBus.IsAvailable || pid <= 0) return;
+
+        try
+        {
+            RedisBus.Db.SortedSetAdd(RedisBus.Key("rank:level"), pid, level);
+            RedisBus.Db.SortedSetAdd(RedisBus.Key("rank:coin"), pid, coin);
+            if (!string.IsNullOrEmpty(name))
+                RedisBus.Db.HashSet(RedisBus.Key("rank:name"), pid, name);
+
+            _lastWriteMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[rank] publish 失败：{ex.Message}");
+        }
+    }
+}

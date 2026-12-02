@@ -10,6 +10,7 @@ using Mmo.Shared.Common;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
 using Mmo.Shared.Rpc;
+using Mmo.Shared.Redis;
 
 namespace Mmo.Server.BaseHost;
 
@@ -137,6 +138,10 @@ internal static class Program
 
             if (s == null) return Ok(new RpcSpatialResp { Code = ErrorCode.PlayerNotFound });
 
+            // 玩家进图时刷新排行（Base 拥数据，直接写 ZSET）
+            var pd = _assets.Get(pid);
+            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
+
             return Ok(new RpcSpatialResp
             {
                 Code = ErrorCode.Ok,
@@ -221,6 +226,10 @@ internal static class Program
             var req = RpcCodec.Deserialize<RpcAddCoinReq>(env.Payload);
             int code = _assets.AddCoin(pid, req.Delta,
                 string.IsNullOrEmpty(req.Reason) ? "rpc_coin" : req.Reason, RpcCodec.TraceOf(env.OpId));
+
+            var pd = _assets.Get(pid);
+            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
+
             return Ok(new RpcAck { Code = code });
         });
 
@@ -229,6 +238,10 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcGainExpReq>(env.Payload);
             _base.GainExp(pid, req.Exp, req.Level);
+
+            var pd = _assets.Get(pid);
+            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
+
             return Ok(new RpcAck());
         });
 

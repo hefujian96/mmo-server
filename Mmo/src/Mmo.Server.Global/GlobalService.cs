@@ -387,7 +387,7 @@ public sealed class GlobalService : IDisposable
                 try
                 {
                     var key = RedisBus.Key(req.Type == 2 ? "rank:coin" : "rank:level");
-                    var zs = RedisBus.Db.SortedSetRangeByRankWithScores(key, 0, count - 1, Order.Descending);
+                    var zs = RedisBus.Db.SortedSetRangeByRankWithScores(key, 0, count - 1, StackExchange.Redis.Order.Descending);
 
                     if (zs.Length > 0)
                     {

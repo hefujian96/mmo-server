@@ -102,6 +102,15 @@ internal static class Program
         Log.Info($"[scene] 端口 {port}，方法 7 个，场景={_scene.Name}");
         Log.Info("================ 启动完成 ================");
 
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            while (true)
+            {
+                await System.Threading.Tasks.Task.Delay(5000).ConfigureAwait(false);
+                Log.Info($"[downlink] {_downlink.Stats}  玩家={_scene.OnlinePlayers} 怪物={_scene.MonsterCount}");
+            }
+        });
+
         using var stop = new ManualResetEventSlim(false);
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; Shutdown(); stop.Set(); };
 

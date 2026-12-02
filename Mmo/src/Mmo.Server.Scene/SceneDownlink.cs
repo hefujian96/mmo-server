@@ -132,9 +132,13 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         try
         {
+            // ⚠️ 必须传**空 OpId**！
+            // RPC 服务端对非空 OpId 做幂等缓存，如果这里给一个固定值，
+            // 第一次推送之后的所有批次都会命中缓存直接返回——数据被静默吞掉。
+            // 推送是"流"，天然不幂等，不该进缓存。
             var resp = RpcClient.For("gatewayrpc")
                 .CallAsync(RpcMethod.GatewayPush, batch, timeoutMs: 1000, idempotent: false,
-                           opId: RpcCodec.MakeOpId(0, 0, ""))
+                           opId: "")
                 .GetAwaiter().GetResult();
 
             if (resp.Code != 0)
