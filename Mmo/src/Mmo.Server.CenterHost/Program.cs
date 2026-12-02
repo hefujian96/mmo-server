@@ -17,7 +17,7 @@ internal static class Program
         "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
         "SslMode=None;AllowPublicKeyRetrieval=True;";
 
-    private static GlobalService _svc;
+    private static CenterService _svc;
 
     private static int Main(string[] args)
     {
@@ -33,7 +33,7 @@ internal static class Program
 
         Log.Info("================ Center 启动（公会/好友/排行）================");
 
-        _svc = new GlobalService(cs, centerPort: port, tradePort: 0, chatPort: 0, mode: GlobalMode.Center);
+        _svc = new CenterService(cs, port);
         _svc.Start();
 
         Log.Info($"[center] 端口 {port}");

@@ -20,7 +20,7 @@ internal static class Program
         "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
         "SslMode=None;AllowPublicKeyRetrieval=True;";
 
-    private static GlobalService _svc;
+    private static TradeService _svc;
 
     private static int Main(string[] args)
     {
@@ -36,7 +36,7 @@ internal static class Program
 
         Log.Info("================ Trade 启动（拍卖/邮件）================");
 
-        _svc = new GlobalService(cs, centerPort: 0, tradePort: port, chatPort: 0, mode: GlobalMode.Trade);
+        _svc = new TradeService(cs, port);
         _svc.Start();
 
         Log.Info($"[trade] 端口 {port}");

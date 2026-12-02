@@ -16,7 +16,7 @@ namespace Mmo.Server.ChatHost;
 /// </summary>
 internal static class Program
 {
-    private static GlobalService _svc;
+    private static ChatService _svc;
 
     private static int Main(string[] args)
     {
@@ -32,7 +32,7 @@ internal static class Program
         Log.Info("================ Chat 启动（频道/历史）================");
 
         // Chat 不需要数据库连接
-        _svc = new GlobalService("", centerPort: 0, tradePort: 0, chatPort: port, mode: GlobalMode.Chat);
+        _svc = new ChatService(port);
         _svc.Start();
 
         Log.Info($"[chat] 端口 {port}");
