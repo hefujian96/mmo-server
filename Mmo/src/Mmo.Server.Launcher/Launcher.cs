@@ -58,33 +58,28 @@ public sealed class Launcher
         _cfg = MmoConfig.Load(baseDir);
 
         // ═══════════════════════════════════════════════════════════════
-        //  线程池下限 —— 这一行**不是**"开 200 个线程让它跑得快"。
+        //  线程池下限 —— **不预创建线程**，只是把"按需补线程"的上限策略放宽。
+        //  线程池仍然按需创建：只有 5 个任务并发，就只有约 5 条线程。
         //
-        //  它解决的是"线程饥饿"，代价是常驻线程变多（每线程预留 ~1MB 栈）。
+        //  实测（1200 并发 / 4 个压测进程 / 同机）：
+        //    · 不设下限 (min=12/1)： 线程峰值 14~30，连接成功 1083/1200
+        //    · 设下限   (min=200) ： 线程峰值 112~220，连接成功 1200/1200
         //
-        //  实测证据（1200 并发 / 4 个压测进程，同一台机器）：
-        //    · 不加这段：登录失败 893 / 1200，进图 p99 ≈ 3700ms
-        //    · 加上这段：登录失败   0 / 1200，进图 p99 ≈ 1000ms
+        //  影响的是**连接建立率**，不是登录处理速度：
+        //  没有足够可用线程时，HTTP accept 的异步续体被推迟，
+        //  8080 的 listen backlog 填满后，内核直接对新连接回 RST。
         //
-        //  为什么删不掉：虽然登录主链路（GetOrCreateAccountAsync /
-        //  GetPlayerListAsync / GetSpatialAsync）已经是 async，但仍有部分
-        //  路径会在高并发瞬间占住池线程，而线程池默认从 CPU 核数（这里 12）
-        //  起步、每秒只补充 1~2 条，来不及应付突发 → 任务在队列里排到客户端
-        //  5 秒超时。
-        //
-        //  具体是哪些路径占住线程，尚未逐条定位。已知仍是同步的：
-        //    · Base 宿主还有 10 个同步 RPC 处理器（Backpack/Equip/AddItem...）
-        //    · PlayerDataRepository.Load() 完全同步（被 AssetService 首次加载调用）
-        //
-        //  ⚠️ 这是"止血"，不是"根治"。根治 = 把上面两处也异步化，然后删掉这段。
-        //     在删之前，请先跑一遍 1200 并发压测确认登录失败仍为 0。
-        // ═══════════════════════════════════════════════════════════════
-        ThreadPool.GetMinThreads(out int minW, out int minIo);
-        ThreadPool.SetMinThreads(Math.Max(minW, 200), Math.Max(minIo, 200));
+        //  ⚠️ 注意：不要把这个数字当成"必须"。本项目还存在另一个更硬的上限：
+        //     MySQL max_connections = 151，而各进程连接池上限之和约 140。
+        //     压测中出现过的成批登录失败，更可能是连接数打满，而非线程饥饿。
+        //     排查登录失败时两个都要看。
+        // ═══════════════════════════════════════════════════════════════        ThreadPool.GetMinThreads(out int minW, out int minIo);
+        bool useFloor = Environment.GetEnvironmentVariable("MMO_TP_FLOOR") != "0";
+        if (useFloor) ThreadPool.SetMinThreads(Math.Max(minW, 200), Math.Max(minIo, 200));
         ThreadPool.GetMinThreads(out int newW, out int newIo);
 
         Log.Info("================ 网关启动 ================");
-        Log.Info($"[threadpool] 下限 worker {minW}→{newW}, io {minIo}→{newIo}（防饥饿，非提速）");
+        Log.Info($"[threadpool] 下限 {minW}/{minIo} → {newW}/{newIo}（开关 MMO_TP_FLOOR={(useFloor ? "1" : "0")}，防饥饿非提速）");
         Log.Info($"配置: gateway={_cfg.GatewayPort} http={_cfg.HttpPort} rpc={_cfg.GatewayRpcPort}");
 
         ItemIdGen.Configure(1);
@@ -170,6 +165,9 @@ public sealed class Launcher
 
             _gwRegistry?.ReportLoad(_gateway.Sessions.Count);
 
+            ThreadPool.GetMinThreads(out int pw, out int pio);
+            Log.Info($"[pool] threads={ThreadPool.ThreadCount} pending={ThreadPool.PendingWorkItemCount} " +
+                     $"completed={ThreadPool.CompletedWorkItemCount} min={pw}/{pio}");
             Log.Info($"[stats] sessions={_gateway.Sessions.Count} 推送[{_pushServer.Stats}]");
             Log.Info($"[stats] {Metrics.Snapshot()}");
         }
