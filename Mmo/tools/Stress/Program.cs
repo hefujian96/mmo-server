@@ -41,6 +41,15 @@ internal static class Program
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
 
+        // 裸连接模式：只建 TCP，不发任何协议包。用来隔离"连不上"是网关还是登录服的问题。
+        if (args.Length > 0 && args[0] == "raw")
+        {
+            int rport = args.Length > 1 ? int.Parse(args[1]) : 7001;
+            int rn = args.Length > 2 ? int.Parse(args[2]) : 400;
+            int rh = args.Length > 3 ? int.Parse(args[3]) : 20;
+            return await RawConnectTest(rport, rn, rh);
+        }
+
         int httpPort = args.Length > 0 ? int.Parse(args[0]) : 8080;
         int count = args.Length > 1 ? int.Parse(args[1]) : 200;
         int seconds = args.Length > 2 ? int.Parse(args[2]) : 30;
@@ -96,6 +105,46 @@ internal static class Program
 
         PrintReport(count, seconds);
         return _errors == 0 ? 0 : 0;   // 压测有错误也返回 0，报告里看
+    }
+
+    /// <summary>裸连接测试：只建 TCP 连接并保持，不发协议包。</summary>
+    private static async Task<int> RawConnectTest(int port, int count, int holdSec)
+    {
+        Console.WriteLine($"=== RAW connect test: port={port} count={count} hold={holdSec}s ===");
+
+        var ok = 0;
+        var fail = 0;
+        var held = new List<TcpClient>(count);
+        var gate = new SemaphoreSlim(0);
+
+        for (int i = 0; i < count; i++)
+        {
+            var c = new TcpClient();
+            try
+            {
+                await c.ConnectAsync("127.0.0.1", port).ConfigureAwait(false);
+                c.NoDelay = true;
+                held.Add(c);
+                Interlocked.Increment(ref ok);
+            }
+            catch
+            {
+                Interlocked.Increment(ref fail);
+                try { c.Dispose(); } catch { }
+            }
+
+            if ((i + 1) % 100 == 0)
+                Console.WriteLine($"  tried={i + 1} ok={Volatile.Read(ref ok)} fail={Volatile.Read(ref fail)}");
+        }
+
+        Console.WriteLine($"  RESULT ok={ok} fail={fail} (total {count})");
+
+        await Task.Delay(holdSec * 1000).ConfigureAwait(false);
+
+        foreach (var c in held) try { c.Dispose(); } catch { }
+
+        Console.WriteLine($"  closed {held.Count} sockets");
+        return fail == 0 ? 0 : 1;
     }
 
     private static void PrintReport(int planned, int seconds)
@@ -230,9 +279,11 @@ internal static class Program
                 await BehaviorLoopAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
-            catch (Exception)
+            catch (Exception ex)
             {
                 Interlocked.Increment(ref _connFail);
+                // 打出来才知道失败在哪一步（HTTP 登录 / TCP / 握手）
+                Console.Error.WriteLine($"[fail] {ex.GetType().Name}: {ex.Message}");
             }
         }
 

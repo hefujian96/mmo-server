@@ -57,7 +57,15 @@ public sealed class Launcher
         var baseDir = AppContext.BaseDirectory;
         _cfg = MmoConfig.Load(baseDir);
 
+        // 登录链路里有同步 MySQL 调用，会阻塞线程池线程。
+        // 不抬高最小线程数的话，高并发登录时线程池会被吃光，
+        // 连 accept 的续体都排不上队 → 8080 backlog 溢出 → 内核 RST。
+        ThreadPool.GetMinThreads(out int minW, out int minIo);
+        ThreadPool.SetMinThreads(Math.Max(minW, 200), Math.Max(minIo, 200));
+        ThreadPool.GetMinThreads(out int newW, out int newIo);
+
         Log.Info("================ 网关启动 ================");
+        Log.Info($"[threadpool] min worker {minW}→{newW}, min io {minIo}→{newIo}");
         Log.Info($"配置: gateway={_cfg.GatewayPort} http={_cfg.HttpPort} rpc={_cfg.GatewayRpcPort}");
 
         ItemIdGen.Configure(1);

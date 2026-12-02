@@ -50,6 +50,10 @@ internal static class Program
 
         ItemIdGen.Configure(1);
 
+        // Base 全是同步查库，必须给足线程，否则 RPC 处理会排队
+        ThreadPool.GetMinThreads(out int bw, out int bio);
+        ThreadPool.SetMinThreads(Math.Max(bw, 200), Math.Max(bio, 200));
+
         Log.Info("================ Base 启动 ================");
 
         _store = StoreFactory.Create(cs, System.IO.Path.Combine(baseDir, "..", "..", "..", "data", "store.json"));

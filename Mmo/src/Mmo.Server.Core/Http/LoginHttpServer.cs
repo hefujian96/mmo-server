@@ -54,7 +54,7 @@ public sealed class LoginHttpServer
 
         // backlog 从 64 提到 512：开服登录风暴时 64 的 accept 队列会溢出，
         // 多余的 SYN 被内核丢弃，客户端表现为"连接被拒绝"。
-        _listener.Start(512);
+        _listener.Start(1024);
         _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
         Log.Info($"[http] login server on 0.0.0.0:{_port}");
     }
