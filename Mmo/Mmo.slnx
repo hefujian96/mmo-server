@@ -23,4 +23,7 @@
     <Project Path="tools/GlobalTest/GlobalTest.csproj" />
     <Project Path="tools/Rollback/Rollback.csproj" />
   </Folder>
+  <Folder Name="/tools/Stress/">
+    <Project Path="tools/Stress/Mmo.Stress.csproj" />
+  </Folder>
 </Solution>
