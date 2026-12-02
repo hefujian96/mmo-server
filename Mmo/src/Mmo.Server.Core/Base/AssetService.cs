@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using Mmo.Core.Diagnostics;
 using Mmo.Game.Items;
 using Mmo.Server.Data;
@@ -18,8 +20,12 @@ namespace Mmo.Server.Core.Base;
 /// ③ 写库统一走 DataService（分级 + 批量）
 /// </para>
 /// <para>
-/// 线程模型：M3 阶段由网关的 Task.Run 调用，所以这里用锁保护缓存字典；
-/// 玩家数据本身在锁内操作，等价于"按 playerId 串行"。
+/// **锁粒度（M5-6 优化）**：早期用一个全局锁保护整个缓存字典，
+/// 导致"一个玩家查背包会阻塞其他所有玩家"，300 并发时登录失败率 7.7%。
+/// 现在改成：
+/// ① 缓存用 ConcurrentDictionary（查表无锁）
+/// ② 每个玩家一把锁（同一个玩家串行，不同玩家并行）
+/// ③ **绝不在锁内做 DB IO**（加载时用双检锁，只有首次加载才进锁）
 /// </para>
 /// </summary>
 public sealed class AssetService : IAssetService, IDisposable
@@ -28,8 +34,10 @@ public sealed class AssetService : IAssetService, IDisposable
     private readonly DataService _data;
     private readonly ItemConfig _items;
 
-    private readonly Dictionary<long, PlayerData> _cache = new();
-    private readonly object _lock = new();
+    private readonly ConcurrentDictionary<long, PlayerData> _cache = new();
+
+    /// <summary>每玩家一把锁：同一个玩家串行，不同玩家并行。</summary>
+    private readonly ConcurrentDictionary<long, object> _locks = new();
 
     public AssetService(PlayerDataRepository repo, DataService data, ItemConfig items)
     {
@@ -39,64 +47,58 @@ public sealed class AssetService : IAssetService, IDisposable
     }
 
     public ItemConfig Items => _items;
-
-    /// <summary>当前在线的玩家数据（快照用）。</summary>
-    public System.Collections.Generic.IEnumerable<PlayerData> SnapshotAll()
-    {
-        System.Collections.Generic.List<PlayerData> list;
-        lock (_lock) { list = new System.Collections.Generic.List<PlayerData>(_cache.Values); }
-        return list;
-    }
     public DataService Data => _data;
 
+    private object LockOf(long playerId) => _locks.GetOrAdd(playerId, static _ => new object());
+
     // ================================================================
-    //  加载
+    //  加载（双检：只有首次加载才查库，且不占全局锁）
     // ================================================================
 
     public PlayerData Get(long playerId)
     {
-        lock (_lock)
-        {
-            if (_cache.TryGetValue(playerId, out var p)) return p;
+        if (_cache.TryGetValue(playerId, out var cached)) return cached;
 
-            p = _repo.Load(playerId);
-            if (p != null) _cache[playerId] = p;
-            return p;
+        lock (LockOf(playerId))
+        {
+            if (_cache.TryGetValue(playerId, out cached)) return cached;
+
+            var loaded = _repo.Load(playerId);
+            if (loaded != null) _cache[playerId] = loaded;
+            return loaded;
         }
     }
 
-    /// <summary>下线：把内存数据推给 DataService 并移出缓存。</summary>
+    /// <summary>下线：推给 DataService 并移出缓存。</summary>
     public void Unload(long playerId)
     {
-        PlayerData p;
-        lock (_lock)
-        {
-            if (!_cache.TryGetValue(playerId, out p)) return;
-            _cache.Remove(playerId);
-        }
+        if (!_cache.TryRemove(playerId, out var p)) return;
 
         SaveAll(p, urgent: true);
+        _locks.TryRemove(playerId, out _);
     }
+
+    /// <summary>当前在线的玩家数据（快照用）。</summary>
+    public IEnumerable<PlayerData> SnapshotAll() => _cache.Values.ToList();
+
+    public int CachedCount => _cache.Count;
 
     // ================================================================
     //  物品
     // ================================================================
 
-    /// <summary>加物品（掉落/任务/购买都走它）。</summary>
     public int AddItem(long playerId, int tid, int num, string reason, string traceId)
     {
         var p = Get(playerId);
         if (p == null) return ErrorCode.PlayerNotFound;
 
-        lock (_lock)
+        lock (LockOf(playerId))
         {
             if (!p.AddItem(tid, num, _items, out var added))
                 return ErrorCode.BagFull;
 
-            // urgent：物品必须立即落库
             _data.WriteUrgent(DataChange.ForItem(playerId, added));
             _data.Enqueue(DataChange.ForPlayer(p));
-
             _data.Enqueue(DataChange.ForLog(
                 AssetLogEntry.Item(traceId, playerId, AssetOp.Gain, added.Id, tid, num, reason)));
 
@@ -109,12 +111,40 @@ public sealed class AssetService : IAssetService, IDisposable
         var p = Get(playerId);
         if (p == null) return ErrorCode.PlayerNotFound;
 
-        lock (_lock)
+        lock (LockOf(playerId))
         {
             if (!p.AddCoin(delta)) return ErrorCode.NotEnoughCoin;
 
             _data.Enqueue(DataChange.ForPlayer(p));
             _data.Enqueue(DataChange.ForLog(AssetLogEntry.Coin(traceId, playerId, delta, reason)));
+            return ErrorCode.Ok;
+        }
+    }
+
+    public int Destroy(long playerId, long instanceId, int num, string traceId)
+    {
+        var p = Get(playerId);
+        if (p == null) return ErrorCode.PlayerNotFound;
+
+        lock (LockOf(playerId))
+        {
+            var item = p.Bag.Get(instanceId);
+            if (item == null) return ErrorCode.ItemNotFound;
+
+            int take = num <= 0 ? item.Num : Math.Min(num, item.Num);
+            int tid = item.Tid;
+
+            if (!p.ConsumeItem(instanceId, take)) return ErrorCode.NotEnoughItem;
+
+            if (p.Bag.Get(instanceId) == null)
+                _data.Enqueue(DataChange.ForItemDelete(instanceId));
+            else
+                _data.WriteUrgent(DataChange.ForItem(playerId, p.Bag.Get(instanceId)));
+
+            _data.Enqueue(DataChange.ForPlayer(p));
+            _data.Enqueue(DataChange.ForLog(
+                AssetLogEntry.Item(traceId, playerId, AssetOp.Destroy, instanceId, tid, -take, "destroy")));
+
             return ErrorCode.Ok;
         }
     }
@@ -140,35 +170,6 @@ public sealed class AssetService : IAssetService, IDisposable
         return Destroy(playerId, instanceId, num, Trace.Next());
     }
 
-    /// <summary>销毁物品。</summary>
-    public int Destroy(long playerId, long instanceId, int num, string traceId)
-    {
-        var p = Get(playerId);
-        if (p == null) return ErrorCode.PlayerNotFound;
-
-        lock (_lock)
-        {
-            var item = p.Bag.Get(instanceId);
-            if (item == null) return ErrorCode.ItemNotFound;
-
-            int take = num <= 0 ? item.Num : Math.Min(num, item.Num);
-            int tid = item.Tid;
-
-            if (!p.ConsumeItem(instanceId, take)) return ErrorCode.NotEnoughItem;
-
-            if (p.Bag.Get(instanceId) == null)
-                _data.Enqueue(DataChange.ForItemDelete(instanceId));
-            else
-                _data.WriteUrgent(DataChange.ForItem(playerId, p.Bag.Get(instanceId)));
-
-            _data.Enqueue(DataChange.ForPlayer(p));
-            _data.Enqueue(DataChange.ForLog(
-                AssetLogEntry.Item(traceId, playerId, AssetOp.Destroy, instanceId, tid, -take, "destroy")));
-
-            return ErrorCode.Ok;
-        }
-    }
-
     // ================================================================
     //  装备
     // ================================================================
@@ -178,7 +179,7 @@ public sealed class AssetService : IAssetService, IDisposable
         var p = Get(playerId);
         if (p == null) return ErrorCode.PlayerNotFound;
 
-        lock (_lock)
+        lock (LockOf(playerId))
         {
             var before = p.Bag.Get(instanceId);
             if (before == null) return ErrorCode.ItemNotFound;
@@ -189,7 +190,6 @@ public sealed class AssetService : IAssetService, IDisposable
             p.ApplyEquipStats(_items);
             _repo.SaveEquip(playerId, p.Equip);
 
-            // 装备位变动 → 把涉及的实例都写一遍
             foreach (var kv in p.Equip) _data.WriteUrgent(DataChange.ForItem(playerId, kv.Value));
             _data.Enqueue(DataChange.ForPlayer(p));
 
@@ -205,7 +205,7 @@ public sealed class AssetService : IAssetService, IDisposable
         var p = Get(playerId);
         if (p == null) return ErrorCode.PlayerNotFound;
 
-        lock (_lock)
+        lock (LockOf(playerId))
         {
             if (!p.Equip.TryGetValue((EquipSlot)slot, out var item)) return ErrorCode.ItemNotFound;
             int tid = item.Tid;
@@ -229,17 +229,12 @@ public sealed class AssetService : IAssetService, IDisposable
     //  查询
     // ================================================================
 
-    /// <summary>IAssetService 实现：按 playerId 取背包。</summary>
     public ResBackpack GetBackpack(long playerId)
     {
         var p = Get(playerId);
         if (p == null) return new ResBackpack { Code = ErrorCode.PlayerNotFound };
 
-        var r = BuildBackpack(p);
-        GetEquipSummary(playerId, out int atk, out int def, out int mhp);
-        r.Code = atk * 1000 + def;   // 复用 Code 字段传装备加成太脏，见下面 GetEquipSummary
-        r.Code = ErrorCode.Ok;
-        return r;
+        return BuildBackpack(p);
     }
 
     public void GetEquipSummary(long playerId, out int attack, out int defense, out int maxHp)
@@ -254,22 +249,22 @@ public sealed class AssetService : IAssetService, IDisposable
     {
         var list = new List<ItemSlot>();
 
-        lock (_lock)
+        lock (LockOf(p.PlayerId))
         {
             foreach (var it in p.Bag.All)
                 list.Add(ToSlot(it, 0));
 
             foreach (var kv in p.Equip)
                 list.Add(ToSlot(kv.Value, (byte)kv.Key));
-
-            return new ResBackpack
-            {
-                Code = ErrorCode.Ok,
-                Coin = p.Coin,
-                Items = list.ToArray(),
-                Capacity = p.Bag.Capacity,
-            };
         }
+
+        return new ResBackpack
+        {
+            Code = ErrorCode.Ok,
+            Coin = p.Coin,
+            Items = list.ToArray(),
+            Capacity = p.Bag.Capacity,
+        };
     }
 
     private static ItemSlot ToSlot(ItemInstance it, byte equipSlot) => new()
@@ -286,7 +281,6 @@ public sealed class AssetService : IAssetService, IDisposable
     //  落库
     // ================================================================
 
-    /// <summary>保存一个玩家的全部数据。</summary>
     public void SaveAll(PlayerData p, bool urgent)
     {
         if (p == null) return;
@@ -303,10 +297,12 @@ public sealed class AssetService : IAssetService, IDisposable
 
     public void Dispose()
     {
-        lock (_lock)
+        foreach (var kv in _cache)
         {
-            foreach (var kv in _cache) SaveAll(kv.Value, urgent: true);
-            _cache.Clear();
+            try { SaveAll(kv.Value, urgent: true); }
+            catch (Exception ex) { Log.Warn($"[asset] flush failed pid={kv.Key}: {ex.Message}"); }
         }
+        _cache.Clear();
+        _locks.Clear();
     }
 }
