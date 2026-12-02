@@ -8,7 +8,7 @@ namespace Mmo.Server.Data;
 /// <summary>
 /// MySQL 写入器。一个批次放在**一个事务**里，减少往返。
 /// </summary>
-public sealed class MySqlDataWriter : IDisposable
+public sealed class MySqlDataWriter : IDataWriter, IDisposable
 {
     private readonly string _cs;
 

@@ -55,7 +55,8 @@ internal static class Program
         _store = StoreFactory.Create(cs, System.IO.Path.Combine(baseDir, "..", "..", "..", "data", "store.json"));
         _base = new BaseService(_store);
 
-        _data = new DataService(cs);
+        // Data 是独立进程：Base 只攒批，SQL 由 DataHost 执行
+        _data = new DataService(cs, new RemoteDataWriter());
         _data.Start();
 
         var itemCfgPath = ItemConfig.FindDefaultFile(baseDir);

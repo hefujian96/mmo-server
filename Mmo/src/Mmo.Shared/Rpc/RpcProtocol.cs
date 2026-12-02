@@ -101,6 +101,9 @@ public enum RpcMethod : int
     PickupDrop = 2006,
     SetTargetId = 2007,
 
+    /// <summary>Base → Data：写一批变更。</summary>
+    DataWriteBatch = 3001,
+
     /// <summary>场景 → 网关：反向批量推送。</summary>
     GatewayPush = 2100,
 

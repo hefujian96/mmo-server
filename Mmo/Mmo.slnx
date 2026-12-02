@@ -8,6 +8,7 @@
     <Project Path="src/Mmo.Server.ChatHost/Mmo.Server.ChatHost.csproj" />
     <Project Path="src/Mmo.Server.Core/Mmo.Server.Core.csproj" />
     <Project Path="src/Mmo.Server.Data/Mmo.Server.Data.csproj" />
+    <Project Path="src/Mmo.Server.DataHost/Mmo.Server.DataHost.csproj" />
     <Project Path="src/Mmo.Server.Gateway/Mmo.Server.Gateway.csproj" />
     <Project Path="src/Mmo.Server.Global/Mmo.Server.Global.csproj" />
     <Project Path="src/Mmo.Server.Launcher/Mmo.Server.Launcher.csproj" />

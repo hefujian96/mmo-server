@@ -87,7 +87,7 @@ public sealed class DataService : IDisposable
     public const int FlushBatchSize = 2000;      // 单批上限
 
     private readonly string _connectionString;
-    private readonly MySqlDataWriter _writer;
+    private readonly IDataWriter _writer;
 
     /// <summary>待写队列：用字典做"合并"，同 key 覆盖。</summary>
     private readonly Dictionary<long, DataChange> _pending = new();
@@ -108,10 +108,11 @@ public sealed class DataService : IDisposable
     private long _urgent;
     private long _lastFlushMs;
 
-    public DataService(string connectionString)
+    /// <param name="writer">默认本地直写；拆进程后传 <see cref="RemoteDataWriter"/>。</param>
+    public DataService(string connectionString, IDataWriter writer = null)
     {
         _connectionString = connectionString;
-        _writer = new MySqlDataWriter(connectionString);
+        _writer = writer ?? new MySqlDataWriter(connectionString);
     }
 
     public bool Degraded => _degraded;
@@ -285,6 +286,6 @@ public sealed class DataService : IDisposable
         _running = false;
         try { FlushAll(); } catch { }
         _worker?.Join(2000);
-        _writer.Dispose();
+        (_writer as IDisposable)?.Dispose();
     }
 }
