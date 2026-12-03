@@ -181,6 +181,12 @@ internal static class Program
         Console.WriteLine($"  发包速率        {send / Math.Max(1, seconds)} /s");
         Console.WriteLine($"  错误            {Interlocked.Read(ref _errors)}");
         Console.WriteLine("==========================================");
+
+        // 机器可读摘要（纯 ASCII）：受限终端/脚本里可以直接 grep 这一行
+        Console.WriteLine($"SUMMARY conn={ok} connFail={Interlocked.Read(ref _connFail)} " +
+                          $"loginFail={Interlocked.Read(ref _loginFail)} err={Interlocked.Read(ref _errors)} " +
+                          $"loginP99={Pct(login, 0.99):F0} enterP99={Pct(enter, 0.99):F0} " +
+                          $"recv={recv} send={send}");
     }
 
     // =================================================================

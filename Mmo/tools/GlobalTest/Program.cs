@@ -58,6 +58,8 @@ internal static class Program
 
         Console.WriteLine("==================================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail} / 跳过 {_skip}");
+        // 机器可读摘要（纯 ASCII）：受限终端/脚本里可以直接 grep 这一行
+        Console.WriteLine($"RESULT pass={_pass} fail={_fail} skip={_skip}");
         return _fail == 0 ? 0 : 1;
     }
 
