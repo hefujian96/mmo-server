@@ -165,6 +165,17 @@ public static class Msg
     public static readonly uint ReqDebugGrantItem = MsgId.Make(Module.System, SystemCmd.ReqDebugGrantItem);
     public static readonly uint ResDebugGrantItem = MsgId.Make(Module.System, SystemCmd.ResDebugGrantItem);
 
+    /// <summary>
+    /// 高频状态同步包：允许在拥塞时丢弃/降频（丢了下次同步会补上）。
+    /// <para>网关的发送队列分级、场景的背压降频都以它为唯一判据。</para>
+    /// </summary>
+    public static bool IsDiscardableDownlink(uint msgId) =>
+        msgId == ResMonsterState
+        || msgId == ResEntityEnter
+        || msgId == ResEntityLeave
+        || msgId == ResSyncStatus
+        || msgId == ResMoveTo;
+
     public static readonly uint ReqPlayerList = MsgId.Make(Module.Player, PlayerCmd.ReqPlayerList);
     public static readonly uint ResPlayerList = MsgId.Make(Module.Player, PlayerCmd.ResPlayerList);
     public static readonly uint ReqSelectPlayer = MsgId.Make(Module.Player, PlayerCmd.ReqSelectPlayer);

@@ -60,6 +60,14 @@ public sealed class SceneService : ISceneService
         => _scene.Post(new SceneMessage(SceneMsgKind.SetTarget, playerId,
             new TargetPayload { TargetWorldId = targetWorldId }));
 
+    /// <summary>
+    /// 背压回调（M5-17）：由宿主注入，指向 <c>SceneDownlink.SetCongestion</c>。
+    /// <para>下行通道线程安全，不需要绕场景线程。</para>
+    /// </summary>
+    public Action<long, byte> OnCongestion { get; set; }
+
+    public void SetCongestion(long playerId, byte level) => OnCongestion?.Invoke(playerId, level);
+
     public int OnlinePlayers => _scene.OnlinePlayers;
 
     private static async Task<T> WithTimeout<T>(Task<T> task, int timeoutMs, T fallback)

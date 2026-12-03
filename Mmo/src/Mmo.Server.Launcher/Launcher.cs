@@ -166,6 +166,23 @@ public sealed class Launcher
 
             _gwRegistry?.ReportLoad(_gateway.Sessions.Count);
 
+            // 背压反馈（M5-17）：统计窗口内该玩家有没有因为发不出去而丢包。
+            // 只在等级变化时通知场景，避免每 10 秒对每个在线玩家发一次 RPC。
+            foreach (var s in _gateway.Sessions.All)
+            {
+                if (s.PlayerId == 0 || s.Conn == null) continue;
+
+                long now = s.Conn.DroppedFrames;
+                bool congested = now > s.LastDroppedFrames;
+                s.LastDroppedFrames = now;
+
+                byte level = congested ? (byte)1 : (byte)0;
+                if (level == s.CongestionLevel) continue;
+
+                s.CongestionLevel = level;
+                try { _sceneService?.SetCongestion(s.PlayerId, level); } catch { }
+            }
+
             ThreadPool.GetMinThreads(out int pw, out int pio);
             Log.Info($"[pool] threads={ThreadPool.ThreadCount} pending={ThreadPool.PendingWorkItemCount} " +
                      $"completed={ThreadPool.CompletedWorkItemCount} min={pw}/{pio}");

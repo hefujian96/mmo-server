@@ -58,6 +58,14 @@ public sealed class RpcTargetReq : IMessage
     [ProtoMember(1)] public long TargetWorldId { get; set; }
 }
 
+/// <summary>网关 → 场景：该玩家的下行拥塞等级（M5-17，背压反馈）。</summary>
+[ProtoContract]
+public sealed class RpcCongestionReq : IMessage
+{
+    [ProtoMember(1)] public long PlayerId { get; set; }
+    [ProtoMember(2)] public int Level { get; set; }
+}
+
 // ------------------------------------------------------------------
 //  反向推送：场景 → 网关 → 客户端
 // ------------------------------------------------------------------

@@ -84,6 +84,10 @@ public sealed class SceneRpcClient : ISceneService
     public void SetTarget(long playerId, long targetWorldId)
         => Fire(RpcMethod.SetTargetId, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
 
+    /// <summary>背压反馈：告诉场景该玩家的下行拥塞等级（M5-17）。</summary>
+    public void SetCongestion(long playerId, byte level)
+        => Fire(RpcMethod.SetCongestion, new RpcCongestionReq { PlayerId = playerId, Level = level }, playerId);
+
     /// <summary>在线数由场景上报；网关本地不维护（避免两边不一致）。</summary>
     public int OnlinePlayers => -1;
 

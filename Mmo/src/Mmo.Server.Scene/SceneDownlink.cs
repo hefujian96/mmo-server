@@ -35,6 +35,12 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private readonly ConcurrentQueue<GatewayPushItem> _queue = new();
     private readonly byte[] _scratch = new byte[64 * 1024];
 
+    /// <summary>被网关标记为"下行拥塞"的玩家（M5-17 背压）。</summary>
+    private readonly ConcurrentDictionary<long, byte> _congested = new();
+
+    private int _tick;
+    private long _throttled;
+
     private Thread _flusher;
     private volatile bool _running;
     private long _pending;
@@ -58,7 +64,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     }
 
     public string Stats =>
-        $"pending={Interlocked.Read(ref _pending)} batches={_sentBatches} items={_sentItems} dropped={_dropped}";
+        $"pending={Interlocked.Read(ref _pending)} batches={_sentBatches} items={_sentItems} " +
+        $"dropped={_dropped} throttled={Interlocked.Read(ref _throttled)} congested={_congested.Count}";
 
     // ================================================================
     //  IClientDownlink（只在场景线程调用）
@@ -66,6 +73,12 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     public void Send(long playerId, uint msgId, IMessage msg)
     {
+        if (!ShouldSend(playerId, msgId))
+        {
+            Interlocked.Increment(ref _throttled);
+            return;
+        }
+
         var body = EncodeBody(msgId, msg);
         if (body == null) return;
 
@@ -83,9 +96,34 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         for (int i = 0; i < playerIds.Count; i++)
         {
+            if (!ShouldSend(playerIds[i], msgId))
+            {
+                Interlocked.Increment(ref _throttled);
+                continue;
+            }
+
             _queue.Enqueue(new GatewayPushItem { PlayerId = playerIds[i], MsgId = msgId, Body = body });
             Interlocked.Increment(ref _pending);
         }
+    }
+
+    /// <summary>
+    /// 背压（M5-17）：网关通过 RPC 告知某个玩家下行拥塞。
+    /// <para>level 0 恢复；level ≥ 1 时对**可丢消息**降频（隔一次发一次），关键消息照发。</para>
+    /// </summary>
+    public void SetCongestion(long playerId, byte level)
+    {
+        if (level == 0) _congested.TryRemove(playerId, out _);
+        else _congested[playerId] = level;
+    }
+
+    private bool ShouldSend(long playerId, uint msgId)
+    {
+        if (Msg.IsDiscardableDownlink(msgId) == false) return true;   // 关键消息永远发
+        if (!_congested.ContainsKey(playerId)) return true;           // 不拥塞，正常发
+
+        // 拥塞：状态包隔一次发一次
+        return (Interlocked.Increment(ref _tick) & 1) == 0;
     }
 
     private byte[] EncodeBody(uint msgId, IMessage msg)

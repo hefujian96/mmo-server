@@ -101,6 +101,9 @@ public enum RpcMethod : int
     PickupDrop = 2006,
     SetTargetId = 2007,
 
+    /// <summary>网关 → 场景：下行拥塞反馈（背压）。</summary>
+    SetCongestion = 2008,
+
     /// <summary>Base → Data：写一批变更。</summary>
     DataWriteBatch = 3001,
 

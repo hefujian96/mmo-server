@@ -67,6 +67,9 @@ internal static class Program
         _scene.SetConfig(CombatConfig.Current);
         _sceneService = new SceneService(_scene);
 
+        // 背压回路落点：网关 → SceneService.SetCongestion → SceneDownlink（降频）
+        _sceneService.OnCongestion = _downlink.SetCongestion;
+
         // 场景 → Base：经验 / 拾取 / 位置
         _scene.OnPlayerGainExp = (pid, exp, level, levelUp) =>
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -221,6 +224,14 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcTargetReq>(env.Payload);
             _sceneService.SetTarget(pid, req.TargetWorldId);
+            return Ok(new RpcAck());
+        });
+
+        // 背压反馈（M5-17）：网关告知该玩家下行拥塞，这里让推送降频
+        _rpc.Register(RpcMethod.SetCongestion, env =>
+        {
+            var req = RpcCodec.Deserialize<RpcCongestionReq>(env.Payload);
+            _sceneService.SetCongestion(req.PlayerId, (byte)req.Level);
             return Ok(new RpcAck());
         });
     }

@@ -89,6 +89,12 @@ public interface ISceneService
 
     /// <summary>设置当前目标（只影响服务端 AI 判定）。</summary>
     void SetTarget(long playerId, long targetWorldId);
+
+    /// <summary>
+    /// 背压反馈（M5-17）：网关告诉场景"这个玩家的下行通道堵了"。
+    /// <para>level 0 = 正常；1 = 降频（丢弃部分高频状态包）。</para>
+    /// </summary>
+    void SetCongestion(long playerId, byte level);
 }
 
 /// <summary>场景 → 客户端 的下行通道。由网关实现。</summary>

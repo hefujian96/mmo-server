@@ -62,7 +62,11 @@ public sealed class TcpConnection
 
     private int _pendingSends;
     private long _pendingCriticalBytes;
+    private long _dropped;          // 因队列满被丢弃的帧数（背压判据）
     private int _closed;
+
+    /// <summary>累计丢弃帧数（M5-17 用它判断该玩家下行是否拥塞）。</summary>
+    public long DroppedFrames => Interlocked.Read(ref _dropped);
 
     public readonly string RemoteAddress;
     public FrameHandler OnFrame;
@@ -117,6 +121,7 @@ public sealed class TcpConnection
         if (Interlocked.Increment(ref _pendingSends) > MaxPendingFrames)
         {
             Interlocked.Decrement(ref _pendingSends);
+            Interlocked.Increment(ref _dropped);
             Metrics.FrameDrop();
             return;
         }
@@ -124,6 +129,7 @@ public sealed class TcpConnection
         if (!_sendQueue.Writer.TryWrite(frame))
         {
             Interlocked.Decrement(ref _pendingSends);
+            Interlocked.Increment(ref _dropped);
             Metrics.FrameDrop();
             return;
         }

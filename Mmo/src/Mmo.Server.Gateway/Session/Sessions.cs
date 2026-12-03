@@ -101,6 +101,13 @@ public sealed class Session
     public long WorldId;
 
     public long LastRecvMs;
+
+    /// <summary>上次统计时看到的丢弃帧数（背压判据，M5-17）。</summary>
+    public long LastDroppedFrames;
+
+    /// <summary>当前拥塞等级：0 正常，1 降频。只在变化时通知场景。</summary>
+    public byte CongestionLevel;
+
     public readonly TokenBucket Limiter =
         new(MmoConst.PacketsPerSecond, MmoConst.PacketsPerSecond);
 
