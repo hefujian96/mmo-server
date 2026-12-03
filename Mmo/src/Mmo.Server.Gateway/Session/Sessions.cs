@@ -38,6 +38,48 @@ public sealed class TokenBucket
     }
 }
 
+/// <summary>
+/// 会话邮箱 + 串行执行标志（M5-15）。
+/// <para>
+/// 解决的问题：以前每个异步 handler 各自 <c>Task.Run</c>，同一会话的两条消息
+/// 可能并发、乱序执行（例如 SelectPlayer 还没改完状态，EnterScene 就跑起来了，
+/// 结果 EnterScene 看到旧状态返回 InvalidState）。
+/// </para>
+/// <para>
+/// 现在所有消息先入队，由**一个**消费者按到达顺序逐条 await 处理。
+/// 空闲时没有消费者任务，所以不会多出"每会话一个长驻 Task"。
+/// </para>
+/// </summary>
+public sealed class SessionMailbox
+{
+    private readonly ConcurrentQueue<(uint msgId, Mmo.Shared.Protocol.IMessage msg)> _queue = new();
+    private int _draining;
+
+    public int Count => _queue.Count;
+    public bool IsEmpty => _queue.IsEmpty;
+
+    public void Post(uint msgId, Mmo.Shared.Protocol.IMessage msg) => _queue.Enqueue((msgId, msg));
+
+    public bool TryDequeue(out uint msgId, out Mmo.Shared.Protocol.IMessage msg)
+    {
+        if (_queue.TryDequeue(out var item))
+        {
+            msgId = item.msgId;
+            msg = item.msg;
+            return true;
+        }
+
+        msgId = 0;
+        msg = null;
+        return false;
+    }
+
+    /// <summary>抢占消费权。返回 true 表示由本次调用负责把队列排空。</summary>
+    public bool TryBeginDrain() => System.Threading.Interlocked.CompareExchange(ref _draining, 1, 0) == 0;
+
+    public void EndDrain() => System.Threading.Volatile.Write(ref _draining, 0);
+}
+
 /// <summary>网关会话。M1 只挂一条连接。</summary>
 public sealed class Session
 {
@@ -48,6 +90,9 @@ public sealed class Session
     public long AccountId;
     public long PlayerId;
     public Net.TcpConnection Conn;
+
+    /// <summary>消息串行邮箱（M5-15）。</summary>
+    public readonly SessionMailbox Mailbox = new();
 
     public SessionState State = SessionState.Connected;
 

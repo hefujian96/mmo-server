@@ -107,64 +107,103 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        // 分发是同步的（消息已解码成对象），异步业务在后面 fire-and-forget
-        try
-        {
-            Dispatch(session, header.MsgId, msg);
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"[gateway] dispatch 0x{header.MsgId:X8} failed", ex);
-        }
+        // 投递到会话邮箱，由串行消费者按"到达顺序"处理（M5-15）。
+        // 这里不 await：读循环必须立刻回去读下一个包，否则同一条连接会被串行化。
+        session.Mailbox.Post(header.MsgId, msg);
+        TryDrain(session);
     }
 
-    private void Dispatch(Session session, uint msgId, IMessage msg)
+    private async Task DispatchAsync(Session session, uint msgId, IMessage msg)
     {
         switch (msgId)
         {
             case var _ when msgId == Msg.ReqHeartbeat:
                 Send(session, Msg.ResHeartbeat, new ResHeartbeat { ServerTimeMs = FrameClock.NowMs });
-                break;
+                return;
 
             case var _ when msgId == Msg.ReqAuth:
                 HandleAuth(session, (ReqAuth)msg);
-                break;
+                return;
 
             case var _ when msgId == Msg.ReqPlayerList:
-                HandlePlayerList(session);
-                break;
+                await HandlePlayerListAsync(session).ConfigureAwait(false);
+                return;
 
             case var _ when msgId == Msg.ReqSelectPlayer:
-                HandleSelectPlayer(session, (ReqSelectPlayer)msg);
-                break;
+                await HandleSelectPlayerAsync(session, (ReqSelectPlayer)msg).ConfigureAwait(false);
+                return;
 
             case var _ when msgId == Msg.ReqEnterScene:
-                HandleEnterScene(session, (ReqEnterScene)msg);
-                break;
+                await HandleEnterSceneAsync(session, (ReqEnterScene)msg).ConfigureAwait(false);
+                return;
 
             case var _ when msgId == Msg.ReqMoveTo:
                 HandleMoveTo(session, (ReqMoveTo)msg);
-                break;
+                return;
 
             // ---- M4：全局服务（统一转发到 RPC）----
             case var _ when GatewayGlobalMap.ContainsKey(msgId):
-                HandleGlobal(session, msgId, msg);
-                break;
+                await HandleGlobalAsync(session, msgId, msg).ConfigureAwait(false);
+                return;
+
             // ---- M2：战斗 ----
             case var _ when msgId == Msg.ReqCast:
                 HandleCast(session, (ReqCast)msg);
-                break;
+                return;
 
             case var _ when msgId == Msg.ReqAttack:
                 HandleAttack(session, (ReqAttack)msg);
-                break;
+                return;
 
             case var _ when msgId == Msg.ReqPickup:
                 HandlePickup(session, (ReqPickup)msg);
-                break;
+                return;
 
-            default:                Log.Debug($"[gateway] unhandled msg 0x{msgId:X8}");
-                break;
+            default:
+                Log.Debug($"[gateway] unhandled msg 0x{msgId:X8}");
+                return;
+        }
+    }
+
+    // ---------------------------------------------------------------- 串行消费
+
+    /// <summary>尝试启动该会话的串行消费（M5-15）。</summary>
+    private void TryDrain(Session session)
+    {
+        if (!session.Mailbox.TryBeginDrain()) return;   // 已有消费者在跑
+        _ = DrainAsync(session);
+    }
+
+    /// <summary>
+    /// 按到达顺序逐条处理该会话的消息。
+    /// <para>
+    /// 修复的问题：以前每个异步 handler 各自 <c>Task.Run</c>，同一会话的两条消息
+    /// 可能并发/乱序执行（比如 SelectPlayer 还没改完状态，EnterScene 就跑起来了）。
+    /// 现在一条会话最多一个消费者，**顺序由到达顺序保证**。
+    /// </para>
+    /// </summary>
+    private async Task DrainAsync(Session session)
+    {
+        try
+        {
+            while (session.Mailbox.TryDequeue(out uint msgId, out IMessage msg))
+            {
+                try
+                {
+                    await DispatchAsync(session, msgId, msg).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error($"[gateway] dispatch 0x{msgId:X8} failed", ex);
+                }
+            }
+        }
+        finally
+        {
+            session.Mailbox.EndDrain();
+
+            // 清标志的瞬间可能又有新消息进来，这里补一次检查，避免消息卡在队列里
+            if (!session.Mailbox.IsEmpty) TryDrain(session);
         }
     }
 
@@ -219,7 +258,7 @@ public sealed partial class GatewayService : IClientDownlink
         Log.Info($"[gateway] auth ok account={result.AccountId} conn={session.Conn.Id}");
     }
 
-    private void HandlePlayerList(Session session)
+    private async Task HandlePlayerListAsync(Session session)
     {
         if (session.State < SessionState.Authed)
         {
@@ -227,26 +266,23 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
+            var r = await _base.GetPlayerListAsync(session.AccountId).ConfigureAwait(false);
+            Send(session, Msg.ResPlayerList, new ResPlayerList
             {
-                var r = await _base.GetPlayerListAsync(session.AccountId).ConfigureAwait(false);
-                Send(session, Msg.ResPlayerList, new ResPlayerList
-                {
-                    Code = r.Code,
-                    Players = r.Players ?? Array.Empty<PlayerBrief>(),
-                });
-            }
-            catch (Exception ex)
-            {
-                Log.Error("[gateway] player list failed", ex);
-                Send(session, Msg.ResPlayerList, new ResPlayerList { Code = ErrorCode.SystemErr, Players = Array.Empty<PlayerBrief>() });
-            }
-        });
+                Code = r.Code,
+                Players = r.Players ?? Array.Empty<PlayerBrief>(),
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[gateway] player list failed", ex);
+            Send(session, Msg.ResPlayerList, new ResPlayerList { Code = ErrorCode.SystemErr, Players = Array.Empty<PlayerBrief>() });
+        }
     }
 
-    private void HandleSelectPlayer(Session session, ReqSelectPlayer req)
+    private async Task HandleSelectPlayerAsync(Session session, ReqSelectPlayer req)
     {
         if (session.State < SessionState.Authed)
         {
@@ -254,45 +290,42 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
+            var r = await _base.SelectPlayerAsync(req.PlayerId).ConfigureAwait(false);
+            if (r.Code != ErrorCode.Ok)
             {
-                var r = await _base.SelectPlayerAsync(req.PlayerId).ConfigureAwait(false);
-                if (r.Code != ErrorCode.Ok)
-                {
-                    Send(session, Msg.ResSelectPlayer, new ResSelectPlayer { Code = r.Code });
-                    return;
-                }
-
-                var old = _sessions.BindPlayer(session, req.PlayerId);
-                if (old != null && old != session)
-                {
-                    Metrics.Kicked++;
-                    Send(old, Msg.NotifyKick, new NotifyKick { Reason = ErrorCode.AlreadyOnline, Message = "角色在别处登录" });
-                    old.Conn.Close();
-                    _sessions.Remove(old);
-                }
-
-                Send(session, Msg.ResSelectPlayer, new ResSelectPlayer
-                {
-                    Code = ErrorCode.Ok,
-                    Player = r.Player,
-                    Hp = r.Hp,
-                    MaxHp = r.MaxHp,
-                    Mp = r.Mp,
-                    MaxMp = r.MaxMp,
-                });
+                Send(session, Msg.ResSelectPlayer, new ResSelectPlayer { Code = r.Code });
+                return;
             }
-            catch (Exception ex)
+
+            var old = _sessions.BindPlayer(session, req.PlayerId);
+            if (old != null && old != session)
             {
-                Log.Error("[gateway] select player failed", ex);
-                Send(session, Msg.ResSelectPlayer, new ResSelectPlayer { Code = ErrorCode.SystemErr });
+                Metrics.Kicked++;
+                Send(old, Msg.NotifyKick, new NotifyKick { Reason = ErrorCode.AlreadyOnline, Message = "角色在别处登录" });
+                old.Conn.Close();
+                _sessions.Remove(old);
             }
-        });
+
+            Send(session, Msg.ResSelectPlayer, new ResSelectPlayer
+            {
+                Code = ErrorCode.Ok,
+                Player = r.Player,
+                Hp = r.Hp,
+                MaxHp = r.MaxHp,
+                Mp = r.Mp,
+                MaxMp = r.MaxMp,
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[gateway] select player failed", ex);
+            Send(session, Msg.ResSelectPlayer, new ResSelectPlayer { Code = ErrorCode.SystemErr });
+        }
     }
 
-    private void HandleEnterScene(Session session, ReqEnterScene req)
+    private async Task HandleEnterSceneAsync(Session session, ReqEnterScene req)
     {
         if (session.State < SessionState.InBase)
         {
@@ -300,51 +333,48 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
+            var snapshot = await _base.GetSpatialAsync(session.PlayerId, req.MapId).ConfigureAwait(false);
+            if (snapshot == null)
             {
-                var snapshot = await _base.GetSpatialAsync(session.PlayerId, req.MapId).ConfigureAwait(false);
-                if (snapshot == null)
-                {
-                    Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.PlayerNotFound });
-                    return;
-                }
-
-                var r = await _scene.EnterSceneAsync(snapshot).ConfigureAwait(false);
-                if (r.Code != ErrorCode.Ok)
-                {
-                    Send(session, Msg.ResEnterScene, new ResEnterScene { Code = r.Code });
-                    return;
-                }
-
-                _sessions.MarkInScene(session, r.SceneId, r.WorldId);
-
-                Send(session, Msg.ResEnterScene, new ResEnterScene
-                {
-                    Code = ErrorCode.Ok,
-                    WorldId = r.WorldId,
-                    SceneId = r.SceneId,
-                    X = r.X,
-                    Z = r.Z,
-                });
-
-                Send(session, Msg.ResPlayerVitals, new ResPlayerVitals
-                {
-                    Hp = snapshot.Hp,
-                    MaxHp = snapshot.MaxHp,
-                    Mp = snapshot.Mp,
-                    MaxMp = snapshot.MaxMp,
-                });
-
-                Log.Info($"[gateway] enter scene ok player={session.PlayerId} scene={r.SceneId} world={r.WorldId}");
+                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.PlayerNotFound });
+                return;
             }
-            catch (Exception ex)
+
+            var r = await _scene.EnterSceneAsync(snapshot).ConfigureAwait(false);
+            if (r.Code != ErrorCode.Ok)
             {
-                Log.Error("[gateway] enter scene failed", ex);
-                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.SystemErr });
+                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = r.Code });
+                return;
             }
-        });
+
+            _sessions.MarkInScene(session, r.SceneId, r.WorldId);
+
+            Send(session, Msg.ResEnterScene, new ResEnterScene
+            {
+                Code = ErrorCode.Ok,
+                WorldId = r.WorldId,
+                SceneId = r.SceneId,
+                X = r.X,
+                Z = r.Z,
+            });
+
+            Send(session, Msg.ResPlayerVitals, new ResPlayerVitals
+            {
+                Hp = snapshot.Hp,
+                MaxHp = snapshot.MaxHp,
+                Mp = snapshot.Mp,
+                MaxMp = snapshot.MaxMp,
+            });
+
+            Log.Info($"[gateway] enter scene ok player={session.PlayerId} scene={r.SceneId} world={r.WorldId}");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[gateway] enter scene failed", ex);
+            Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.SystemErr });
+        }
     }
     // ---------------------------------------------------------------- M2 战斗
 

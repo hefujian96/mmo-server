@@ -88,7 +88,7 @@ public sealed partial class GatewayService
         };
     }
 
-    private void HandleGlobal(Session session, uint msgId, IMessage msg)
+    private async Task HandleGlobalAsync(Session session, uint msgId, IMessage msg)
     {
         if (!GatewayGlobalMap.TryGetValue(msgId, out var route)) return;
 
@@ -103,34 +103,31 @@ public sealed partial class GatewayService
         long acc = session.AccountId;
         string trace = Trace.Next();
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
+            string opId = RpcCodec.MakeOpId(pid, acc, trace);
+
+            var resp = await RpcClient.For(route.Service)
+                .CallAsync(route.Method, msg, timeoutMs: 3000,
+                           idempotent: route.Idempotent, opId: opId, traceId: trace)
+                .ConfigureAwait(false);
+
+            if (resp.Code != 0)
             {
-                string opId = RpcCodec.MakeOpId(pid, acc, trace);
-
-                var resp = await RpcClient.For(route.Service)
-                    .CallAsync(route.Method, msg, timeoutMs: 3000,
-                               idempotent: route.Idempotent, opId: opId, traceId: trace)
-                    .ConfigureAwait(false);
-
-                if (resp.Code != 0)
-                {
-                    Log.Warn($"[gateway] rpc {route.Service}/{route.Method} code={resp.Code} {resp.Error} trace={trace}");
-                    SendError(session, msgId, resp.Code);
-                    return;
-                }
-
-                // 响应原样回给客户端——网关不解释业务字段
-                var typed = DecodeResponse(route.ResponseType, resp.Payload);
-                Send(session, route.ResponseMsgId, typed);
+                Log.Warn($"[gateway] rpc {route.Service}/{route.Method} code={resp.Code} {resp.Error} trace={trace}");
+                SendError(session, msgId, resp.Code);
+                return;
             }
-            catch (Exception ex)
-            {
-                Log.Error($"[gateway] 转发 {route.Service}/{route.Method} 异常 trace={trace}", ex);
-                SendError(session, msgId, ErrorCode.SystemErr);
-            }
-        });
+
+            // 响应原样回给客户端——网关不解释业务字段
+            var typed = DecodeResponse(route.ResponseType, resp.Payload);
+            Send(session, route.ResponseMsgId, typed);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[gateway] 转发 {route.Service}/{route.Method} 异常 trace={trace}", ex);
+            SendError(session, msgId, ErrorCode.SystemErr);
+        }
     }
 
     private static IMessage DecodeResponse(Type type, byte[] payload)
