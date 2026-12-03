@@ -24,20 +24,23 @@ public sealed class LoginHttpServer
     private readonly IPlayerStore _store;
     private readonly TokenService _tokens;
     private readonly int _port;
-    private readonly string _gatewayHost;
-    private readonly int _gatewayPort;
+
+    /// <summary>
+    /// 每次 /enter 时调用，返回当前该分配的网关地址（M5-18）。
+    /// <para>做成委托而不是构造时定死：登录服要按 Redis 里的实时负载挑最闲的网关。</para>
+    /// </summary>
+    private readonly Func<(string host, int port)> _pickGateway;
 
     private TcpListener _listener;
     private CancellationTokenSource _cts;
 
     public LoginHttpServer(IPlayerStore store, TokenService tokens,
-                           int port, string gatewayHost, int gatewayPort)
+                           int port, Func<(string host, int port)> pickGateway)
     {
         _store = store;
         _tokens = tokens;
         _port = port;
-        _gatewayHost = gatewayHost;
-        _gatewayPort = gatewayPort;
+        _pickGateway = pickGateway;
     }
 
     public int Port => _port;
@@ -163,16 +166,9 @@ public sealed class LoginHttpServer
                 if (!_tokens.TryVerify(token, out _, out string err))
                     return Json(new { code = 1002, message = err ?? "bad token" });
 
-                // 从 Redis 网关注册表选负载最低的一台（M1 §313）；
-                // Redis 不可用或没有注册实例时，退回配置里的固定地址。
-                string host = _gatewayHost;
-                int port = _gatewayPort;
-
-                if (Mmo.Shared.Redis.RedisServiceRegistry.TryResolve("gateway", out string rh, out int rp))
-                {
-                    host = rh;
-                    port = rp;
-                }
+                // 由调用方注入的选择器决定分到哪台网关（M5-18：登录服独立进程后，
+                // 它按 Redis 里的实时负载挑最闲的一台，Redis 不可用时退回静态配置）。
+                var (host, port) = _pickGateway();
 
                 return Json(new
                 {

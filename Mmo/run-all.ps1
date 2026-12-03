@@ -10,12 +10,14 @@ $ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 $Services = @(
+    @{ Name = "Data";    Exe = "Mmo.Server.DataHost";   Proj = "Mmo.Server.DataHost";  Port = 7203 },
     @{ Name = "Base";    Exe = "Mmo.Server.BaseHost";   Proj = "Mmo.Server.Base";      Port = 7201 },
     @{ Name = "Scene";   Exe = "Mmo.Server.SceneHost";  Proj = "Mmo.Server.SceneHost"; Port = 7202 },
     @{ Name = "Center";  Exe = "Mmo.Server.CenterHost"; Proj = "Mmo.Server.CenterHost";Port = 7204 },
     @{ Name = "Trade";   Exe = "Mmo.Server.TradeHost";  Proj = "Mmo.Server.TradeHost"; Port = 7205 },
     @{ Name = "Chat";    Exe = "Mmo.Server.ChatHost";   Proj = "Mmo.Server.ChatHost";  Port = 7206 },
-    @{ Name = "Gateway"; Exe = "Mmo.Server.Launcher";   Proj = "Mmo.Server.Launcher";  Port = 7001 }
+    @{ Name = "Gateway"; Exe = "Mmo.Server.Launcher";   Proj = "Mmo.Server.Launcher";  Port = 7001 },
+    @{ Name = "Login";   Exe = "Mmo.Server.LoginHost";  Proj = "Mmo.Server.LoginHost"; Port = 8080 }
 )
 
 if ($Stop) {

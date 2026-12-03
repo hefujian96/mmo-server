@@ -33,13 +33,11 @@ public sealed class Launcher
     private readonly string _fallbackDataPath;
 
     private MmoConfig _cfg;
-    private IPlayerStore _store;
     private TokenService _tokens;
     private AuthService _authService;
     private GatewayService _gateway;
     private GatewayPushServer _pushServer;
     private Mmo.Shared.Redis.RedisServiceRegistry _gwRegistry;
-    private LoginHttpServer _http;
 
     private ISceneService _sceneService;
     private IAssetService _assets;
@@ -89,10 +87,9 @@ public sealed class Launcher
         var catalogPath = ServiceCatalog.FindDefault(baseDir);
         if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
 
-        // ---- 登录服需要账号表（M5 阶段还没把 Login 拆出去）----
-        string dataFile = string.IsNullOrWhiteSpace(_cfg.DataFile) ? _fallbackDataPath : _cfg.DataFile;
-        _store = StoreFactory.Create(_cfg.MySql, dataFile);
-
+        // ---- 登录已拆成独立进程（M5-18）----
+        // 网关不再创建 IPlayerStore，**完全不连数据库**：
+        // 省掉一个 50 连接的 MySQL 池，也让登录风暴打不到在线上玩家。
         _tokens = new TokenService(Secret);
         _authService = new AuthService(_tokens);
 
@@ -113,18 +110,14 @@ public sealed class Launcher
         _gwRegistry = new Mmo.Shared.Redis.RedisServiceRegistry("gateway", "127.0.0.1", _cfg.GatewayPort);
         _gwRegistry.Start();
 
-        // ---- HTTP 登录 ----
-        _http = new LoginHttpServer(_store, _tokens, _cfg.HttpPort, "127.0.0.1", _cfg.GatewayPort);
-        _http.Start();
-
-        // Center / Trade / Chat 已经是独立进程（M5-3），网关只通过 RPC 访问
+        // ---- HTTP 登录已拆到 Mmo.Server.LoginHost（:8080）----
 
         _cts = new CancellationTokenSource();
         _ = Task.Run(() => StatsLoopAsync(_cts.Token));
 
         RegisterShutdownHandlers();
 
-        Log.Info($"网关 :{_cfg.GatewayPort}  RPC :{_cfg.GatewayRpcPort}  HTTP :{_cfg.HttpPort}  存储={_store.Kind}");
+        Log.Info($"网关 :{_cfg.GatewayPort}  RPC :{_cfg.GatewayRpcPort}（登录服已独立，网关不连数据库）");
         Log.Info("================ 启动完成 ================");
 
         try
@@ -199,10 +192,7 @@ public sealed class Launcher
         try { _sigtermReg?.Dispose(); } catch { }
         try { _gateway?.Stop(); } catch { }
         try { _pushServer?.Dispose(); } catch { }
-        try { _http?.Stop(); } catch { }
-        try { _store?.Flush(); } catch (Exception ex) { Log.Error("[shutdown] flush failed", ex); }
 
         Log.Info("关闭完成。");
-        try { _store?.Dispose(); } catch { }
     }
 }

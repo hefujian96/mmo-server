@@ -12,6 +12,7 @@
     <Project Path="src/Mmo.Server.Gateway/Mmo.Server.Gateway.csproj" />
     <Project Path="src/Mmo.Server.Global/Mmo.Server.Global.csproj" />
     <Project Path="src/Mmo.Server.Launcher/Mmo.Server.Launcher.csproj" />
+    <Project Path="src/Mmo.Server.LoginHost/Mmo.Server.LoginHost.csproj" />
     <Project Path="src/Mmo.Server.Scene/Mmo.Server.Scene.csproj" />
     <Project Path="src/Mmo.Server.SceneHost/Mmo.Server.SceneHost.csproj" />
     <Project Path="src/Mmo.Server.TradeHost/Mmo.Server.TradeHost.csproj" />
