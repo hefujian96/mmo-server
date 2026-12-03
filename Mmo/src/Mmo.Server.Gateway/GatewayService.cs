@@ -66,6 +66,13 @@ public sealed partial class GatewayService : IClientDownlink
 
     // ---------------------------------------------------------------- 连接
 
+    /// <summary>
+    /// A/B 对照开关：<c>MMO_SERIAL_MAILBOX=0</c> 时回退到旧的并发分发路径（不保证同会话顺序）。
+    /// 默认开启串行。
+    /// </summary>
+    private static readonly bool SerialMailbox =
+        Environment.GetEnvironmentVariable("MMO_SERIAL_MAILBOX") != "0";
+
     private void OnAccepted(TcpConnection conn)
     {
         var session = _sessions.OnConnected(conn);
@@ -107,10 +114,28 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        // 投递到会话邮箱，由串行消费者按"到达顺序"处理（M5-15）。
-        // 这里不 await：读循环必须立刻回去读下一个包，否则同一条连接会被串行化。
-        session.Mailbox.Post(header.MsgId, msg);
-        TryDrain(session);
+        if (SerialMailbox)
+        {
+            // 投递到会话邮箱，由串行消费者按"到达顺序"处理（M5-15）。
+            // 这里不 await：读循环必须立刻回去读下一个包，否则同一条连接会被串行化。
+            session.Mailbox.Post(header.MsgId, msg);
+            TryDrain(session);
+        }
+        else
+        {
+            // 忠实复现改造前的行为（仅用于性能 A/B 对照）：
+            //   同步消息（心跳/鉴权/移动/战斗）就地执行；
+            //   只有会 await 的 handler 才 fire-and-forget —— 顺序不保证。
+            if (IsAsyncHandler(header.MsgId))
+            {
+                uint mid = header.MsgId;
+                _ = Task.Run(() => DispatchAsync(session, mid, msg));
+            }
+            else
+            {
+                _ = DispatchAsync(session, header.MsgId, msg);   // 同步 handler，立即完成
+            }
+        }
     }
 
     private async Task DispatchAsync(Session session, uint msgId, IMessage msg)
@@ -164,6 +189,13 @@ public sealed partial class GatewayService : IClientDownlink
                 return;
         }
     }
+
+    /// <summary>哪些消息的处理会 await（只有它们需要用 Task.Run 挪走）。</summary>
+    private static bool IsAsyncHandler(uint msgId)
+        => msgId == Msg.ReqPlayerList
+        || msgId == Msg.ReqSelectPlayer
+        || msgId == Msg.ReqEnterScene
+        || GatewayGlobalMap.ContainsKey(msgId);
 
     // ---------------------------------------------------------------- 串行消费
 
