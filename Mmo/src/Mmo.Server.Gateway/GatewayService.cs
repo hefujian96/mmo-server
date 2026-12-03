@@ -502,14 +502,33 @@ public sealed partial class GatewayService : IClientDownlink
 
         if (bodyLen > 0) Buffer.BlockCopy(body, 0, frame, FrameHeader.Size, bodyLen);
 
-        session.Conn.Send(frame);
+        SendFrame(session, msgId, frame);
     }
+    /// <summary>
+    /// 高频状态同步包：**允许丢**（丢了下一次同步会补上）。
+    /// 其余消息（交易/邮件/背包/选角/进图）一律走关键队列，不丢。
+    /// </summary>
+    private static readonly HashSet<uint> DiscardableDownlink = new()
+    {
+        Msg.ResMonsterState,
+        Msg.ResEntityEnter,
+        Msg.ResEntityLeave,
+        Msg.ResSyncStatus,
+        Msg.ResMoveTo,
+    };
+
+    private static void SendFrame(Session session, uint msgId, byte[] frame)
+    {
+        if (DiscardableDownlink.Contains(msgId)) session.Conn.Send(frame);
+        else session.Conn.SendCritical(frame);
+    }
+
     public void Send(Session session, uint msgId, IMessage msg)
     {
         if (session == null || session.Conn == null || session.Conn.IsClosed) return;
 
         byte[] frame = EncodeFrame(msgId, msg);
-        if (frame != null) session.Conn.Send(frame);
+        if (frame != null) SendFrame(session, msgId, frame);
     }
 
     private byte[] EncodeFrame(uint msgId, IMessage msg)   // 调试：encode 失败要能看见
