@@ -39,9 +39,14 @@ public sealed class RpcClient : IDisposable
     private int _inFlight;
     private volatile bool _running;
 
-    private RpcClient(string service)
+    private readonly string _hostOverride;
+    private readonly int _portOverride;
+
+    private RpcClient(string service, string host = null, int port = 0)
     {
         _service = service;
+        _hostOverride = host;
+        _portOverride = port;
         _codec = new ProtobufNetCodec(_registry);
         _registry.Add(Msg.RpcEnvelopeId, typeof(RpcEnvelope));
     }
@@ -49,6 +54,17 @@ public sealed class RpcClient : IDisposable
     /// <summary>按服务名拿客户端（进程内共享连接）。</summary>
     public static RpcClient For(string service)
         => _pool.GetOrAdd(service, s => new RpcClient(s));
+
+    /// <summary>
+    /// 按**具体地址**拿客户端（M5-19）。
+    /// <para>
+    /// 用于服务有多个实例、且必须发给指定那一台的场景 ——
+    /// 例如场景要把推送发回"玩家所在的那台网关"，而不是负载最低的那台。
+    /// </para>
+    /// <para>信封里的 Service 字段仍用基础服务名，服务端据此选处理器。</para>
+    /// </summary>
+    public static RpcClient ForEndpoint(string service, string host, int port)
+        => _pool.GetOrAdd($"{service}@{host}:{port}", _ => new RpcClient(service, host, port));
 
     // ================================================================
     //  调用
@@ -150,12 +166,19 @@ public sealed class RpcClient : IDisposable
     {
         if (_socket != null && _running) return true;
 
-        // 先查 Redis（动态、带负载），失败再退回静态 services.json
-        if (!RedisServiceRegistry.TryResolve(_service, out string host, out int port)
-            && !ServiceRegistry.TryResolve(_service, out host, out port))
+        string host = _hostOverride;
+        int port = _portOverride;
+
+        // 按地址直连的客户端（ForEndpoint）跳过服务发现；
+        // 按服务名的客户端先查 Redis（动态、带负载），失败再退回静态 services.json
+        if (host == null)
         {
-            RpcLog.Warn($"[rpc] 服务 {_service} 未注册");
-            return false;
+            if (!RedisServiceRegistry.TryResolve(_service, out host, out port)
+                && !ServiceRegistry.TryResolve(_service, out host, out port))
+            {
+                RpcLog.Warn($"[rpc] 服务 {_service} 未注册");
+                return false;
+            }
         }
 
         try

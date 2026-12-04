@@ -20,6 +20,13 @@ public sealed class RpcEnterSceneReq : IMessage
     [ProtoMember(9)] public int MapId { get; set; }
     [ProtoMember(10)] public float X { get; set; }
     [ProtoMember(11)] public float Z { get; set; }
+
+    /// <summary>
+    /// 网关的回推地址（M5-19）：场景要用它把该玩家的推送发回**这台**网关。
+    /// <para>多网关部署时，场景不能按服务名瞎发 —— 玩家的连接只在一台上。</para>
+    /// </summary>
+    [ProtoMember(12)] public string PushHost { get; set; } = "";
+    [ProtoMember(13)] public int PushPort { get; set; }
 }
 
 [ProtoContract]

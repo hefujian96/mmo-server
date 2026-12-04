@@ -29,6 +29,16 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private const int FlushIntervalMs = 20;
     private const int MaxBatch = 2000;
 
+    /// <summary>
+    /// 单次推送 RPC 的超时。
+    /// <para>
+    /// 原来是 1000ms，但**新建 endpoint 客户端的第一批**要付 TCP 握手 + 启动期网关繁忙，
+    /// 实测会 504 超时并丢掉整批（150 人进图时丢了 1853 条）。
+    /// 稳态 RTT 只有 1ms 级，放宽到 3 秒只影响启动瞬间。
+    /// </para>
+    /// </summary>
+    private const int PushTimeoutMs = 3000;
+
     private readonly MessageRegistry _registry = MessageRegistry.CreateDefault();
     private readonly ProtobufNetCodec _codec;
 
@@ -37,6 +47,15 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     /// <summary>被网关标记为"下行拥塞"的玩家（M5-17 背压）。</summary>
     private readonly ConcurrentDictionary<long, byte> _congested = new();
+
+    /// <summary>
+    /// 玩家 → 他所在网关的回推地址（M5-19）。
+    /// <para>
+    /// 多网关部署时，场景**必须**把推送发回玩家实际连接的那台网关，
+    /// 否则那台网关查不到本机会话，推送会被静默丢弃。
+    /// </para>
+    /// </summary>
+    private readonly ConcurrentDictionary<long, (string host, int port)> _routes = new();
 
     private int _tick;
     private long _throttled;
@@ -63,9 +82,25 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         _flusher.Start();
     }
 
+    /// <summary>
+    /// 登记/清除玩家的回推路由（M5-19）。进场景时登记，离开时清除。
+    /// <para>port ≤ 0 表示清除。</para>
+    /// </summary>
+    public void SetRoute(long playerId, string host, int port)
+    {
+        if (string.IsNullOrEmpty(host) || port <= 0)
+        {
+            _routes.TryRemove(playerId, out _);
+            return;
+        }
+
+        _routes[playerId] = (host, port);
+    }
+
     public string Stats =>
         $"pending={Interlocked.Read(ref _pending)} batches={_sentBatches} items={_sentItems} " +
-        $"dropped={_dropped} throttled={Interlocked.Read(ref _throttled)} congested={_congested.Count}";
+        $"dropped={_dropped} throttled={Interlocked.Read(ref _throttled)} " +
+        $"congested={_congested.Count} routes={_routes.Count}";
 
     // ================================================================
     //  IClientDownlink（只在场景线程调用）
@@ -166,6 +201,47 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         if (items.Count == 0) return;
 
+        // 按"玩家所在网关"分组（M5-19）。没有路由的走默认服务名（单网关场景）。
+        var groups = new Dictionary<string, List<GatewayPushItem>>(StringComparer.Ordinal);
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var it = items[i];
+
+            string key = "";
+            if (_routes.TryGetValue(it.PlayerId, out var ep)) key = ep.host + ":" + ep.port;
+
+            if (!groups.TryGetValue(key, out var list))
+            {
+                list = new List<GatewayPushItem>();
+                groups[key] = list;
+            }
+
+            list.Add(it);
+        }
+
+        foreach (var kv in groups)
+        {
+            if (kv.Key.Length == 0)
+            {
+                SendGroup(null, 0, kv.Value);
+            }
+            else
+            {
+                var parts = kv.Key.Split(':');
+                if (parts.Length == 2 && int.TryParse(parts[1], out int port))
+                    SendGroup(parts[0], port, kv.Value);
+                else
+                    SendGroup(null, 0, kv.Value);
+            }
+        }
+    }
+
+    /// <summary>发给某一台网关；host 为空表示按服务名（单网关/兼容路径）。</summary>
+    private void SendGroup(string host, int port, List<GatewayPushItem> items)
+    {
+        if (items.Count == 0) return;
+
         var batch = new GatewayPushBatch { Items = items.ToArray() };
 
         try
@@ -174,8 +250,12 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             // RPC 服务端对非空 OpId 做幂等缓存，如果这里给一个固定值，
             // 第一次推送之后的所有批次都会命中缓存直接返回——数据被静默吞掉。
             // 推送是"流"，天然不幂等，不该进缓存。
-            var resp = RpcClient.For("gatewayrpc")
-                .CallAsync(RpcMethod.GatewayPush, batch, timeoutMs: 1000, idempotent: false,
+            var client = string.IsNullOrEmpty(host)
+                ? RpcClient.For("gatewayrpc")
+                : RpcClient.ForEndpoint("gatewayrpc", host, port);
+
+            var resp = client
+                .CallAsync(RpcMethod.GatewayPush, batch, timeoutMs: PushTimeoutMs, idempotent: false,
                            opId: "")
                 .GetAwaiter().GetResult();
 

@@ -94,7 +94,10 @@ public sealed class Launcher
         _authService = new AuthService(_tokens);
 
         // ---- 远程服务 ----
-        _sceneService = new SceneRpcClient();
+        // 回推地址（M5-19）：场景要把该玩家的推送发回**这台**网关。
+        // 单机默认 127.0.0.1；多机部署时用 MMO_ADVERTISE_HOST 指定本机对外 IP。
+        string advertiseHost = Environment.GetEnvironmentVariable("MMO_ADVERTISE_HOST") ?? "127.0.0.1";
+        _sceneService = new SceneRpcClient(advertiseHost, _cfg.GatewayRpcPort);
         _assets = new BaseRpcClient();
 
         // ---- 网关 ----

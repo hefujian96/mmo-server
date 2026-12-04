@@ -73,7 +73,7 @@ public interface IBaseService
 /// <summary>场景服务。M1 是同进程直调，M4 换成 RPC 后签名不变。</summary>
 public interface ISceneService
 {
-    Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot);
+    Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0);
     void LeaveScene(long playerId, LeaveReason reason);
     void MoveTo(long playerId, float x, float z);
     // ---- M2：战斗 ----

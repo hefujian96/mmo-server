@@ -23,7 +23,17 @@ public sealed class SceneRpcClient : ISceneService
 
     private static RpcClient Client => RpcClient.For("scene");
 
-    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot s)
+    /// <summary>本网关的回推地址（M5-19）：进场景时告诉场景"这个玩家的推送发回我这里"。</summary>
+    private readonly string _pushHost;
+    private readonly int _pushPort;
+
+    public SceneRpcClient(string pushHost, int pushPort)
+    {
+        _pushHost = pushHost;
+        _pushPort = pushPort;
+    }
+
+    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot s, string pushHost = null, int pushPort = 0)
     {
         var req = new RpcEnterSceneReq
         {
@@ -38,6 +48,9 @@ public sealed class SceneRpcClient : ISceneService
             MapId = s.MapId,
             X = s.X,
             Z = s.Z,
+            // 没显式指定就用本网关自己的地址
+            PushHost = string.IsNullOrEmpty(pushHost) ? _pushHost : pushHost,
+            PushPort = pushPort > 0 ? pushPort : _pushPort,
         };
 
         try

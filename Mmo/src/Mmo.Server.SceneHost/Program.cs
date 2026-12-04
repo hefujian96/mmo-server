@@ -70,6 +70,9 @@ internal static class Program
         // 背压回路落点：网关 → SceneService.SetCongestion → SceneDownlink（降频）
         _sceneService.OnCongestion = _downlink.SetCongestion;
 
+        // 回推路由落点：网关 → SceneService.EnterSceneAsync(带地址) → SceneDownlink（按地址发）
+        _sceneService.OnRoute = _downlink.SetRoute;
+
         // 场景 → Base：经验 / 拾取 / 位置
         _scene.OnPlayerGainExp = (pid, exp, level, levelUp) =>
             _ = System.Threading.Tasks.Task.Run(() =>
@@ -167,7 +170,8 @@ internal static class Program
                 Z = req.Z,
             };
 
-            var r = _sceneService.EnterSceneAsync(snapshot).GetAwaiter().GetResult();
+            // 带上网关的回推地址（M5-19）：多网关时推送要发回玩家实际连接的那一台
+            var r = _sceneService.EnterSceneAsync(snapshot, req.PushHost, req.PushPort).GetAwaiter().GetResult();
 
             return Ok(new RpcEnterSceneResp
             {

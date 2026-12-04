@@ -23,8 +23,19 @@ public sealed class SceneService : ISceneService
 
     public WorldScene Scene => _scene;
 
-    public Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot)
+    /// <summary>
+    /// 注册"该玩家的推送该发回哪台网关"（M5-19）。由宿主注入，指向 <c>SceneDownlink.SetRoute</c>。
+    /// <para>port ≤ 0 表示清除路由。</para>
+    /// </summary>
+    public Action<long, string, int> OnRoute { get; set; }
+
+    public Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0)
     {
+        // 先登记回推路由，再进场景 —— 顺序反了的话，
+        // 进场景瞬间产生的 AOI 首帧会被发到错误（或默认）的网关。
+        if (!string.IsNullOrEmpty(pushHost) && pushPort > 0)
+            OnRoute?.Invoke(snapshot.PlayerId, pushHost, pushPort);
+
         var tcs = new TaskCompletionSource<EnterSceneResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -37,7 +48,10 @@ public sealed class SceneService : ISceneService
     }
 
     public void LeaveScene(long playerId, LeaveReason reason)
-        => _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason));
+    {
+        OnRoute?.Invoke(playerId, null, 0);   // 清除回推路由
+        _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason));
+    }
 
     public void MoveTo(long playerId, float x, float z)
         => _scene.Post(new SceneMessage(SceneMsgKind.PlayerMove, playerId, new MovePayload { X = x, Z = z }));
