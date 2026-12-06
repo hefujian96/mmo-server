@@ -151,7 +151,10 @@ internal static class Program
 
     private static void Register()
     {
-        _rpc.Register(RpcMethod.EnterScene, env =>
+        // 异步注册：EnterScene 要等场景 looper 处理完（最长 5 秒）。
+        // 同步 GetResult 会占住线程池 worker；1200 人同时进图会把 worker 池打满，
+        // 后续 Move/Attack 和 downlink 发送续体全部排不上队。
+        _rpc.Register(RpcMethod.EnterScene, async env =>
         {
             var req = RpcCodec.Deserialize<RpcEnterSceneReq>(env.Payload);
 
@@ -170,8 +173,11 @@ internal static class Program
                 Z = req.Z,
             };
 
-            // 带上网关的回推地址：多网关时推送要发回玩家实际连接的那一台
-            var r = _sceneService.EnterSceneAsync(snapshot, req.PushHost, req.PushPort).GetAwaiter().GetResult();
+            // 带上网关的回推地址：多网关时推送要发回玩家实际连接的那一台。
+            // 注意：EnterSceneAsync 在第一个 await 之前就会 Post 到场景邮箱，
+            // 所以"进图"仍然排在后续 Move/Attack 的 Post 之前。
+            var r = await _sceneService.EnterSceneAsync(snapshot, req.PushHost, req.PushPort)
+                                            .ConfigureAwait(false);
 
             return Ok(new RpcEnterSceneResp
             {
