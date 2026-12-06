@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
+using System.Threading.Tasks;
 using Mmo.Core.Diagnostics;
 using Mmo.Shared.Contracts;
 using Mmo.Shared.Messages;
@@ -17,17 +19,30 @@ namespace Mmo.Server.Scene;
 /// 如果每次都发一次 RPC，网络和网关都会被压垮（1 万玩家 × 10Hz = 10 万次/秒）。
 /// </para>
 /// <para>
-/// 所以这里是**攒批**：把包先放进队列，由一个专门的线程每 20ms 取一批，
-/// 用**一次 RPC** 发给网关，网关再逐个写回客户端连接。
+/// 线程模型（三层，互不阻塞）：
+/// ① 场景线程：编码 → 一级队列（无锁、绝不等待网络）；
+/// ② flusher 线程（20ms）：按**字节预算**切批 + 按 endpoint 分组 → 投递到发送队列；
+/// ③ 每个 endpoint 一个发送任务：**异步** await RPC，同一网关内保持批次顺序。
 /// </para>
 /// <para>
-/// 代价：多 0~20ms 延迟（对 MMO 客户端完全无感）；收益：RPC 次数降 2~3 个数量级。
+/// 有界策略：一级队列 <see cref="PushQueuePolicy.MaxQueuedItems"/>、
+/// 每 endpoint <see cref="PushQueuePolicy.SenderQueueBatches"/> 批；满了就丢并计数，
+/// 绝不阻塞场景线程。
 /// </para>
 /// </summary>
 public sealed class SceneDownlink : IClientDownlink, IDisposable
 {
     private const int FlushIntervalMs = 20;
     private const int MaxBatch = 2000;
+
+    /// <summary>
+    /// 每个网关的发送分片数（必须是 2 的幂）。
+    /// <para>
+    /// 单发送任务在登录风暴下会被 RPC 往返延迟卡住（实测 waitMs 300~1400ms），
+    /// 按 playerId 分片后同一玩家的消息仍保序，不同玩家可并发发送。
+    /// </para>
+    /// </summary>
+    private const int SenderShards = 4;
 
     /// <summary>
     /// 单次推送 RPC 的超时。
@@ -41,6 +56,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private readonly MessageRegistry _registry = MessageRegistry.CreateDefault();
     private readonly ProtobufNetCodec _codec;
 
+    /// <summary>一级队列：场景线程写，flusher 读。</summary>
     private readonly ConcurrentQueue<GatewayPushItem> _queue = new();
     private readonly byte[] _scratch = new byte[64 * 1024];
 
@@ -56,15 +72,25 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// </summary>
     private readonly ConcurrentDictionary<long, (string host, int port)> _routes = new();
 
+    /// <summary>host:port → 发送分片。空 key 表示按服务名（单网关/兼容路径）。</summary>
+    private readonly ConcurrentDictionary<string, EndpointSender[]> _senders = new();
+
     private int _tick;
     private long _throttled;
 
     private Thread _flusher;
     private volatile bool _running;
+
+    /// <summary>未最终处置的条目数（一级队列 + 发送队列）。</summary>
     private long _pending;
+
     private long _sentBatches;
     private long _sentItems;
     private long _dropped;
+    private long _droppedByWatermark;
+    private long _droppedBySenderQueue;
+    private long _criticalDropped;
+    private long _senderQueueDepth;
 
     // 批次字节统计：用来证明"没有批次再贴 64KB 上限"
     private long _batchBytesTotal;
@@ -74,7 +100,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private long _encodeFailed;
     private long _payloadRejected;
 
-    // 诊断：单次推送 RPC 的耗时（场景侧同步等待）
+    // 诊断：单次推送 RPC 的耗时（发送任务内异步统计）
     private long _rpcTicks;
     private long _rpcMaxTicks;
     private long _rpcCalls;
@@ -110,8 +136,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     }
 
     public string Stats =>
-        $"pending={Interlocked.Read(ref _pending)} batches={_sentBatches} items={_sentItems} " +
-        $"dropped={_dropped} throttled={Interlocked.Read(ref _throttled)} " +
+        $"pending={Interlocked.Read(ref _pending)} sendQ={Interlocked.Read(ref _senderQueueDepth)} " +
+        $"qDrop={Interlocked.Read(ref _droppedByWatermark)} sqDrop={Interlocked.Read(ref _droppedBySenderQueue)} " +
+        $"criticalDrop={Interlocked.Read(ref _criticalDropped)} oldestMs={OldestMs()} " +
+        $"batches={Interlocked.Read(ref _sentBatches)} items={Interlocked.Read(ref _sentItems)} " +
+        $"dropped={Interlocked.Read(ref _dropped)} throttled={Interlocked.Read(ref _throttled)} " +
         $"batchKB={AvgBatchKB():F1}/{Interlocked.Read(ref _batchBytesMax) / 1024.0:F1} " +
         $"oversize={Interlocked.Read(ref _oversizeItems)} encodeFail={Interlocked.Read(ref _encodeFailed)} " +
         $"payloadRejected={Interlocked.Read(ref _payloadRejected)} " +
@@ -134,7 +163,15 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         return calls <= 0 ? 0 : TicksToMs(Interlocked.Read(ref _rpcTicks)) / calls;
     }
 
-    private static double TicksToMs(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    private static double TicksToMs(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+    /// <summary>一级队列头部（最老一条）的等待时长。</summary>
+    private long OldestMs()
+    {
+        if (_queue.TryPeek(out var head))
+            return Math.Max(0, Environment.TickCount64 - head.EnqueuedMs);
+        return 0;
+    }
 
     // ================================================================
     //  IClientDownlink（只在场景线程调用）
@@ -148,6 +185,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             return;
         }
 
+        if (!TryReserveQueueSlot(msgId)) return;
+
         var body = EncodeBody(msgId, msg);
         if (body == null)
         {
@@ -155,7 +194,13 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             return;
         }
 
-        _queue.Enqueue(new GatewayPushItem { PlayerId = playerId, MsgId = msgId, Body = body });
+        _queue.Enqueue(new GatewayPushItem
+        {
+            PlayerId = playerId,
+            MsgId = msgId,
+            Body = body,
+            EnqueuedMs = Environment.TickCount64,
+        });
         Interlocked.Increment(ref _pending);
     }
 
@@ -171,6 +216,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             return;
         }
 
+        long enqueuedAt = Environment.TickCount64;
+
         for (int i = 0; i < playerIds.Count; i++)
         {
             if (!ShouldSend(playerIds[i], msgId))
@@ -179,9 +226,41 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
                 continue;
             }
 
-            _queue.Enqueue(new GatewayPushItem { PlayerId = playerIds[i], MsgId = msgId, Body = body });
+            if (!TryReserveQueueSlot(msgId)) continue;
+
+            _queue.Enqueue(new GatewayPushItem
+            {
+                PlayerId = playerIds[i],
+                MsgId = msgId,
+                Body = body,
+                EnqueuedMs = enqueuedAt,
+            });
             Interlocked.Increment(ref _pending);
         }
+    }
+
+    /// <summary>
+    /// 有界入队：一级队列到上限就丢，场景线程**绝不阻塞**。
+    /// 可丢消息记 <c>qDrop</c>；关键消息记 <c>criticalDrop</c> 并每 1024 条打一次 Error。
+    /// </summary>
+    private bool TryReserveQueueSlot(uint msgId)
+    {
+        if (PushQueuePolicy.CanAccept(Interlocked.Read(ref _pending))) return true;
+
+        Interlocked.Increment(ref _dropped);
+
+        if (Msg.IsDiscardableDownlink(msgId))
+        {
+            Interlocked.Increment(ref _droppedByWatermark);
+        }
+        else
+        {
+            long n = Interlocked.Increment(ref _criticalDropped);
+            if ((n & 1023) == 1)
+                Log.Error($"[scene-downlink] 一级队列已满（{PushQueuePolicy.MaxQueuedItems}），关键消息开始丢弃，累计 {n} 条");
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -205,7 +284,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     private byte[] EncodeBody(uint msgId, IMessage msg)
     {
-        int n = _codec.Encode(msgId, 0, Channel.Reliable, msg, _scratch);
+        int n = _codec.Encode(msgId, 0, Mmo.Shared.Protocol.Channel.Reliable, msg, _scratch);
         if (n <= FrameHeader.Size)
         {
             Interlocked.Increment(ref _encodeFailed);
@@ -219,7 +298,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     }
 
     // ================================================================
-    //  攒批发送
+    //  攒批 + 投递（flusher 线程）
     // ================================================================
 
     private void Loop()
@@ -264,7 +343,6 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
             items.Add(it);
             bytes += PushBatchBudget.ItemBytes(bodyLen);
-            Interlocked.Decrement(ref _pending);
         }
 
         if (items.Count == 0) return;
@@ -292,21 +370,51 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         {
             if (kv.Key.Length == 0)
             {
-                SendGroup(null, 0, kv.Value);
+                DispatchGroup(null, 0, kv.Value);
             }
             else
             {
                 var parts = kv.Key.Split(':');
                 if (parts.Length == 2 && int.TryParse(parts[1], out int port))
-                    SendGroup(parts[0], port, kv.Value);
+                    DispatchGroup(parts[0], port, kv.Value);
                 else
-                    SendGroup(null, 0, kv.Value);
+                    DispatchGroup(null, 0, kv.Value);
             }
         }
     }
 
-    /// <summary>发给某一台网关；host 为空表示按服务名（单网关/兼容路径）。</summary>
-    private void SendGroup(string host, int port, List<GatewayPushItem> items)
+    /// <summary>
+    /// 把一组推送投递到 endpoint 发送队列。**不等待网络**；
+    /// 按 playerId 分片以保证同一玩家保序，分片队列满时丢弃该片并计数。
+    /// </summary>
+    private void DispatchGroup(string host, int port, List<GatewayPushItem> items)
+    {
+        if (items.Count == 0) return;
+
+        var senders = GetSenders(host, port);
+        int mask = senders.Length - 1;
+
+        if (senders.Length == 1)
+        {
+            EnqueueShard(senders[0], items);
+            return;
+        }
+
+        var shards = new List<GatewayPushItem>[senders.Length];
+        for (int i = 0; i < items.Count; i++)
+        {
+            var it = items[i];
+            int idx = (int)(it.PlayerId & mask);
+            (shards[idx] ??= new List<GatewayPushItem>()).Add(it);
+        }
+
+        for (int i = 0; i < shards.Length; i++)
+        {
+            if (shards[i] != null) EnqueueShard(senders[i], shards[i]);
+        }
+    }
+
+    private void EnqueueShard(EndpointSender sender, List<GatewayPushItem> items)
     {
         if (items.Count == 0) return;
 
@@ -321,7 +429,100 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         if (batchBytes > Interlocked.Read(ref _batchBytesMax))
             Interlocked.Exchange(ref _batchBytesMax, batchBytes);
 
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (!sender.TryEnqueue(batch))
+        {
+            Interlocked.Increment(ref _droppedBySenderQueue);
+            Interlocked.Add(ref _dropped, items.Count);
+            Interlocked.Add(ref _pending, -items.Count);
+            Log.Warn($"[scene-downlink] 网关 {sender.Key} 发送队列已满，丢弃 {items.Count} 条（{batchBytes}B）");
+            return;
+        }
+
+        Interlocked.Increment(ref _senderQueueDepth);
+    }
+
+    private EndpointSender[] GetSenders(string host, int port)
+    {
+        string key = string.IsNullOrEmpty(host) ? "" : host + ":" + port;
+
+        return _senders.GetOrAdd(key, _ =>
+        {
+            var arr = new EndpointSender[SenderShards];
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = new EndpointSender(key + "#" + i, host, port, SendBatchAsync);
+            return arr;
+        });
+    }
+
+    // ================================================================
+    //  每 endpoint 一个发送任务
+    // ================================================================
+
+    private sealed class EndpointSender
+    {
+        private readonly BlockingCollection<GatewayPushBatch> _queue;
+        private readonly Thread _thread;
+        private readonly Func<EndpointSender, GatewayPushBatch, Task> _send;
+
+        public string Key { get; }
+        public string Host { get; }
+        public int Port { get; }
+
+        public EndpointSender(string key, string host, int port, Func<EndpointSender, GatewayPushBatch, Task> send)
+        {
+            Key = key;
+            Host = host;
+            Port = port;
+            _send = send;
+
+            // 用独立线程而不是 Task.Run：场景的 EnterScene 同步等待会打满线程池，
+            // 发送任务一旦排在线程池里就会被饿死（实测只发出 75 批）。
+            _queue = new BlockingCollection<GatewayPushBatch>(
+                new ConcurrentQueue<GatewayPushBatch>(), PushQueuePolicy.SenderQueueBatches);
+
+            _thread = new Thread(Run) { Name = "scene-send-" + key, IsBackground = true };
+            _thread.Start();
+        }
+
+        private void Run()
+        {
+            foreach (var batch in _queue.GetConsumingEnumerable())
+            {
+                try
+                {
+                    _send(this, batch).GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"[scene-downlink] 发送器 {Key} 异常：{ex.Message}");
+                }
+            }
+        }
+
+        public bool TryEnqueue(GatewayPushBatch batch) => _queue.TryAdd(batch);
+
+        public void Complete()
+        {
+            try { _queue.CompleteAdding(); } catch { }
+        }
+
+        public void WaitDrain(int ms)
+        {
+            try { _thread.Join(ms); } catch { }
+        }
+    }
+
+    /// <summary>异步发送一批。所有出口（成功/失败/异常）都必须结算 _pending 和队列深度。</summary>
+    private async Task SendBatchAsync(EndpointSender sender, GatewayPushBatch batch)
+    {
+        int count = batch.Items?.Length ?? 0;
+        if (count == 0) return;
+
+        int batchBytes = 0;
+        for (int i = 0; i < batch.Items.Length; i++)
+            batchBytes += PushBatchBudget.ItemBytes(batch.Items[i].Body?.Length ?? 0);
+
+        long t0 = Stopwatch.GetTimestamp();
 
         try
         {
@@ -329,40 +530,42 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             // RPC 服务端对非空 OpId 做幂等缓存，如果这里给一个固定值，
             // 第一次推送之后的所有批次都会命中缓存直接返回——数据被静默吞掉。
             // 推送是"流"，天然不幂等，不该进缓存。
-            var client = string.IsNullOrEmpty(host)
+            var client = string.IsNullOrEmpty(sender.Host)
                 ? RpcClient.For("gatewayrpc")
-                : RpcClient.ForEndpoint("gatewayrpc", host, port);
+                : RpcClient.ForEndpoint("gatewayrpc", sender.Host, sender.Port);
 
-            var resp = client
-                .CallAsync(RpcMethod.GatewayPush, batch, timeoutMs: PushTimeoutMs, idempotent: false,
-                           opId: "")
-                .GetAwaiter().GetResult();
+            var resp = await client
+                .CallAsync(RpcMethod.GatewayPush, batch, timeoutMs: PushTimeoutMs, idempotent: false, opId: "")
+                .ConfigureAwait(false);
 
             if (resp.Code == 413)
             {
                 Interlocked.Increment(ref _payloadRejected);
-                _dropped += items.Count;
-                Log.Error($"[scene-downlink] 批次 {batchBytes}B 被 RPC 拒绝（payload 超限），丢弃 {items.Count} 条");
+                Interlocked.Add(ref _dropped, count);
+                Log.Error($"[scene-downlink] 批次 {batchBytes}B 被 RPC 拒绝（payload 超限），丢弃 {count} 条");
             }
             else if (resp.Code != 0)
             {
-                _dropped += items.Count;
-                Log.Warn($"[scene-downlink] push 失败 code={resp.Code} {resp.Error}，丢弃 {items.Count} 条");
+                Interlocked.Add(ref _dropped, count);
+                Log.Warn($"[scene-downlink] push 失败 code={resp.Code} {resp.Error}，丢弃 {count} 条");
             }
             else
             {
-                _sentBatches++;
-                _sentItems += items.Count;
+                Interlocked.Increment(ref _sentBatches);
+                Interlocked.Add(ref _sentItems, count);
             }
         }
         catch (Exception ex)
         {
-            _dropped += items.Count;
-            Log.Warn($"[scene-downlink] push 异常：{ex.Message}，丢弃 {items.Count} 条");
+            Interlocked.Add(ref _dropped, count);
+            Log.Warn($"[scene-downlink] push 异常：{ex.Message}，丢弃 {count} 条");
         }
         finally
         {
-            long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            Interlocked.Add(ref _pending, -count);
+            Interlocked.Decrement(ref _senderQueueDepth);
+
+            long dt = Stopwatch.GetTimestamp() - t0;
             Interlocked.Increment(ref _rpcCalls);
             Interlocked.Add(ref _rpcTicks, dt);
             if (dt > Interlocked.Read(ref _rpcMaxTicks)) Interlocked.Exchange(ref _rpcMaxTicks, dt);
@@ -372,7 +575,26 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     public void Dispose()
     {
         _running = false;
+
+        // 1) 先停生产者（flusher），避免它在 Complete 之后继续投递
+        try { _flusher?.Join(500); } catch { }
+
+        // 2) 把一级队列剩余条目投递出去
         try { Flush(); } catch { }
-        _flusher?.Join(500);
+
+        // 3) 关闭发送队列，给发送任务最多 2 秒把剩余批次发完
+        foreach (var arr in _senders.Values)
+            foreach (var s in arr) s.Complete();
+
+        int deadline = Environment.TickCount + 2000;
+        foreach (var arr in _senders.Values)
+        {
+            foreach (var s in arr)
+            {
+                int remain = deadline - Environment.TickCount;
+                if (remain <= 0) break;
+                s.WaitDrain(remain);
+            }
+        }
     }
 }

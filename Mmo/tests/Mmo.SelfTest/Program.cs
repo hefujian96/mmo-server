@@ -27,6 +27,7 @@ internal static class Program
         TestFrameHeader();
         TestCodecRoundtrip();
         TestPushBatchBudget();
+        TestPushQueuePolicy();
         TestTimerHeap();
         TestTimerCancel();
         TestAoiGrid();
@@ -174,6 +175,15 @@ internal static class Program
         // 单条超大：空批次放行（单独成批），非空批次拒绝
         Check("预算: 单条超大单独成批", PushBatchBudget.CanAppend(0, 60 * 1024));
         Check("预算: 单条超大后不再拼", !PushBatchBudget.CanAppend(1, 60 * 1024));
+    }
+
+    /// <summary>P0-2：一级队列必须有硬上限，场景线程不能无限堆积。</summary>
+    private static void TestPushQueuePolicy()
+    {
+        Check("队列: 空队列接受", PushQueuePolicy.CanAccept(0));
+        Check("队列: 上限前接受", PushQueuePolicy.CanAccept(PushQueuePolicy.MaxQueuedItems - 1));
+        Check("队列: 到达上限拒绝", !PushQueuePolicy.CanAccept(PushQueuePolicy.MaxQueuedItems));
+        Check("队列: 超过上限拒绝", !PushQueuePolicy.CanAccept(PushQueuePolicy.MaxQueuedItems + 1));
     }
 
     // ---------------------------------------------------------------- 定时器

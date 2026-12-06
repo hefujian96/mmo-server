@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.IO;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -53,6 +54,9 @@ public sealed class RpcClient : IDisposable
 {
     public const int DefaultTimeoutMs = 3000;
     public const int MaxInFlight = 4096;
+
+    /// <summary>写 socket 的超时。TCP 发送缓冲被对端堵住时必须能放弃，否则发送线程会永远卡住。</summary>
+    public const int SendTimeoutMs = 5000;
 
     /// <summary>
     /// 单请求 payload 硬上限。
@@ -362,11 +366,29 @@ public sealed class RpcClient : IDisposable
             var frame = new byte[n];
             Buffer.BlockCopy(scratch, 0, frame, 0, n);
 
-            await _sendLock.WaitAsync().ConfigureAwait(false);
+            if (!await _sendLock.WaitAsync(SendTimeoutMs).ConfigureAwait(false))
+                throw new TimeoutException("send lock timeout");
+
             try
             {
                 var socket = _socket ?? throw new InvalidOperationException("not connected");
-                await socket.SendAsync(frame, SocketFlags.None).ConfigureAwait(false);
+
+                using var cts = new CancellationTokenSource(SendTimeoutMs);
+                int offset = 0;
+                while (offset < frame.Length)
+                {
+                    int sent = await socket.SendAsync(frame.AsMemory(offset), SocketFlags.None, cts.Token)
+                                             .ConfigureAwait(false);
+                    if (sent <= 0) throw new IOException("send returned 0");
+                    offset += sent;
+                }
+            }
+            catch
+            {
+                // 发送卡住/失败后连接可能已经半帧，直接断开让下次调用重连
+                _running = false;
+                try { _socket?.Close(); } catch { }
+                throw;
             }
             finally
             {

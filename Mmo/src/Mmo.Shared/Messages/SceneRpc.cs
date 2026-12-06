@@ -85,6 +85,9 @@ public sealed class GatewayPushItem
 
     /// <summary>已经编码好的消息体（不含帧头）。</summary>
     [ProtoMember(3)] public byte[] Body { get; set; }
+
+    /// <summary>入队时刻（TickCount64），只用于场景侧统计积压年龄，不上线。</summary>
+    public long EnqueuedMs;
 }
 
 /// <summary>
