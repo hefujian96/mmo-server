@@ -1059,16 +1059,12 @@ public sealed partial class WorldScene
             m.LastSentX = m.X;
             m.LastSentZ = m.Z;
 
-            _downlink.Broadcast(_broadcastIds, Msg.ResMonsterState, new ResMonsterState
+            // 不直接发 ResMonsterState，写入各观察者的 outbox，由 100ms 聚合包统一发
+            for (int k = 0; k < _broadcastIds.Count; k++)
             {
-                WorldId = m.WorldId,
-                Hp = m.Hp,
-                MaxHp = m.MaxHp,
-                AiState = (byte)m.Ai,
-                X = m.X,
-                Z = m.Z,
-                TargetWorldId = m.TargetWorldId,
-            });
+                _downlink.StageMonster(_broadcastIds[k], m.WorldId, m.X, m.Z, m.Dir,
+                                       m.Hp, (byte)m.Ai, m.TargetWorldId);
+            }
         }
     }
 

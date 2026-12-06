@@ -1,3 +1,4 @@
+using System;
 using ProtoBuf;
 
 namespace Mmo.Shared.Messages;
@@ -139,4 +140,47 @@ public sealed class ResEntityEnter : Protocol.IMessage
 public sealed class ResEntityLeave : Protocol.IMessage
 {
     [ProtoMember(1)] public long WorldId { get; set; }
+}
+
+/// <summary>实体状态包里的标志位。</summary>
+[Flags]
+public enum EntityStateFlags : byte
+{
+    None = 0,
+    Moved = 1,
+    Hp = 2,
+    Ai = 4,
+    Target = 8,
+}
+
+/// <summary>一个实体的绝对状态（聚合包里的最小单元）。</summary>
+[ProtoContract]
+public sealed class EntityState
+{
+    [ProtoMember(1)] public long WorldId;
+
+    /// <summary>厘米，避免浮点传输。</summary>
+    [ProtoMember(2)] public int Xcm;
+    [ProtoMember(3)] public int Zcm;
+
+    /// <summary>0.01 弧度（-314~314）。</summary>
+    [ProtoMember(4)] public short Dir;
+
+    [ProtoMember(5)] public int Hp;
+    [ProtoMember(6)] public byte AiState;
+    [ProtoMember(7)] public long TargetWorldId;
+    [ProtoMember(8)] public byte Flags;
+}
+
+/// <summary>
+/// 按玩家聚合的状态包：一个玩家一个包，里面装这一周期内他视野里所有变化。
+/// <para>
+/// 条数从 O(实体×观察者) 降到 O(玩家)；坐标用绝对值，丢包后下一包自愈。
+/// </para>
+/// </summary>
+[ProtoContract]
+public sealed class ResEntityStates : Protocol.IMessage
+{
+    [ProtoMember(1)] public EntityState[] States { get; set; }
+    [ProtoMember(2)] public uint ServerTick { get; set; }
 }

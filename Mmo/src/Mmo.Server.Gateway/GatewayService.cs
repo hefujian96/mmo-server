@@ -481,6 +481,7 @@ public sealed partial class GatewayService : IClientDownlink
         Msg.ResEntityLeave,
         Msg.ResSyncStatus,
         Msg.ResMoveTo,
+        Msg.ResEntityStates,
     };
 
     private static void SendFrame(Session session, uint msgId, byte[] frame)

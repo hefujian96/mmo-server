@@ -59,6 +59,7 @@ public sealed class MessageRegistry
         r.Add(Msg.ResLeaveAOI, typeof(ResLeaveAOI));
         r.Add(Msg.ResEntityEnter, typeof(ResEntityEnter));
         r.Add(Msg.ResEntityLeave, typeof(ResEntityLeave));
+        r.Add(Msg.ResEntityStates, typeof(ResEntityStates));
 
         // ---- 战斗 ----
         r.Add(Msg.ResExpGain, typeof(ResExpGain));

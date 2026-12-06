@@ -140,6 +140,30 @@ internal static class Program
         n = codec.Encode(Msg.ResEnterAOI, 0, Channel.Reliable,
                          new ResEnterAOI { Entities = Array.Empty<EntityView>() }, buf);
         CheckEq("空 ResEnterAOI 编码为 16B", FrameHeader.Size, n);
+
+        // 6) 按玩家聚合的状态包
+        var statesMsg = new ResEntityStates
+        {
+            ServerTick = 42,
+            States = new[]
+            {
+                new EntityState
+                {
+                    WorldId = 1001, Xcm = 1234, Zcm = -5678, Dir = 90,
+                    Hp = 77, AiState = 2, TargetWorldId = 9,
+                    Flags = (byte)(EntityStateFlags.Moved | EntityStateFlags.Hp),
+                },
+            },
+        };
+        n = codec.Encode(Msg.ResEntityStates, 0, Channel.Reliable, statesMsg, buf);
+        Check("编码 ResEntityStates 成功", n > FrameHeader.Size, $"n={n}");
+        FrameHeader.TryRead(buf.AsSpan(0, n), out header);
+        var statesBack = codec.Decode(in header, buf.AsSpan(FrameHeader.Size, n - FrameHeader.Size)) as ResEntityStates;
+        Check("ResEntityStates 解码成功", statesBack != null);
+        CheckEq("ResEntityStates 数量", 1, statesBack.States.Length);
+        CheckEq("EntityState.Xcm", 1234, statesBack.States[0].Xcm);
+        CheckEq("EntityState.Hp", 77, statesBack.States[0].Hp);
+        CheckEq("EntityState.Flags", (byte)(EntityStateFlags.Moved | EntityStateFlags.Hp), statesBack.States[0].Flags);
     }
 
     /// <summary>P0-1：推送批次按字节切分，不能只按条数。</summary>

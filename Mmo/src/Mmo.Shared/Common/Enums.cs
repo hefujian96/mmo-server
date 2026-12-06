@@ -79,14 +79,17 @@ public static class MmoConst
     /// <summary>逻辑帧率。</summary>
     public const int TickRate = 20;
 
-    /// <summary>位置广播帧率（逻辑帧的 1/4 → 5Hz）。自己的校正更频繁，见 <see cref="SelfSyncEveryNTick"/>。</summary>
-    public const int BroadcastEveryNTick = 4;
+    /// <summary>位置采样/广播 tick 间隔（1/2 → 10Hz）。</summary>
+    public const int BroadcastEveryNTick = 2;
 
     /// <summary>自己位置校正帧率（逻辑帧的 1/2 → 10Hz）。</summary>
     public const int SelfSyncEveryNTick = 2;
 
-    /// <summary>怪物状态广播帧率（逻辑帧的 1/10 → 2Hz）；再叠加"有变化才发"。</summary>
-    public const int MonsterStateEveryNTick = 10;
+    /// <summary>怪物状态采样帧率（逻辑帧的 1/4 → 5Hz）；再叠加"有变化才发"。</summary>
+    public const int MonsterStateEveryNTick = 4;
+
+    /// <summary>按玩家聚合包的发送间隔（1/2 → 100ms）。</summary>
+    public const int AggregateEveryNTick = 2;
 
     /// <summary>AOI 格子大小（单位）。</summary>
     public const int AoiCellSize = 24;

@@ -50,6 +50,7 @@ internal static class Program
     {
         public long RecvTotal;
         public long MoveTo;
+        public long EntityStates;
         public long EntityEnter;
         public long EntityLeave;
         public long SyncStatus;
@@ -393,6 +394,23 @@ internal static class Program
                 if (m.WorldId == _selfWorldId) { _selfX = m.X; _selfZ = m.Z; }
                 break;
 
+            case ResEntityStates m:
+            {
+                Stats.EntityStates++;
+                var states = m.States ?? Array.Empty<EntityState>();
+                for (int i = 0; i < states.Length; i++)
+                {
+                    var st = states[i];
+                    if (!World.TryGetValue(st.WorldId, out var e)) continue;
+
+                    e.X = st.Xcm / 100f;
+                    e.Z = st.Zcm / 100f;
+                    if ((st.Flags & (byte)EntityStateFlags.Hp) != 0) e.Hp = st.Hp;
+                    if (st.WorldId == _selfWorldId) { _selfX = e.X; _selfZ = e.Z; }
+                }
+                break;
+            }
+
             case ResEntityEnter m:
                 Stats.EntityEnter++;
                 if (m.Entity != null) Upsert(m.Entity);
@@ -558,6 +576,7 @@ internal static class Program
         Console.WriteLine($"  模式          {mode}");
         Console.WriteLine($"  收包总数      {Stats.RecvTotal}");
         Console.WriteLine($"  ResMoveTo     {Stats.MoveTo}");
+        Console.WriteLine($"  聚合状态包    {Stats.EntityStates}");
         Console.WriteLine($"  EntityEnter   {Stats.EntityEnter}");
         Console.WriteLine($"  EntityLeave   {Stats.EntityLeave}");
         Console.WriteLine($"  AOI 首帧      {Stats.EnterAoi}");

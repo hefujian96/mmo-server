@@ -72,7 +72,7 @@ public sealed partial class WorldScene : SceneActor
     private readonly List<long> _idBuf = new();
     private readonly List<TimerEntry> _dueBuf = new();
 
-    private readonly IClientDownlink _downlink;
+    private readonly SceneDownlink _downlink;
     private readonly int _mapId;
     private long _nextWorldId;
 
@@ -88,11 +88,11 @@ public sealed partial class WorldScene : SceneActor
     public int MapId => _mapId;
     public int PlayerCount => _players.Count;
 
-    public WorldScene(int sceneId, int mapId, IClientDownlink downlink) : this(sceneId, mapId, downlink, 1)
+    public WorldScene(int sceneId, int mapId, SceneDownlink downlink) : this(sceneId, mapId, downlink, 1)
     {
     }
 
-    public WorldScene(int sceneId, int mapId, IClientDownlink downlink, int lineIndex)
+    public WorldScene(int sceneId, int mapId, SceneDownlink downlink, int lineIndex)
     {
         Id = sceneId;
         Name = $"map{mapId}-line{lineIndex}";
@@ -287,6 +287,7 @@ public sealed partial class WorldScene : SceneActor
         _grid.Remove(p.Node);
         _nodeIndex.Remove(p.WorldId);
         _players.Remove(p.PlayerId);
+        _downlink.ClearPlayer(p.PlayerId);
         p.ViewSet.Clear();
         p.Auras?.Clear();
 
@@ -322,9 +323,13 @@ public sealed partial class WorldScene : SceneActor
         // 3) 战斗/怪物/掉落
         CombatTick(nowMs, ref anyMoved);
 
-        // 4) 位置广播：自己 10Hz 校正；其他玩家 5Hz
-        if (anyMoved && Frame % MmoConst.SelfSyncEveryNTick == 0)
-            BroadcastPositions(broadcastOthers: Frame % MmoConst.BroadcastEveryNTick == 0);
+        // 4) 位置采样：自己 10Hz 校正；其他玩家写入 outbox（10Hz）
+        if (anyMoved && Frame % MmoConst.BroadcastEveryNTick == 0)
+            BroadcastPositions();
+
+        // 5) 聚合边界：每 100ms 给每个玩家打一个状态包
+        if (Frame % MmoConst.AggregateEveryNTick == 0)
+            _downlink.FlushStates((uint)Frame);
     }
 
     private readonly TimerHeap _timers = new();
@@ -426,29 +431,24 @@ public sealed partial class WorldScene : SceneActor
                 _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
     }
 
-    private void BroadcastPositions(bool broadcastOthers)
+    private void BroadcastPositions()
     {
         foreach (var p in _players.Values)
         {
             if (!p.Moving) continue;
 
-            var msg = new ResMoveTo
+            // 自己：10Hz 校正（客户端预测后拿它纠偏）
+            _downlink.Send(p.PlayerId, Msg.ResMoveTo, new ResMoveTo
             {
                 WorldId = p.WorldId,
                 X = p.X,
                 Z = p.Z,
-            };
+            });
 
-            // 其他玩家：5Hz
-            if (broadcastOthers)
-            {
-                var recipients = ToList(SnapshotObservers(p.Node));
-                if (recipients.Count > 0)
-                    _downlink.Broadcast(recipients, Msg.ResMoveTo, msg);
-            }
-
-            // 自己：10Hz，客户端拿它做位置校正（否则永远不知道自己在哪）
-            _downlink.Send(p.PlayerId, Msg.ResMoveTo, msg);
+            // 其他玩家：写进他们的 outbox，由 100ms 聚合包统一发
+            var recipients = ToList(SnapshotObservers(p.Node));
+            for (int i = 0; i < recipients.Count; i++)
+                _downlink.StageMove(recipients[i], p.WorldId, p.X, p.Z, p.Dir);
         }
     }
 

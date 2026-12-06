@@ -62,6 +62,10 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     /// <summary>一级队列：场景线程写，flusher 读。</summary>
     private readonly ConcurrentQueue<GatewayPushItem> _queue = new();
+
+    /// <summary>玩家 → 待聚合的实体状态（场景线程独占）。</summary>
+    private readonly Dictionary<long, PlayerOutbox> _outbox = new();
+
     private readonly byte[] _scratch = new byte[64 * 1024];
 
     /// <summary>被网关标记为"下行拥塞"的玩家。</summary>
@@ -96,6 +100,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private long _criticalDropped;
     private long _senderQueueDepth;
     private long _flushRounds;
+    private long _statePackets;
+    private long _stateEntities;
 
     // 批次字节统计：用来证明"没有批次再贴 64KB 上限"
     private long _batchBytesTotal;
@@ -145,6 +151,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         $"qDrop={Interlocked.Read(ref _droppedByWatermark)} sqDrop={Interlocked.Read(ref _droppedBySenderQueue)} " +
         $"criticalDrop={Interlocked.Read(ref _criticalDropped)} oldestMs={OldestMs()} " +
         $"flushRounds={Interlocked.Read(ref _flushRounds)} " +
+        $"statePkts={Interlocked.Read(ref _statePackets)} stateEnts={Interlocked.Read(ref _stateEntities)} " +
         $"batches={Interlocked.Read(ref _sentBatches)} items={Interlocked.Read(ref _sentItems)} " +
         $"dropped={Interlocked.Read(ref _dropped)} throttled={Interlocked.Read(ref _throttled)} " +
         $"batchKB={AvgBatchKB():F1}/{Interlocked.Read(ref _batchBytesMax) / 1024.0:F1} " +
@@ -243,6 +250,91 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             });
             Interlocked.Increment(ref _pending);
         }
+    }
+
+    /// <summary>
+    /// 把"其他实体移动"暂存到观察者的 outbox（同 WorldId 覆盖，天然合并）。
+    /// <para>场景线程独占，不编码、不入队；由 <see cref="FlushStates"/> 在聚合边界统一打包。</para>
+    /// </summary>
+    public void StageMove(long playerId, long worldId, float x, float z, float dir)
+    {
+        var st = MarkDirty(playerId, worldId);
+        st.Xcm = (int)(x * 100f);
+        st.Zcm = (int)(z * 100f);
+        st.Dir = (short)(dir * 100f);
+        st.Flags = (byte)EntityStateFlags.Moved;
+    }
+
+    /// <summary>暂存怪物状态（位置/HP/AI/目标）。</summary>
+    public void StageMonster(long playerId, long worldId, float x, float z, float dir,
+                             int hp, byte aiState, long targetWorldId)
+    {
+        var st = MarkDirty(playerId, worldId);
+        st.Xcm = (int)(x * 100f);
+        st.Zcm = (int)(z * 100f);
+        st.Dir = (short)(dir * 100f);
+        st.Hp = hp;
+        st.AiState = aiState;
+        st.TargetWorldId = targetWorldId;
+        st.Flags = (byte)(EntityStateFlags.Moved | EntityStateFlags.Hp
+                        | EntityStateFlags.Ai | EntityStateFlags.Target);
+    }
+
+    /// <summary>
+    /// 聚合边界（每 100ms）：每个玩家一个 <see cref="ResEntityStates"/> 包。
+    /// 只发有变化的玩家；发完把 dirty 标记清零、对象留用，稳态零分配。
+    /// </summary>
+    public void FlushStates(uint serverTick)
+    {
+        if (_outbox.Count == 0) return;
+
+        foreach (var kv in _outbox)
+        {
+            var box = kv.Value;
+            if (box.Dirty.Count == 0) continue;
+
+            var states = new EntityState[box.Dirty.Count];
+            for (int i = 0; i < states.Length; i++) states[i] = box.Dirty[i];
+
+            Send(kv.Key, Msg.ResEntityStates, new ResEntityStates
+            {
+                States = states,
+                ServerTick = serverTick,
+            });
+
+            Interlocked.Increment(ref _statePackets);
+            Interlocked.Add(ref _stateEntities, states.Length);
+
+            for (int i = 0; i < box.Dirty.Count; i++) box.Dirty[i].Flags = 0;
+            box.Dirty.Clear();
+        }
+    }
+
+    /// <summary>玩家离开场景：丢弃他的 outbox。</summary>
+    public void ClearPlayer(long playerId) => _outbox.Remove(playerId);
+
+    private EntityState MarkDirty(long playerId, long worldId)
+    {
+        if (!_outbox.TryGetValue(playerId, out var box))
+            _outbox[playerId] = box = new PlayerOutbox();
+
+        if (!box.States.TryGetValue(worldId, out var st))
+        {
+            st = new EntityState { WorldId = worldId };
+            box.States[worldId] = st;
+        }
+
+        if (st.Flags == 0) box.Dirty.Add(st);   // 每周期只入 dirty 一次
+        return st;
+    }
+
+    private sealed class PlayerOutbox
+    {
+        /// <summary>WorldId → 状态对象（跨周期复用，避免每帧 new）。</summary>
+        public readonly Dictionary<long, EntityState> States = new();
+
+        /// <summary>本周期有变化的实体（Flags != 0）。</summary>
+        public readonly List<EntityState> Dirty = new();
     }
 
     /// <summary>

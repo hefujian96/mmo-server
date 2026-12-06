@@ -72,6 +72,7 @@ public static class SceneCmd
     public const ushort ResPickup = 123;
     public const ushort ResMonsterState = 124;  // 怪物状态同步（5Hz）
     public const ushort ResDropSpawn = 126;     // 掉落物出现
+    public const ushort ResEntityStates = 128;  // 按玩家聚合的状态包（100ms）
 }
 
 /// <summary>全局服务命令号。</summary>
@@ -174,7 +175,8 @@ public static class Msg
         || msgId == ResEntityEnter
         || msgId == ResEntityLeave
         || msgId == ResSyncStatus
-        || msgId == ResMoveTo;
+        || msgId == ResMoveTo
+        || msgId == ResEntityStates;
 
     public static readonly uint ReqPlayerList = MsgId.Make(Module.Player, PlayerCmd.ReqPlayerList);
     public static readonly uint ResPlayerList = MsgId.Make(Module.Player, PlayerCmd.ResPlayerList);
@@ -198,6 +200,7 @@ public static class Msg
     public static readonly uint ResPickup = MsgId.Make(Module.Scene, SceneCmd.ResPickup);
     public static readonly uint ResMonsterState = MsgId.Make(Module.Scene, SceneCmd.ResMonsterState);
     public static readonly uint ResDropSpawn = MsgId.Make(Module.Scene, SceneCmd.ResDropSpawn);
+    public static readonly uint ResEntityStates = MsgId.Make(Module.Scene, SceneCmd.ResEntityStates);
 
     // ---- 全局 ----
     public static readonly uint ReqChatSend = MsgId.Make(Module.Chat, GlobalCmd.ReqChatSend);
