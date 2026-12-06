@@ -66,6 +66,14 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private long _sentItems;
     private long _dropped;
 
+    // 批次字节统计：用来证明"没有批次再贴 64KB 上限"
+    private long _batchBytesTotal;
+    private long _batchBytesMax;
+    private long _sentBatchCount;
+    private long _oversizeItems;
+    private long _encodeFailed;
+    private long _payloadRejected;
+
     // 诊断：单次推送 RPC 的耗时（场景侧同步等待）
     private long _rpcTicks;
     private long _rpcMaxTicks;
@@ -104,12 +112,21 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     public string Stats =>
         $"pending={Interlocked.Read(ref _pending)} batches={_sentBatches} items={_sentItems} " +
         $"dropped={_dropped} throttled={Interlocked.Read(ref _throttled)} " +
+        $"batchKB={AvgBatchKB():F1}/{Interlocked.Read(ref _batchBytesMax) / 1024.0:F1} " +
+        $"oversize={Interlocked.Read(ref _oversizeItems)} encodeFail={Interlocked.Read(ref _encodeFailed)} " +
+        $"payloadRejected={Interlocked.Read(ref _payloadRejected)} " +
         $"congested={_congested.Count} routes={_routes.Count} " +
         $"rpcAvgMs={AvgRpcMs():F1} rpcMaxMs={TicksToMs(Interlocked.Read(ref _rpcMaxTicks)):F1} " +
         $"gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} " +
         $"gcPauseMs={GC.GetTotalPauseDuration().TotalMilliseconds:F0} heapMB={GC.GetTotalMemory(false) >> 20} " +
         $"tpPending={ThreadPool.PendingWorkItemCount} tpThreads={ThreadPool.ThreadCount} " +
         RpcDiag.Snapshot();
+
+    private double AvgBatchKB()
+    {
+        long n = Interlocked.Read(ref _sentBatchCount);
+        return n <= 0 ? 0 : Interlocked.Read(ref _batchBytesTotal) / (double)n / 1024.0;
+    }
 
     private double AvgRpcMs()
     {
@@ -132,7 +149,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         }
 
         var body = EncodeBody(msgId, msg);
-        if (body == null) return;
+        if (body == null)
+        {
+            Interlocked.Increment(ref _dropped);
+            return;
+        }
 
         _queue.Enqueue(new GatewayPushItem { PlayerId = playerId, MsgId = msgId, Body = body });
         Interlocked.Increment(ref _pending);
@@ -144,7 +165,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         // 广播只编码一次，多个玩家复用同一个 byte[]
         var body = EncodeBody(msgId, msg);
-        if (body == null) return;
+        if (body == null)
+        {
+            Interlocked.Add(ref _dropped, playerIds.Count);
+            return;
+        }
 
         for (int i = 0; i < playerIds.Count; i++)
         {
@@ -183,7 +208,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         int n = _codec.Encode(msgId, 0, Channel.Reliable, msg, _scratch);
         if (n <= FrameHeader.Size)
         {
-            Log.Warn($"[scene-downlink] encode 0x{msgId:X8} 失败");
+            Interlocked.Increment(ref _encodeFailed);
+            Log.Error($"[scene-downlink] encode 0x{msgId:X8} 失败（消息体超过 {_scratch.Length}B），该条丢弃");
             return null;
         }
 
@@ -210,9 +236,34 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         if (_queue.IsEmpty) return;
 
         var items = new List<GatewayPushItem>(MaxBatch);
-        while (items.Count < MaxBatch && _queue.TryDequeue(out var it))
+        int bytes = 0;
+
+        // 按**字节预算**切批：放不下就留给下一批（20ms 后），不阻塞、不丢。
+        // 只按条数切时 2000 × 40B ≈ 80KB，会在 RpcClient 序列化时溢出成空 payload。
+        while (items.Count < MaxBatch && _queue.TryPeek(out var next))
         {
+            int bodyLen = next.Body?.Length ?? 0;
+
+            if (!PushBatchBudget.CanAppend(bytes, bodyLen)) break;
+
+            if (!_queue.TryDequeue(out var it)) break;
+
+            if (it.Body == null || it.Body.Length == 0)
+            {
+                Interlocked.Decrement(ref _pending);
+                Interlocked.Increment(ref _dropped);
+                continue;
+            }
+
+            // 单条就超过整个批次预算：单独成批并告警（否则会永远卡住队列）
+            if (bytes == 0 && PushBatchBudget.ItemBytes(bodyLen) > PushBatchBudget.MaxBatchBytes)
+            {
+                Interlocked.Increment(ref _oversizeItems);
+                Log.Warn($"[scene-downlink] 单条推送 {PushBatchBudget.ItemBytes(bodyLen)}B 超过批次预算，单独成批 pid={it.PlayerId} msg=0x{it.MsgId:X8}");
+            }
+
             items.Add(it);
+            bytes += PushBatchBudget.ItemBytes(bodyLen);
             Interlocked.Decrement(ref _pending);
         }
 
@@ -261,6 +312,15 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         var batch = new GatewayPushBatch { Items = items.ToArray() };
 
+        int batchBytes = 0;
+        for (int i = 0; i < items.Count; i++)
+            batchBytes += PushBatchBudget.ItemBytes(items[i].Body?.Length ?? 0);
+
+        Interlocked.Increment(ref _sentBatchCount);
+        Interlocked.Add(ref _batchBytesTotal, batchBytes);
+        if (batchBytes > Interlocked.Read(ref _batchBytesMax))
+            Interlocked.Exchange(ref _batchBytesMax, batchBytes);
+
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 
         try
@@ -278,7 +338,13 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
                            opId: "")
                 .GetAwaiter().GetResult();
 
-            if (resp.Code != 0)
+            if (resp.Code == 413)
+            {
+                Interlocked.Increment(ref _payloadRejected);
+                _dropped += items.Count;
+                Log.Error($"[scene-downlink] 批次 {batchBytes}B 被 RPC 拒绝（payload 超限），丢弃 {items.Count} 条");
+            }
+            else if (resp.Code != 0)
             {
                 _dropped += items.Count;
                 Log.Warn($"[scene-downlink] push 失败 code={resp.Code} {resp.Error}，丢弃 {items.Count} 条");

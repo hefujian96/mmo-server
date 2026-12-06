@@ -22,6 +22,7 @@ public sealed class GatewayPushServer : IDisposable
     private long _batches;
     private long _items;
     private long _missed;
+    private long _emptyBatches;
 
     // 诊断：拆开"反序列化"和"逐条投递"的耗时
     private long _deserTicks;
@@ -49,7 +50,7 @@ public sealed class GatewayPushServer : IDisposable
             double deliver = b <= 0 ? 0 : Interlocked.Read(ref _deliverTicks) / f / b;
             double max = Interlocked.Read(ref _deliverMaxTicks) / f;
             long bytes = Interlocked.Read(ref _bytes);
-            return $"batches={b} items={_items} missed={_missed} " +
+            return $"batches={b} items={_items} missed={_missed} empty={_emptyBatches} " +
                    $"deserAvgMs={deser:F2} deliverAvgMs={deliver:F2} deliverMaxMs={max:F1} " +
                    $"avgBytes={(b <= 0 ? 0 : bytes / b)} maxBytes={Interlocked.Read(ref _maxBytes)} " +
                    $"queueAvgMs={_server.AvgQueueMs:F1}";
@@ -63,7 +64,14 @@ public sealed class GatewayPushServer : IDisposable
         long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
         var items = batch?.Items;
 
-        if (items == null || items.Length == 0) return new RpcEnvelope { Code = 0 };
+        if (items == null || items.Length == 0)
+        {
+            // 空批次只有两种可能：对端 payload 序列化失败，或协议 bug。
+            // 以前这里静默返回 Code=0，导致场景把"整批丢失"计成成功——必须可见。
+            Interlocked.Increment(ref _emptyBatches);
+            Log.Warn("[gateway-push] 收到空批次（payload 为空或 Items 为 null），整批丢弃");
+            return new RpcEnvelope { Code = 0 };
+        }
 
         Interlocked.Increment(ref _batches);
         _items += items.Length;

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Threading;
@@ -18,6 +19,9 @@ public static class RpcDiag
     public static long ConnectTicks, BuildTicks, SendTicks, WaitTicks, Calls, PayloadBytes;
     public static long MaxWaitTicks;
 
+    /// <summary>请求体超过单帧上限、被拒绝发送的次数（必须可见，不能静默丢）。</summary>
+    public static long PayloadOverflows;
+
     private static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
     public static string Snapshot()
@@ -29,7 +33,8 @@ public static class RpcDiag
                $"sendMs={Ms(Interlocked.Read(ref SendTicks)) / n:F1} " +
                $"waitMs={Ms(Interlocked.Read(ref WaitTicks)) / n:F1} " +
                $"waitMaxMs={Ms(Interlocked.Read(ref MaxWaitTicks)):F1} " +
-               $"avgKB={Interlocked.Read(ref PayloadBytes) / n / 1024}]";
+               $"avgKB={Interlocked.Read(ref PayloadBytes) / n / 1024} " +
+               $"overflow={Interlocked.Read(ref PayloadOverflows)}]";
     }
 }
 
@@ -48,6 +53,15 @@ public sealed class RpcClient : IDisposable
 {
     public const int DefaultTimeoutMs = 3000;
     public const int MaxInFlight = 4096;
+
+    /// <summary>
+    /// 单请求 payload 硬上限。
+    /// <para>
+    /// 线上帧上限是 64KB（含 16B 帧头），RpcEnvelope 自身还有字段开销，
+    /// 因此取 60KB。超过时直接返回 413 —— **绝不再静默发空 payload**。
+    /// </para>
+    /// </summary>
+    public const int MaxPayloadBytes = 60 * 1024;
 
     private static readonly ConcurrentDictionary<string, RpcClient> _pool = new();
 
@@ -142,12 +156,22 @@ public sealed class RpcClient : IDisposable
         var tcs = new TaskCompletionSource<RpcEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;
 
+        // 先序列化：超限必须显式失败，不能把空 payload 发出去让对端当成"空请求"
+        var payload = Serialize(req, out _);
+        if (payload == null)
+        {
+            _pending.TryRemove(id, out _);
+            Interlocked.Increment(ref RpcDiag.PayloadOverflows);
+            RpcLog.Error($"[rpc] {_service}/{method} 请求体超过单帧上限（>{MaxPayloadBytes}B 或序列化失败），拒绝发送", null);
+            return new RpcEnvelope { Code = 413, Error = $"payload too large (>{MaxPayloadBytes}B)" };
+        }
+
         var env = new RpcEnvelope
         {
             RequestId = id,
             Service = _service,
             Method = (int)method,
-            Payload = Serialize(req),
+            Payload = payload,
             OpId = opId ?? "",
             TraceId = traceId ?? "",
         };
@@ -199,14 +223,33 @@ public sealed class RpcClient : IDisposable
         return new RpcEnvelope { Code = 504, Error = "timeout" };
     }
 
-    private byte[] Serialize(IMessage msg)
+    /// <summary>
+    /// 序列化请求体。返回 null 表示编码失败或超过 <see cref="MaxPayloadBytes"/>。
+    /// </summary>
+    private byte[] Serialize(IMessage msg, out int payloadBytes)
     {
-        var buf = new byte[64 * 1024];
-        int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, msg, buf);
-        if (n <= FrameHeader.Size) return Array.Empty<byte>();
-        var payload = new byte[n - FrameHeader.Size];
-        Buffer.BlockCopy(buf, FrameHeader.Size, payload, 0, payload.Length);
-        return payload;
+        payloadBytes = 0;
+
+        var buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, msg, buf);
+
+            // Codec 约定：-1 = 目标缓冲不足；16 = 只有帧头（合法的"空消息"，protobuf 全默认值）
+            if (n < FrameHeader.Size) return null;
+            if (n == FrameHeader.Size) return Array.Empty<byte>();
+
+            payloadBytes = n - FrameHeader.Size;
+            if (payloadBytes > MaxPayloadBytes) return null;
+
+            var payload = new byte[payloadBytes];
+            Buffer.BlockCopy(buf, FrameHeader.Size, payload, 0, payloadBytes);
+            return payload;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
     }
 
     // ================================================================
@@ -310,22 +353,29 @@ public sealed class RpcClient : IDisposable
 
     private async Task SendAsync(RpcEnvelope env)
     {
-        var scratch = new byte[256 * 1024];
-        int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, env, scratch);
-        if (n <= 0) throw new InvalidOperationException("encode failed");
-
-        var frame = new byte[n];
-        Buffer.BlockCopy(scratch, 0, frame, 0, n);
-
-        await _sendLock.WaitAsync().ConfigureAwait(false);
+        var scratch = ArrayPool<byte>.Shared.Rent(256 * 1024);
         try
         {
-            var socket = _socket ?? throw new InvalidOperationException("not connected");
-            await socket.SendAsync(frame, SocketFlags.None).ConfigureAwait(false);
+            int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, env, scratch);
+            if (n <= 0) throw new InvalidOperationException("encode failed");
+
+            var frame = new byte[n];
+            Buffer.BlockCopy(scratch, 0, frame, 0, n);
+
+            await _sendLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var socket = _socket ?? throw new InvalidOperationException("not connected");
+                await socket.SendAsync(frame, SocketFlags.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
         }
         finally
         {
-            _sendLock.Release();
+            ArrayPool<byte>.Shared.Return(scratch);
         }
     }
 

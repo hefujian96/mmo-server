@@ -26,6 +26,7 @@ internal static class Program
 
         TestFrameHeader();
         TestCodecRoundtrip();
+        TestPushBatchBudget();
         TestTimerHeap();
         TestTimerCancel();
         TestAoiGrid();
@@ -131,6 +132,48 @@ internal static class Program
         // 4) 未注册消息号
         var unknown = new FrameHeader(16, 0xDEADBEEF, 0, 1, 0, 0, 0);
         Check("未注册消息返回 null", codec.Decode(in unknown, ReadOnlySpan<byte>.Empty) == null);
+    }
+
+    /// <summary>P0-1：推送批次按字节切分，不能只按条数。</summary>
+    private static void TestPushBatchBudget()
+    {
+        CheckEq("预算: 空体 item 开销", 32, PushBatchBudget.ItemBytes(0));
+        CheckEq("预算: 100B item", 132, PushBatchBudget.ItemBytes(100));
+
+        Check("预算: 空批次接受第一条", PushBatchBudget.CanAppend(0, 48 * 1024));
+
+        int exact = PushBatchBudget.MaxBatchBytes - PushBatchBudget.ItemBytes(100);
+        Check("预算: 刚好装满", PushBatchBudget.CanAppend(exact, 100));
+        Check("预算: 多 1 字节拒绝", !PushBatchBudget.CanAppend(exact + 1, 100));
+        Check("预算: 已超标后拒绝", !PushBatchBudget.CanAppend(PushBatchBudget.MaxBatchBytes + 1, 1));
+
+        // 模拟 2000 条 × 50B：必须切成多批，且每批不超预算
+        int batches = 0, maxBytes = 0, current = 0, total = 0;
+        for (int i = 0; i < 2000; i++)
+        {
+            if (!PushBatchBudget.CanAppend(current, 50))
+            {
+                batches++;
+                if (current > maxBytes) maxBytes = current;
+                current = 0;
+            }
+
+            current += PushBatchBudget.ItemBytes(50);
+            total++;
+        }
+        if (current > 0)
+        {
+            batches++;
+            if (current > maxBytes) maxBytes = current;
+        }
+
+        CheckEq("预算: 2000 条全部装入", 2000, total);
+        Check("预算: 每批不超上限", maxBytes <= PushBatchBudget.MaxBatchBytes, $"max={maxBytes}");
+        Check("预算: 切成 4 批", batches == 4, $"batches={batches}");
+
+        // 单条超大：空批次放行（单独成批），非空批次拒绝
+        Check("预算: 单条超大单独成批", PushBatchBudget.CanAppend(0, 60 * 1024));
+        Check("预算: 单条超大后不再拼", !PushBatchBudget.CanAppend(1, 60 * 1024));
     }
 
     // ---------------------------------------------------------------- 定时器
