@@ -172,7 +172,10 @@ internal static class Program
 
         CheckEq("预算: 2000 条全部装入", 2000, total);
         Check("预算: 每批不超上限", maxBytes <= PushBatchBudget.MaxBatchBytes, $"max={maxBytes}");
-        Check("预算: 切成 4 批", batches == 4, $"batches={batches}");
+
+        int perBatch = PushBatchBudget.MaxBatchBytes / PushBatchBudget.ItemBytes(50);
+        int expectBatches = (2000 + perBatch - 1) / perBatch;
+        CheckEq("预算: 切成预期批数", expectBatches, batches);
 
         // 单条超大：空批次放行（单独成批），非空批次拒绝
         Check("预算: 单条超大单独成批", PushBatchBudget.CanAppend(0, 60 * 1024));

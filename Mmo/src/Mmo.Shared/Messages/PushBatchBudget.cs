@@ -14,7 +14,10 @@ namespace Mmo.Shared.Messages;
 public static class PushBatchBudget
 {
     /// <summary>单批 payload 预算（字节）。</summary>
-    public const int MaxBatchBytes = 48 * 1024;
+    /// <remarks>
+    /// 48KB → 56KB：RpcEnvelope 单请求硬上限是 60KB，56KB 留 4KB 给信封字段与 protobuf tag。
+    /// </remarks>
+    public const int MaxBatchBytes = 56 * 1024;
 
     /// <summary>单条 item 的固定开销估算：PlayerId/MsgId/Body 的 tag + length。</summary>
     public const int PerItemOverhead = 32;

@@ -32,7 +32,11 @@ namespace Mmo.Server.Scene;
 /// </summary>
 public sealed class SceneDownlink : IClientDownlink, IDisposable
 {
-    private const int FlushIntervalMs = 20;
+    private const int FlushIntervalMs = 5;
+
+    /// <summary>一次唤醒最多连做几轮切批；队列空则提前退出。</summary>
+    private const int MaxFlushRounds = 6;
+
     private const int MaxBatch = 2000;
 
     /// <summary>
@@ -91,6 +95,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private long _droppedBySenderQueue;
     private long _criticalDropped;
     private long _senderQueueDepth;
+    private long _flushRounds;
 
     // 批次字节统计：用来证明"没有批次再贴 64KB 上限"
     private long _batchBytesTotal;
@@ -139,6 +144,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         $"pending={Interlocked.Read(ref _pending)} sendQ={Interlocked.Read(ref _senderQueueDepth)} " +
         $"qDrop={Interlocked.Read(ref _droppedByWatermark)} sqDrop={Interlocked.Read(ref _droppedBySenderQueue)} " +
         $"criticalDrop={Interlocked.Read(ref _criticalDropped)} oldestMs={OldestMs()} " +
+        $"flushRounds={Interlocked.Read(ref _flushRounds)} " +
         $"batches={Interlocked.Read(ref _sentBatches)} items={Interlocked.Read(ref _sentItems)} " +
         $"dropped={Interlocked.Read(ref _dropped)} throttled={Interlocked.Read(ref _throttled)} " +
         $"batchKB={AvgBatchKB():F1}/{Interlocked.Read(ref _batchBytesMax) / 1024.0:F1} " +
@@ -305,14 +311,24 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     {
         while (_running)
         {
-            try { Thread.Sleep(FlushIntervalMs); Flush(); }
+            try
+            {
+                Thread.Sleep(FlushIntervalMs);
+
+                // 一次唤醒连做多轮：否则一次只发 56KB，200k 积压要等几十个 sleep 周期。
+                for (int round = 0; round < MaxFlushRounds && !_queue.IsEmpty; round++)
+                {
+                    if (!Flush()) break;
+                }
+            }
             catch (Exception ex) { Log.Warn($"[scene-downlink] flush failed: {ex.Message}"); }
         }
     }
 
-    private void Flush()
+    /// <summary>切一批并投递。返回 false 表示队列已空（本轮可以提前退出）。</summary>
+    private bool Flush()
     {
-        if (_queue.IsEmpty) return;
+        if (_queue.IsEmpty) return false;
 
         var items = new List<GatewayPushItem>(MaxBatch);
         int bytes = 0;
@@ -345,7 +361,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             bytes += PushBatchBudget.ItemBytes(bodyLen);
         }
 
-        if (items.Count == 0) return;
+        if (items.Count == 0) return false;
 
         // 按"玩家所在网关"分组。没有路由的走默认服务名（单网关场景）。
         var groups = new Dictionary<string, List<GatewayPushItem>>(StringComparer.Ordinal);
@@ -381,6 +397,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
                     DispatchGroup(null, 0, kv.Value);
             }
         }
+
+        Interlocked.Increment(ref _flushRounds);
+        return true;
     }
 
     /// <summary>
