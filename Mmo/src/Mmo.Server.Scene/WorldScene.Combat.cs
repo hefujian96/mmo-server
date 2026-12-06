@@ -123,8 +123,8 @@ public sealed partial class WorldScene
         UpdateMonsters(nowMs, ref anyMoved);
         UpdateDrops(nowMs);
 
-        // 怪物状态同步 5Hz（20 / 4）
-        if (Frame % 4 == 0) BroadcastMonsterStates();
+        // 怪物状态同步 2Hz；具体条目还会做"有变化才发"过滤
+        if (Frame % MmoConst.MonsterStateEveryNTick == 0) BroadcastMonsterStates();
     }
 
     // ---------------------------------------------------------------- Buff
@@ -1038,6 +1038,9 @@ public sealed partial class WorldScene
             var m = _monsterList[i];
             if (!m.IsAlive) continue;
 
+            // 2Hz 之上再加一层：HP/AI/目标/位置都没变的怪直接跳过
+            if (!MonsterStateChanged(m)) continue;
+
             var node = m.Node;
             _broadcastIds.Clear();
             _grid.Query9(node, _nodeBuf0);
@@ -1049,6 +1052,12 @@ public sealed partial class WorldScene
             }
 
             if (_broadcastIds.Count == 0) continue;
+
+            m.LastSentHp = m.Hp;
+            m.LastSentAi = (byte)m.Ai;
+            m.LastSentTarget = m.TargetWorldId;
+            m.LastSentX = m.X;
+            m.LastSentZ = m.Z;
 
             _downlink.Broadcast(_broadcastIds, Msg.ResMonsterState, new ResMonsterState
             {
@@ -1062,6 +1071,13 @@ public sealed partial class WorldScene
             });
         }
     }
+
+    private static bool MonsterStateChanged(MonsterEntity m)
+        => m.Hp != m.LastSentHp
+        || (byte)m.Ai != m.LastSentAi
+        || m.TargetWorldId != m.LastSentTarget
+        || MathF.Abs(m.X - m.LastSentX) > 0.05f
+        || MathF.Abs(m.Z - m.LastSentZ) > 0.05f;
 
     // ================================================================
     //  读条打断

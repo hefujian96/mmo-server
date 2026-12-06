@@ -18,7 +18,6 @@ public sealed class BaseService : IBaseService
 {
     private readonly IPlayerStore _store;
     private readonly DataService _data;
-    private readonly Random _rng = new();
 
     /// <summary>经验是"读-改-写"，同一玩家的并发请求需要串行。</summary>
     private readonly ConcurrentDictionary<long, object> _gates = new();
@@ -138,10 +137,11 @@ public sealed class BaseService : IBaseService
         p.Hp = p.MaxHp;
         p.Mp = p.MaxMp;
 
-        // 出生点：地图原点附近随机偏移，避免所有人叠在一点
+        // 出生点：8 个出生区之一 + 60~120 米抖动。
+        // 全服都堆在原点 ±15 米时，1200 人的 AOI 视野里几乎有 1000 个玩家，
+        // 位置广播扇出会到千万级/秒——分散出生是成本最低的降载手段。
         int mapId = preferredMapId > 0 ? preferredMapId : p.MapId;
-        float spawnX = (float)(_rng.NextDouble() * 30 - 15);   // 主城原点附近 ±15
-        float spawnZ = (float)(_rng.NextDouble() * 30 - 15);
+        var (spawnX, spawnZ) = Mmo.Game.World.SpawnScatter.Pick(Random.Shared);
 
         return new SpatialSnapshot
         {

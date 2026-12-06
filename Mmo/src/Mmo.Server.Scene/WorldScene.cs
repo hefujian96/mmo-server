@@ -322,9 +322,9 @@ public sealed partial class WorldScene : SceneActor
         // 3) 战斗/怪物/掉落
         CombatTick(nowMs, ref anyMoved);
 
-        // 4) 位置广播（10Hz）
-        if (anyMoved && Frame % MmoConst.BroadcastEveryNTick == 0)
-            BroadcastPositions();
+        // 4) 位置广播：自己 10Hz 校正；其他玩家 5Hz
+        if (anyMoved && Frame % MmoConst.SelfSyncEveryNTick == 0)
+            BroadcastPositions(broadcastOthers: Frame % MmoConst.BroadcastEveryNTick == 0);
     }
 
     private readonly TimerHeap _timers = new();
@@ -426,23 +426,29 @@ public sealed partial class WorldScene : SceneActor
                 _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
     }
 
-    private void BroadcastPositions()
+    private void BroadcastPositions(bool broadcastOthers)
     {
         foreach (var p in _players.Values)
         {
             if (!p.Moving) continue;
 
-            var recipients = ToList(SnapshotObservers(p.Node));
-
-            // 自己也收一份：客户端拿它做位置校正（否则永远不知道自己在哪）
-            if (!recipients.Contains(p.PlayerId)) recipients.Add(p.PlayerId);
-
-            _downlink.Broadcast(recipients, Msg.ResMoveTo, new ResMoveTo
+            var msg = new ResMoveTo
             {
                 WorldId = p.WorldId,
                 X = p.X,
                 Z = p.Z,
-            });
+            };
+
+            // 其他玩家：5Hz
+            if (broadcastOthers)
+            {
+                var recipients = ToList(SnapshotObservers(p.Node));
+                if (recipients.Count > 0)
+                    _downlink.Broadcast(recipients, Msg.ResMoveTo, msg);
+            }
+
+            // 自己：10Hz，客户端拿它做位置校正（否则永远不知道自己在哪）
+            _downlink.Send(p.PlayerId, Msg.ResMoveTo, msg);
         }
     }
 

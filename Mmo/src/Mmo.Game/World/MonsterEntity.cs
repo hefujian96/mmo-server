@@ -68,6 +68,14 @@ public sealed class MonsterEntity : ICombatEntity
 
     public ThreatTable Threat = new();
 
+    // ---------------- 广播去重 ----------------
+    // 上次广播出去的状态；用于"2Hz + 有变化才发"，静止/满血怪不占带宽。
+    public int LastSentHp = int.MinValue;
+    public byte LastSentAi = byte.MaxValue;
+    public long LastSentTarget = -1;
+    public float LastSentX = float.NaN;
+    public float LastSentZ = float.NaN;
+
     public void Init(MonsterTemplate tpl, int hp)
     {
         Template = tpl;
@@ -86,6 +94,9 @@ public sealed class MonsterEntity : ICombatEntity
         TargetWorldId = 0;
         Threat.Clear();
         Auras.Clear();
+
+        // 重生后强制再广播一次完整状态
+        LastSentHp = int.MinValue;
     }
 
     /// <summary>是否在巡逻锚点附近（用于 Return 判定）。</summary>

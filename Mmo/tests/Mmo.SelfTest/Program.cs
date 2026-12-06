@@ -5,6 +5,7 @@ using Mmo.Core.Timing;
 using Mmo.Game.Combat;
 using Mmo.Game.Items;
 using Mmo.Game.World;
+using Mmo.Shared.Common;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
 
@@ -32,6 +33,7 @@ internal static class Program
         TestTimerCancel();
         TestAoiGrid();
         TestAoiCrossCell();
+        TestSpawnScatter();
         TestItemId();
         TestCombatRules();
         TestDamagePipeline();
@@ -306,6 +308,41 @@ internal static class Program
         grid.Move(a, 500, 500);
         grid.Query9(a, buf);
         Check("跨格后不可见", !buf.Exists(n => n.WorldId == 2));
+    }
+
+    // ---------------------------------------------------------------- 出生点
+
+    /// <summary>P2：出生点必须分散到多个区域，且落在环带内、不越界。</summary>
+    private static void TestSpawnScatter()
+    {
+        CheckEq("出生区数量", 8, SpawnScatter.Zones.Length);
+
+        var rng = new Random(12345);
+        var hits = new int[SpawnScatter.Zones.Length];
+        bool ringOk = true;
+        bool boundsOk = true;
+
+        for (int i = 0; i < 2000; i++)
+        {
+            var (x, z) = SpawnScatter.Pick(rng, out int zone);
+            var c = SpawnScatter.Zones[zone];
+
+            double dx = x - c.X;
+            double dz = z - c.Z;
+            double d = Math.Sqrt(dx * dx + dz * dz);
+
+            if (d < SpawnScatter.MinRadius - 0.01 || d > SpawnScatter.MaxRadius + 0.01) ringOk = false;
+            if (Math.Abs(x) > MmoConst.MapHalfSize || Math.Abs(z) > MmoConst.MapHalfSize) boundsOk = false;
+
+            hits[zone]++;
+        }
+
+        Check("出生点在区域环带内", ringOk);
+        Check("出生点不越地图边界", boundsOk);
+
+        int used = 0;
+        for (int i = 0; i < hits.Length; i++) if (hits[i] > 0) used++;
+        Check("2000 次覆盖全部出生区", used == SpawnScatter.Zones.Length, $"used={used}");
     }
 
     // ---------------------------------------------------------------- 物品 id
