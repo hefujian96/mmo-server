@@ -15,7 +15,7 @@ namespace Mmo.Server.Core.Http;
 /// <summary>
 /// 极简 HTTP/1.1 登录服（只支持 3 个端点，Connection: close）。
 /// <para>
-/// 为什么不用 ASP.NET Core：M1 只要两个接口，手写 100 行更轻；
+/// 为什么不用 ASP.NET Core：只要两三个接口，手写 100 行更轻；
 /// 也不用 HttpListener（需要 urlacl 权限）。
 /// </para>
 /// </summary>
@@ -26,7 +26,7 @@ public sealed class LoginHttpServer
     private readonly int _port;
 
     /// <summary>
-    /// 每次 /enter 时调用，返回当前该分配的网关地址（M5-18）。
+    /// 每次 /enter 时调用，返回当前该分配的网关地址。
     /// <para>做成委托而不是构造时定死：登录服要按 Redis 里的实时负载挑最闲的网关。</para>
     /// </summary>
     private readonly Func<(string host, int port)> _pickGateway;
@@ -166,7 +166,7 @@ public sealed class LoginHttpServer
                 if (!_tokens.TryVerify(token, out _, out string err))
                     return Json(new { code = 1002, message = err ?? "bad token" });
 
-                // 由调用方注入的选择器决定分到哪台网关（M5-18：登录服独立进程后，
+                // 由调用方注入的选择器决定分到哪台网关（登录服独立进程后，
                 // 它按 Redis 里的实时负载挑最闲的一台，Redis 不可用时退回静态配置）。
                 var (host, port) = _pickGateway();
 

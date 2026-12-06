@@ -11,7 +11,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Global;
 
 /// <summary>
-/// Center 服务（M4/M5）：**公会 / 好友 / 排行**。
+/// Center 服务：**公会 / 好友 / 排行**。
 /// <para>
 /// 独立进程，RPC 服务名 <c>center</c>。
 /// 不碰拍卖、邮件、聊天——那些是 Trade / Chat 的事。
@@ -142,7 +142,7 @@ public sealed class CenterService : IDisposable
             if (_playerGuild.ContainsKey(pid)) return new ResGuild { Code = ErrorCode.AlreadyInGuild };
             if (!_guilds.TryGetValue(req.GuildId, out var g)) return new ResGuild { Code = ErrorCode.GuildNotFound };
 
-            // M4 简化：直接加入（schema 里有 guild_apply 表，申请/审批流程未实现）
+            // 简化：直接加入（guild_apply 表存在，申请/审批流程未实现）
             g.Members.Add(new GuildMember { PlayerId = pid, Name = "成员", Position = 0 });
             _playerGuild[pid] = g.Id;
             _db.SaveGuild(g);

@@ -8,7 +8,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.TradeHost;
 
 /// <summary>
-/// Trade 进程（M5-3）：**拍卖行 + 邮件**。
+/// Trade 进程：**拍卖行 + 邮件**。
 /// <para>
 /// 托管语义：卖家上架时网关已让 Base 扣走物品；成交后
 /// 给卖家寄钱（扣 5% 税）、给买家寄物品；下架则把物品寄回卖家。

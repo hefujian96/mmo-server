@@ -8,7 +8,7 @@ namespace Mmo.Shared.Rpc;
 /// <summary>
 /// 静态服务发现：所有进程启动时读同一份 <c>services.json</c>。
 /// <para>
-/// 为什么不用注册中心进程：那会引入单点。M5 阶段的进程数是固定的，
+/// 为什么不用注册中心进程：那会引入单点。进程数是固定的，
 /// 静态配置更简单、更好排查；进程数上百再换 Redis/Consul。
 /// </para>
 /// </summary>

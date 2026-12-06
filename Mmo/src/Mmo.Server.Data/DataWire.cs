@@ -70,6 +70,15 @@ public sealed class DataChangeWire
     [ProtoMember(4)] public PlayerWire Player { get; set; }
     [ProtoMember(5)] public ItemWire Item { get; set; }
     [ProtoMember(6)] public LogWire Log { get; set; }
+
+    // 轻量变更（位置/经验/装备）只带必要字段
+    [ProtoMember(7)] public int MapId { get; set; }
+    [ProtoMember(8)] public float X { get; set; }
+    [ProtoMember(9)] public float Z { get; set; }
+    [ProtoMember(10)] public int Level { get; set; }
+    [ProtoMember(11)] public long Exp { get; set; }
+    [ProtoMember(12)] public byte[] EquipSlots { get; set; }
+    [ProtoMember(13)] public long[] EquipInstanceIds { get; set; }
 }
 
 [ProtoContract]
@@ -147,6 +156,27 @@ public static class DataWireConvert
                 };
                 break;
             }
+
+            case DataChangeKind.UpdatePosition:
+                w.MapId = c.MapId;
+                w.X = c.X;
+                w.Z = c.Z;
+                break;
+
+            case DataChangeKind.UpdateProgress:
+                w.Level = c.Level;
+                w.Exp = c.Exp;
+                break;
+
+            case DataChangeKind.UpsertEquip:
+            {
+                int n = c.EquipSlots?.Length ?? 0;
+                var slots = new byte[n];
+                for (int i = 0; i < n; i++) slots[i] = (byte)c.EquipSlots[i];
+                w.EquipSlots = slots;
+                w.EquipInstanceIds = c.EquipInstanceIds ?? Array.Empty<long>();
+                break;
+            }
         }
 
         return w;
@@ -219,6 +249,40 @@ public static class DataWireConvert
                         Reason = lw.Reason,
                         CreatedAt = lw.CreatedAt,
                     },
+                };
+            }
+
+            case DataChangeKind.UpdatePosition:
+                return new DataChange
+                {
+                    Kind = kind,
+                    Key = w.Key,
+                    MapId = w.MapId,
+                    X = w.X,
+                    Z = w.Z,
+                };
+
+            case DataChangeKind.UpdateProgress:
+                return new DataChange
+                {
+                    Kind = kind,
+                    Key = w.Key,
+                    Level = w.Level,
+                    Exp = w.Exp,
+                };
+
+            case DataChangeKind.UpsertEquip:
+            {
+                int n = w.EquipSlots?.Length ?? 0;
+                var slots = new EquipSlot[n];
+                for (int i = 0; i < n; i++) slots[i] = (EquipSlot)w.EquipSlots[i];
+
+                return new DataChange
+                {
+                    Kind = kind,
+                    Key = w.Key,
+                    EquipSlots = slots,
+                    EquipInstanceIds = w.EquipInstanceIds ?? Array.Empty<long>(),
                 };
             }
         }

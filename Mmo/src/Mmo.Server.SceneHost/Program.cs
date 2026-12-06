@@ -14,7 +14,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.SceneHost;
 
 /// <summary>
-/// Scene 进程（M5-2 拆出来的独立服务）。
+/// Scene 进程。
 /// <para>
 /// 职责：**空间态与战斗**——AOI、移动、怪物 AI、技能结算、掉落、拾取。
 /// 不碰：网络连接、账号、背包持久化、拍卖邮件。
@@ -170,7 +170,7 @@ internal static class Program
                 Z = req.Z,
             };
 
-            // 带上网关的回推地址（M5-19）：多网关时推送要发回玩家实际连接的那一台
+            // 带上网关的回推地址：多网关时推送要发回玩家实际连接的那一台
             var r = _sceneService.EnterSceneAsync(snapshot, req.PushHost, req.PushPort).GetAwaiter().GetResult();
 
             return Ok(new RpcEnterSceneResp
@@ -231,7 +231,7 @@ internal static class Program
             return Ok(new RpcAck());
         });
 
-        // 背压反馈（M5-17）：网关告知该玩家下行拥塞，这里让推送降频
+        // 背压反馈：网关告知该玩家下行拥塞，这里让推送降频
         _rpc.Register(RpcMethod.SetCongestion, env =>
         {
             var req = RpcCodec.Deserialize<RpcCongestionReq>(env.Payload);

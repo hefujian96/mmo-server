@@ -15,7 +15,7 @@ using Mmo.Shared.Redis;
 namespace Mmo.Server.BaseHost;
 
 /// <summary>
-/// Base 进程（M5 拆出来的独立服务）。
+/// Base 进程。
 /// <para>
 /// 职责：**玩家长期数据**——角色列表、选角、空间快照、背包、装备、金币、经验。
 /// 不碰：网络、场景、战斗、拍卖邮件（那些在别的进程）。
@@ -28,7 +28,7 @@ internal static class Program
 {
     private const string DefaultCs =
         "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=50;";
+        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=20;";
 
     private static IPlayerStore _store;
     private static BaseService _base;
@@ -50,19 +50,28 @@ internal static class Program
 
         ItemIdGen.Configure(1);
 
-        // 同网关：Base 仍有 10 个同步 RPC 处理器，高并发下需要池线程兜底。
-        // 详见 Launcher.cs 里的说明与实测数据。
+        // Base 仍有 10 个同步 RPC 处理器，高并发下需要池线程兜底。
         ThreadPool.GetMinThreads(out int bw, out int bio);
         ThreadPool.SetMinThreads(Math.Max(bw, 200), Math.Max(bio, 200));
 
         Log.Info("================ Base 启动 ================");
 
-        _store = StoreFactory.Create(cs, System.IO.Path.Combine(baseDir, "..", "..", "..", "data", "store.json"));
-        _base = new BaseService(_store);
+        // 只允许 MySQL：连不上直接失败退出，不做文件兜底
+        try
+        {
+            _store = StoreFactory.Create(cs);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[base] 存储初始化失败，拒绝启动：{ex.Message}");
+            return 1;
+        }
 
         // Data 是独立进程：Base 只攒批，SQL 由 DataHost 执行
         _data = new DataService(cs, new RemoteDataWriter());
         _data.Start();
+
+        _base = new BaseService(_store, _data);
 
         var itemCfgPath = ItemConfig.FindDefaultFile(baseDir);
         var itemCfg = itemCfgPath != null ? ItemConfig.LoadFromFile(itemCfgPath) : null;
@@ -76,7 +85,7 @@ internal static class Program
         Register();
         _rpc.Start();
 
-        Log.Info($"[base] 端口 {port}，方法 {12} 个，存储={_store.Kind}");
+        Log.Info($"[base] 端口 {port}，方法 {_rpc.MethodCount} 个，存储={_store.Kind}");
         Log.Info("================ 启动完成 ================");
 
         using var stop = new ManualResetEventSlim(false);
@@ -104,7 +113,6 @@ internal static class Program
         try { _rpc?.Dispose(); } catch { }
         try { _assets?.Dispose(); } catch { }
         try { _data?.Dispose(); } catch { }
-        try { _store?.Flush(); } catch { }
         Log.Info("[base] 关闭完成");
     }
 

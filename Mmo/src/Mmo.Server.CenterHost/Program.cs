@@ -8,7 +8,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.CenterHost;
 
 /// <summary>
-/// Center 进程（M5-3）：**公会 / 好友 / 排行**。
+/// Center 进程：**公会 / 好友 / 排行**。
 /// <para>不承载拍卖、邮件、聊天——那些是 Trade / Chat 进程的事。</para>
 /// </summary>
 internal static class Program

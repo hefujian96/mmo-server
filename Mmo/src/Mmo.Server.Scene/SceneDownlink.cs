@@ -11,7 +11,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Scene;
 
 /// <summary>
-/// 场景 → 网关的**批量推送通道**（M5-2）。
+/// 场景 → 网关的**批量推送通道**。
 /// <para>
 /// 场景线程每个 Tick 会调用成百上千次 <see cref="Send"/>，
 /// 如果每次都发一次 RPC，网络和网关都会被压垮（1 万玩家 × 10Hz = 10 万次/秒）。
@@ -32,9 +32,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>
     /// 单次推送 RPC 的超时。
     /// <para>
-    /// 原来是 1000ms，但**新建 endpoint 客户端的第一批**要付 TCP 握手 + 启动期网关繁忙，
-    /// 实测会 504 超时并丢掉整批（150 人进图时丢了 1853 条）。
-    /// 稳态 RTT 只有 1ms 级，放宽到 3 秒只影响启动瞬间。
+    /// 新建 endpoint 客户端的第一批要付 TCP 握手 + 启动期网关繁忙，
+    /// 稳态 RTT 只有 1ms 级；给 3 秒是为了不让启动瞬间整批超时丢失。
     /// </para>
     /// </summary>
     private const int PushTimeoutMs = 3000;
@@ -45,11 +44,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private readonly ConcurrentQueue<GatewayPushItem> _queue = new();
     private readonly byte[] _scratch = new byte[64 * 1024];
 
-    /// <summary>被网关标记为"下行拥塞"的玩家（M5-17 背压）。</summary>
+    /// <summary>被网关标记为"下行拥塞"的玩家。</summary>
     private readonly ConcurrentDictionary<long, byte> _congested = new();
 
     /// <summary>
-    /// 玩家 → 他所在网关的回推地址（M5-19）。
+    /// 玩家 → 他所在网关的回推地址。
     /// <para>
     /// 多网关部署时，场景**必须**把推送发回玩家实际连接的那台网关，
     /// 否则那台网关查不到本机会话，推送会被静默丢弃。
@@ -67,6 +66,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private long _sentItems;
     private long _dropped;
 
+    // 诊断：单次推送 RPC 的耗时（场景侧同步等待）
+    private long _rpcTicks;
+    private long _rpcMaxTicks;
+    private long _rpcCalls;
+
     public SceneDownlink()
     {
         _codec = new ProtobufNetCodec(_registry);
@@ -83,7 +87,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     }
 
     /// <summary>
-    /// 登记/清除玩家的回推路由（M5-19）。进场景时登记，离开时清除。
+    /// 登记/清除玩家的回推路由。进场景时登记，离开时清除。
     /// <para>port ≤ 0 表示清除。</para>
     /// </summary>
     public void SetRoute(long playerId, string host, int port)
@@ -100,7 +104,20 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     public string Stats =>
         $"pending={Interlocked.Read(ref _pending)} batches={_sentBatches} items={_sentItems} " +
         $"dropped={_dropped} throttled={Interlocked.Read(ref _throttled)} " +
-        $"congested={_congested.Count} routes={_routes.Count}";
+        $"congested={_congested.Count} routes={_routes.Count} " +
+        $"rpcAvgMs={AvgRpcMs():F1} rpcMaxMs={TicksToMs(Interlocked.Read(ref _rpcMaxTicks)):F1} " +
+        $"gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} " +
+        $"gcPauseMs={GC.GetTotalPauseDuration().TotalMilliseconds:F0} heapMB={GC.GetTotalMemory(false) >> 20} " +
+        $"tpPending={ThreadPool.PendingWorkItemCount} tpThreads={ThreadPool.ThreadCount} " +
+        RpcDiag.Snapshot();
+
+    private double AvgRpcMs()
+    {
+        long calls = Interlocked.Read(ref _rpcCalls);
+        return calls <= 0 ? 0 : TicksToMs(Interlocked.Read(ref _rpcTicks)) / calls;
+    }
+
+    private static double TicksToMs(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
     // ================================================================
     //  IClientDownlink（只在场景线程调用）
@@ -143,7 +160,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     }
 
     /// <summary>
-    /// 背压（M5-17）：网关通过 RPC 告知某个玩家下行拥塞。
+    /// 背压：网关通过 RPC 告知某个玩家下行拥塞。
     /// <para>level 0 恢复；level ≥ 1 时对**可丢消息**降频（隔一次发一次），关键消息照发。</para>
     /// </summary>
     public void SetCongestion(long playerId, byte level)
@@ -201,7 +218,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         if (items.Count == 0) return;
 
-        // 按"玩家所在网关"分组（M5-19）。没有路由的走默认服务名（单网关场景）。
+        // 按"玩家所在网关"分组。没有路由的走默认服务名（单网关场景）。
         var groups = new Dictionary<string, List<GatewayPushItem>>(StringComparer.Ordinal);
 
         for (int i = 0; i < items.Count; i++)
@@ -244,6 +261,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         var batch = new GatewayPushBatch { Items = items.ToArray() };
 
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+
         try
         {
             // ⚠️ 必须传**空 OpId**！
@@ -274,6 +293,13 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         {
             _dropped += items.Count;
             Log.Warn($"[scene-downlink] push 异常：{ex.Message}，丢弃 {items.Count} 条");
+        }
+        finally
+        {
+            long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            Interlocked.Increment(ref _rpcCalls);
+            Interlocked.Add(ref _rpcTicks, dt);
+            if (dt > Interlocked.Read(ref _rpcMaxTicks)) Interlocked.Exchange(ref _rpcMaxTicks, dt);
         }
     }
 

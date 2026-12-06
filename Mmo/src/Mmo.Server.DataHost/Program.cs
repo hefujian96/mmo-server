@@ -11,7 +11,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.DataHost;
 
 /// <summary>
-/// Data 进程（M5-7）：**唯一直接写 MySQL 的进程**。
+/// Data 进程：**唯一直接写 MySQL 的进程**。
 /// <para>
 /// Base 只负责"攒批 + 背压 + 分级"，真正的 SQL 在这里执行。
 /// 好处：数据库连接数集中可控；Base 挂了不影响其它服务写档；

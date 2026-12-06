@@ -13,6 +13,15 @@ public enum DataChangeKind : byte
     UpsertItem = 2,
     DeleteItem = 3,
     AppendLog = 4,
+
+    /// <summary>只更新位置（player.mapId/posX/posZ）。</summary>
+    UpdatePosition = 5,
+
+    /// <summary>只更新等级/经验（player.level/exp）。</summary>
+    UpdateProgress = 6,
+
+    /// <summary>整份装备位（player_equip 全量替换）。</summary>
+    UpsertEquip = 7,
 }
 
 /// <summary>一条待落库的变更。</summary>
@@ -24,6 +33,15 @@ public sealed class DataChange
     public long OwnerId;
     public ItemInstance Item;
     public AssetLogEntry Log;
+
+    // 轻量变更（位置/经验/装备）只带必要字段，不传整份 PlayerData
+    public int MapId;
+    public float X;
+    public float Z;
+    public int Level;
+    public long Exp;
+    public EquipSlot[] EquipSlots;
+    public long[] EquipInstanceIds;
 
     /// <summary>幂等键：同一个 version 重复写会被忽略。</summary>
     public long Version;
@@ -56,6 +74,49 @@ public sealed class DataChange
         Key = log.PlayerId,
         Log = log,
     };
+
+    public static DataChange ForPosition(long playerId, int mapId, float x, float z) => new()
+    {
+        Kind = DataChangeKind.UpdatePosition,
+        Key = playerId,
+        MapId = mapId,
+        X = x,
+        Z = z,
+    };
+
+    public static DataChange ForProgress(long playerId, int level, long exp) => new()
+    {
+        Kind = DataChangeKind.UpdateProgress,
+        Key = playerId,
+        Level = level,
+        Exp = exp,
+    };
+
+    public static DataChange ForEquip(long playerId, IReadOnlyDictionary<EquipSlot, ItemInstance> equip)
+    {
+        int n = equip?.Count ?? 0;
+        var slots = new EquipSlot[n];
+        var ids = new long[n];
+
+        if (n > 0)
+        {
+            int i = 0;
+            foreach (var kv in equip)
+            {
+                slots[i] = kv.Key;
+                ids[i] = kv.Value.Id;
+                i++;
+            }
+        }
+
+        return new DataChange
+        {
+            Kind = DataChangeKind.UpsertEquip,
+            Key = playerId,
+            EquipSlots = slots,
+            EquipInstanceIds = ids,
+        };
+    }
 }
 
 public enum Ack : byte
@@ -67,7 +128,7 @@ public enum Ack : byte
 }
 
 /// <summary>
-/// 数据服务（M3）。
+/// 数据服务。
 /// <para>
 /// 五条规则（对应设计 §2.3）：
 /// ① **攒批**：200ms 或 2000 条一次写
@@ -77,7 +138,8 @@ public enum Ack : byte
 /// ⑤ **兜底**：DB 不可用 → 降级为同步直写（慢但正确）
 /// </para>
 /// <para>
-/// 当前跑在进程内；M4 会把它包成独立进程 + RPC，接口不变。
+/// 运行在 Base 进程里做攒批，通过 <see cref="IDataWriter"/> 落库：
+/// 本地直写（<see cref="MySqlDataWriter"/>）或远程 RPC（<see cref="RemoteDataWriter"/> → DataHost）。
 /// </para>
 /// </summary>
 public sealed class DataService : IDisposable
@@ -158,8 +220,9 @@ public sealed class DataService : IDisposable
             {
                 Interlocked.Increment(ref _busy);
 
-                // 背压时对"玩家状态"做兜底直写，避免玩家回档
-                if (c.Kind == DataChangeKind.UpsertPlayer)
+                // 背压时对"不能丢"的变更做兜底直写，避免玩家回档/丢经验
+                if (c.Kind == DataChangeKind.UpsertPlayer
+                    || c.Kind == DataChangeKind.UpdateProgress)
                     return WriteDirect(c) ? Ack.Ok : Ack.Failed;
 
                 return Ack.Busy;

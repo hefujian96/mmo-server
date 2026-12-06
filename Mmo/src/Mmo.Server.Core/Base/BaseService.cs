@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Mmo.Core.Diagnostics;
+using Mmo.Server.Data;
 using Mmo.Shared.Common;
 using Mmo.Shared.Contracts;
 using Mmo.Shared.Messages;
@@ -9,16 +11,20 @@ using Mmo.Shared.Messages;
 namespace Mmo.Server.Core.Base;
 
 /// <summary>
-/// 玩家长期数据服务（M1 版本）。
+/// 玩家长期数据服务。
 /// 只负责"取数据 + 组装成协议对象"，不感知位置与战斗。
 /// </summary>
 public sealed class BaseService : IBaseService
 {
     private readonly IPlayerStore _store;
+    private readonly DataService _data;
     private readonly Random _rng = new();
 
+    /// <summary>经验是"读-改-写"，同一玩家的并发请求需要串行。</summary>
+    private readonly ConcurrentDictionary<long, object> _gates = new();
+
     /// <summary>
-    /// 短 TTL 的玩家档案缓存（M5-12）。
+    /// 短 TTL 的玩家档案缓存。
     /// <para>
     /// 登录链路会连续查同一个玩家两次：<c>SelectPlayer</c> 一次、<c>GetSpatial</c> 再一次。
     /// 这里缓存 30 秒，把"进图"的那次查询消掉。
@@ -43,12 +49,21 @@ public sealed class BaseService : IBaseService
         return p;
     }
 
-    /// <summary>写路径后失效缓存。</summary>
-    private void Invalidate(long playerId) => _recent.TryRemove(playerId, out _);
+    /// <summary>同步读（带 30 秒缓存），供同步 RPC handler 使用。</summary>
+    private PlayerRecord LoadPlayerSync(long playerId)
+    {
+        if (_recent.TryGetValue(playerId, out var hit) && hit.expireAt > NowMs())
+            return hit.rec;
 
-    public BaseService(IPlayerStore store)
+        var p = _store.GetPlayer(playerId);
+        if (p != null) _recent[playerId] = (p, NowMs() + RecentTtlMs);
+        return p;
+    }
+
+    public BaseService(IPlayerStore store, DataService data)
     {
         _store = store;
+        _data = data;
     }
 
     public async Task<PlayerListResult> GetPlayerListAsync(long accountId)
@@ -119,7 +134,7 @@ public sealed class BaseService : IBaseService
         var p = await LoadPlayerAsync(playerId).ConfigureAwait(false);
         if (p == null) return null;
 
-        // M1：进场景时回满血（没有战斗，先这样）
+        // 进场景时回满血
         p.Hp = p.MaxHp;
         p.Mp = p.MaxMp;
 
@@ -146,32 +161,42 @@ public sealed class BaseService : IBaseService
 
     public void MarkOffline(long playerId)
     {
-        // M1：数据由 PlayerStore 的定时落盘覆盖；这里只记日志。
+        // 下线数据由 DataService 落盘；这里只清临时锁并记日志。
+        _gates.TryRemove(playerId, out _);
         Log.Debug($"[base] player {playerId} offline");
     }
 
-    /// <summary>下线时把最新位置写回（场景侧调用）。</summary>
-    /// <summary>打怪获得经验（M2：直接写库；M3 换 DataService 批量写）。</summary>
+    /// <summary>打怪获得经验：改内存 + 入队写库（由 DataService 攒批）。</summary>
     public void GainExp(long playerId, long exp, int level)
     {
-        Invalidate(playerId);
-        var p = _store.GetPlayer(playerId);
-        if (p == null) return;
-        long newExp = p.Exp + exp;
-        _store.UpdateProgress(playerId, level, newExp);
-        Log.Debug($"[base] gain exp player={playerId} +{exp} level={level} exp={newExp}");
+        lock (_gates.GetOrAdd(playerId, static _ => new object()))
+        {
+            var p = LoadPlayerSync(playerId);
+            if (p == null) return;
+
+            p.Exp += exp;
+            if (level > p.Level) p.Level = level;
+
+            // 缓存里存的是同一个对象：顺手续期，保证连续击杀读到最新经验
+            _recent[playerId] = (p, NowMs() + RecentTtlMs);
+
+            _data.Enqueue(DataChange.ForProgress(playerId, p.Level, p.Exp));
+            Log.Debug($"[base] gain exp player={playerId} +{exp} level={p.Level} exp={p.Exp}");
+        }
     }
 
-    /// <summary>拾取物品（M2：直接写库；M3 换成背包实例）。</summary>
-    public void AddItem(long playerId, int tid, int num, long instanceId)
-    {
-        _store.AddItem(playerId, tid, num);
-        Log.Debug($"[base] add item player={playerId} tid={tid} num={num} inst={instanceId}");
-    }
-
+    /// <summary>离开场景：位置入队写库（由 DataService 攒批）。</summary>
     public void SavePosition(long playerId, int mapId, float x, float z)
     {
-        Invalidate(playerId);
-        _store.UpdatePosition(playerId, mapId, x, z);
+        if (_recent.TryGetValue(playerId, out var hit) && hit.expireAt > NowMs())
+        {
+            var rec = hit.rec;
+            rec.MapId = mapId;
+            rec.X = x;
+            rec.Z = z;
+            _recent[playerId] = (rec, NowMs() + RecentTtlMs);
+        }
+
+        _data.Enqueue(DataChange.ForPosition(playerId, mapId, x, z));
     }
 }

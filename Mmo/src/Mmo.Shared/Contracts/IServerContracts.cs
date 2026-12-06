@@ -61,7 +61,7 @@ public interface IAuthService
     AuthResult Authenticate(string token);
 }
 
-/// <summary>玩家长期数据服务（M1 用内存 + 文件；M3 换 MySQL）。</summary>
+/// <summary>玩家长期数据服务。</summary>
 public interface IBaseService
 {
     Task<PlayerListResult> GetPlayerListAsync(long accountId);
@@ -70,13 +70,13 @@ public interface IBaseService
     void MarkOffline(long playerId);
 }
 
-/// <summary>场景服务。M1 是同进程直调，M4 换成 RPC 后签名不变。</summary>
+/// <summary>场景服务。进程内直调与 RPC 实现共用同一签名。</summary>
 public interface ISceneService
 {
     Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0);
     void LeaveScene(long playerId, LeaveReason reason);
     void MoveTo(long playerId, float x, float z);
-    // ---- M2：战斗 ----
+    // ---- 战斗 ----
 
     /// <summary>释放技能（结果由场景直接回包，不走返回值）。</summary>
     void Cast(long playerId, int skillId, long targetWorldId);
@@ -91,7 +91,7 @@ public interface ISceneService
     void SetTarget(long playerId, long targetWorldId);
 
     /// <summary>
-    /// 背压反馈（M5-17）：网关告诉场景"这个玩家的下行通道堵了"。
+    /// 背压反馈：网关告诉场景"这个玩家的下行通道堵了"。
     /// <para>level 0 = 正常；1 = 降频（丢弃部分高频状态包）。</para>
     /// </summary>
     void SetCongestion(long playerId, byte level);
@@ -107,7 +107,7 @@ public interface IClientDownlink
     void Broadcast(IReadOnlyList<long> playerIds, uint msgId, IMessage msg);
 }
 /// <summary>
-/// 资产服务（M3）。Gateway 只依赖这个接口，不依赖 Core 实现。
+/// 资产服务。Gateway 只依赖这个接口，不依赖 Core 实现。
 /// </summary>
 public interface IAssetService
 {

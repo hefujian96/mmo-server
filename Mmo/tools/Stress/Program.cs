@@ -16,7 +16,7 @@ using Mmo.Shared.Protocol;
 namespace Mmo.Tools.Stress;
 
 /// <summary>
-/// 分布式压测客户端（M5）。
+/// 分布式压测客户端。
 /// <para>
 /// 用法：<c>Mmo.Stress [httpPort] [count] [seconds] [rampPerSec]</c>
 /// </para>
@@ -35,7 +35,12 @@ internal static class Program
 
     private static long _connOk, _connFail, _loginFail;
     private static long _recvFrames, _sendFrames, _errors;
-    private static long _peakOnline;
+
+    /// <summary>至少看到过一只怪的客户端数（验证"两边都能看见怪"）。</summary>
+    private static long _monsterClients;
+
+    /// <summary>收到的怪物状态包总数（场景 5Hz 推送，最直接的"推送到达"证据）。</summary>
+    private static long _monsterStateFrames;
 
     private static async Task<int> Main(string[] args)
     {
@@ -56,8 +61,22 @@ internal static class Program
         int rampPerSec = args.Length > 3 ? int.Parse(args[3]) : 50;
         string prefix = args.Length > 4 ? args[4] : "s";   // 多压测进程时避免重名
 
+        // 第 6 个参数（可选）：host:port，强制所有客户端连这一台网关，
+        // 用于双网关验证——不传则照旧由 /enter 按 Redis 负载分配。
+        string gwHost = null;
+        int gwPort = 0;
+        if (args.Length > 5 && !string.IsNullOrWhiteSpace(args[5]))
+        {
+            var gp = args[5].Split(':');
+            if (gp.Length == 2 && int.TryParse(gp[1], out gwPort) && gwPort > 0) gwHost = gp[0];
+            else Console.WriteLine($"[warn] 网关参数 '{args[5]}' 非法，改为 /enter 自动分配");
+        }
+
         Console.WriteLine("================ Mmo 压测 ================");
         Console.WriteLine($"目标 http://127.0.0.1:{httpPort}  并发={count}  时长={seconds}s  放量={rampPerSec}/s  前缀={prefix}");
+        Console.WriteLine(gwHost != null
+            ? $"网关 强制 {gwHost}:{gwPort}（覆盖 /enter 结果）"
+            : "网关 由 /enter 按 Redis 负载分配");
         Console.WriteLine();
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(seconds + 60));
@@ -81,12 +100,12 @@ internal static class Program
         {
             if (cts.IsCancellationRequested) break;
 
-            clients.Add(new StressClient(i, httpPort, prefix));
+            clients.Add(new StressClient(i, httpPort, prefix, gwHost, gwPort));
 
             if ((i + 1) % rampPerSec == 0)
             {
                 var now = Interlocked.Read(ref _connOk);
-                if (now > Interlocked.Read(ref _peakOnline)) Interlocked.Exchange(ref _peakOnline, now);
+                Interlocked.Increment(ref _connOk);
                 await Task.Delay(1000).ConfigureAwait(false);
             }
         }
@@ -179,6 +198,8 @@ internal static class Program
         Console.WriteLine($"  发包总数        {send}");
         Console.WriteLine($"  收包速率        {recv / Math.Max(1, seconds)} /s");
         Console.WriteLine($"  发包速率        {send / Math.Max(1, seconds)} /s");
+        Console.WriteLine($"  看到怪的客户端  {Interlocked.Read(ref _monsterClients)} / {ok}");
+        Console.WriteLine($"  怪物状态包      {Interlocked.Read(ref _monsterStateFrames)}");
         Console.WriteLine($"  错误            {Interlocked.Read(ref _errors)}");
         Console.WriteLine("==========================================");
 
@@ -186,7 +207,9 @@ internal static class Program
         Console.WriteLine($"SUMMARY conn={ok} connFail={Interlocked.Read(ref _connFail)} " +
                           $"loginFail={Interlocked.Read(ref _loginFail)} err={Interlocked.Read(ref _errors)} " +
                           $"loginP99={Pct(login, 0.99):F0} enterP99={Pct(enter, 0.99):F0} " +
-                          $"recv={recv} send={send}");
+                          $"recv={recv} send={send} " +
+                          $"monsterClients={Interlocked.Read(ref _monsterClients)} " +
+                          $"monsterState={Interlocked.Read(ref _monsterStateFrames)}");
     }
 
     // =================================================================
@@ -201,6 +224,12 @@ internal static class Program
         private readonly int _httpPort;
         private readonly CancellationTokenSource _cts = new(TimeSpan.FromMinutes(5));
 
+        /// <summary>强制连接指定网关（双网关验证用）；为空则用 /enter 返回的地址。</summary>
+        private readonly string _gwHost;
+        private readonly int _gwPort;
+
+        private bool _sawMonster;
+
         private TcpClient _tcp;
         private NetworkStream _stream;
         private int _disposed;
@@ -214,11 +243,13 @@ internal static class Program
 
         private readonly string _prefix;
 
-        public StressClient(int index, int httpPort, string prefix)
+        public StressClient(int index, int httpPort, string prefix, string gwHost, int gwPort)
         {
             _index = index;
             _httpPort = httpPort;
             _prefix = prefix;
+            _gwHost = gwHost;
+            _gwPort = gwPort;
             _rng = new Random(index * 7919 + 13);
             _ = Task.Run(RunAsync);
         }
@@ -249,6 +280,9 @@ internal static class Program
                 using var edoc = JsonDocument.Parse(await enterResp.Content.ReadAsStringAsync().ConfigureAwait(false));
                 string host = edoc.RootElement.GetProperty("host").GetString();
                 int port = edoc.RootElement.GetProperty("port").GetInt32();
+
+                // 双网关验证：忽略 /enter 的分配结果，连到指定那一台
+                if (_gwHost != null) { host = _gwHost; port = _gwPort; }
 
                 // 2) TCP
                 _tcp = new TcpClient();
@@ -400,6 +434,10 @@ internal static class Program
         {
             Interlocked.Increment(ref _recvFrames);
 
+            // 怪物状态包不解析内容，只计数：这是"场景推送真的到了客户端"的最直接证据
+            if (header.MsgId == Msg.ResMonsterState)
+                Interlocked.Increment(ref _monsterStateFrames);
+
             // 压测不解析所有消息，只解析少量必要状态
             if (header.MsgId != Msg.ResEntityEnter
                 && header.MsgId != Msg.ResEnterAOI
@@ -426,13 +464,24 @@ internal static class Program
 
                 case ResEntityEnter m2 when m2.Entity != null && m2.Entity.Kind == 2:
                     lock (_monsters) { if (!_monsters.Contains(m2.Entity.WorldId)) _monsters.Add(m2.Entity.WorldId); }
+                    MarkMonster();
                     break;
 
                 case ResEnterAOI m3:
+                    bool anyMonster = false;
                     foreach (var e in m3.Entities ?? Array.Empty<EntityView>())
-                        if (e.Kind == 2) lock (_monsters) { _monsters.Add(e.WorldId); }
+                        if (e.Kind == 2) lock (_monsters) { _monsters.Add(e.WorldId); anyMonster = true; }
+                    if (anyMonster) MarkMonster();
                     break;
             }
+        }
+
+        /// <summary>第一次看见怪时给全局计数 +1（只在接收循环里调用）。</summary>
+        private void MarkMonster()
+        {
+            if (_sawMonster) return;
+            _sawMonster = true;
+            Interlocked.Increment(ref _monsterClients);
         }
 
         public void Dispose()

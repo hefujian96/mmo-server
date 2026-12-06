@@ -11,7 +11,7 @@ using Mmo.Shared.Protocol;
 namespace Mmo.SelfTest;
 
 /// <summary>
-/// M1 自测：不依赖测试框架（离线环境装不了 xunit），用断言 + 退出码。
+/// 自测：不依赖测试框架，用断言 + 退出码。
 /// 用法：<c>dotnet run --project tests/Mmo.SelfTest</c>
 /// </summary>
 internal static class Program
@@ -285,8 +285,6 @@ internal static class Program
 
     // ---------------------------------------------------------------- 战斗规则
 
-    // ---------------------------------------------------------------- M2 战斗
-
     private static void TestDamagePipeline()
     {
         // 固定随机：第一次 0.9（不暴击），第二次 0.5（命中）
@@ -415,7 +413,7 @@ internal static class Program
         Check("掉落表存在", cfg.Drop(cfg.Monster(3001).DropTableId) != null);
     }
 
-    // ---------------------------------------------------------------- M3 数据
+    // ---------------------------------------------------------------- 数据层
 
     private static void TestBackpack()
     {

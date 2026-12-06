@@ -158,9 +158,7 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
 
     public void GetEquipSummary(long playerId, out int attack, out int defense, out int maxHp)
     {
-        // 背包快照里不带加成汇总，这里用一次 Equip 的返回不合适。
-        // M5 阶段：网关不再关心加成，直接把 0 传回，客户端以服务端推送为准。
-        // （真正需要时再加一个 RpcMethod.EquipSummary）
+        // 背包快照里不带加成汇总；网关不关心加成，直接把 0 传回（真正需要时再加 RpcMethod.EquipSummary）。
         attack = 0;
         defense = 0;
         maxHp = 0;

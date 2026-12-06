@@ -6,9 +6,9 @@ using Mmo.Game.Items;
 namespace Mmo.Server.Data;
 
 /// <summary>
-/// 玩家长期数据的读入口（写入口是 <see cref="DataService"/>）。
+/// 玩家长期数据的**只读**入口（写入口是 <see cref="DataService"/>）。
 /// <para>
-/// 读：直接查库（M3 规模小，够用；M4 再考虑缓存）。
+/// 读：直接查库。
 /// 写：一律走 DataService，分级/批量/背压都在那边。
 /// </para>
 /// </summary>
@@ -91,10 +91,8 @@ FROM player WHERE id=@id LIMIT 1";
             }
         }
 
-        // 装备位：M3 用 player.equippedWeapon 不够，改成"把带 slot 的物品放装备栏"
-        // 简化：存在 item_instance 里的都先进背包，装备信息由 PlayerData.Equip 维护
-        // （M3 的装备持久化见 SaveEquip，用 slot 编码在 strengthen 高 4 位暂存不可靠，
-        //   所以这里加一张 player_equip 表）
+        // 装备位：带 slot 的物品由 PlayerData.Equip 维护，持久化见 SaveEquip / player_equip 表。
+        // item_instance 里的物品都先还原进背包。
         foreach (var it in loaded)
         {
             var def = _items?.Get(it.Tid);
@@ -143,34 +141,5 @@ FROM player WHERE id=@id LIMIT 1";
             list.Add(DataChange.ForItem(p.PlayerId, kv.Value));
 
         return list;
-    }
-
-    /// <summary>装备位持久化（urgent）。</summary>
-    public void SaveEquip(long playerId, IReadOnlyDictionary<EquipSlot, ItemInstance> equip)
-    {
-        using var conn = Open();
-        conn.Open();
-        using var tx = conn.BeginTransaction();
-
-        using (var del = conn.CreateCommand())
-        {
-            del.Transaction = tx;
-            del.CommandText = "DELETE FROM player_equip WHERE playerId=@p";
-            del.Parameters.AddWithValue("@p", playerId);
-            del.ExecuteNonQuery();
-        }
-
-        foreach (var kv in equip)
-        {
-            using var ins = conn.CreateCommand();
-            ins.Transaction = tx;
-            ins.CommandText = "INSERT INTO player_equip (playerId, slot, instanceId) VALUES (@p,@s,@i)";
-            ins.Parameters.AddWithValue("@p", playerId);
-            ins.Parameters.AddWithValue("@s", (byte)kv.Key);
-            ins.Parameters.AddWithValue("@i", kv.Value.Id);
-            ins.ExecuteNonQuery();
-        }
-
-        tx.Commit();
     }
 }

@@ -34,11 +34,12 @@ public sealed class MySqlDataWriter : IDataWriter, IDisposable
             switch (c.Kind)
             {
                 case DataChangeKind.UpsertPlayer:
+                    // level/exp 归 UpdateProgress 管，这里不能覆盖（资产缓存里的进度可能比库旧）
                     cmd.CommandText = @"
 INSERT INTO player (id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ, updatedAt)
 VALUES (@id, @acc, @name, @job, @lv, @exp, @hp, @mhp, @mp, @mmp, @coin, @map, @x, @z, @t)
 ON DUPLICATE KEY UPDATE
-  level=VALUES(level), exp=VALUES(exp), hp=VALUES(hp), maxHp=VALUES(maxHp),
+  hp=VALUES(hp), maxHp=VALUES(maxHp),
   mp=VALUES(mp), maxMp=VALUES(maxMp), ucoin=VALUES(ucoin),
   mapId=VALUES(mapId), posX=VALUES(posX), posZ=VALUES(posZ), updatedAt=VALUES(updatedAt)";
                     cmd.Parameters.AddWithValue("@id", c.Player.PlayerId);
@@ -93,6 +94,45 @@ VALUES (@tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
                     cmd.Parameters.AddWithValue("@rs", Truncate(c.Log.Reason, 64));
                     cmd.Parameters.AddWithValue("@t", c.Log.CreatedAt);
                     break;
+
+                case DataChangeKind.UpdatePosition:
+                    cmd.CommandText = "UPDATE player SET mapId=@map, posX=@x, posZ=@z, updatedAt=@t WHERE id=@id";
+                    cmd.Parameters.AddWithValue("@map", c.MapId);
+                    cmd.Parameters.AddWithValue("@x", c.X);
+                    cmd.Parameters.AddWithValue("@z", c.Z);
+                    cmd.Parameters.AddWithValue("@t", Now());
+                    cmd.Parameters.AddWithValue("@id", c.Key);
+                    break;
+
+                case DataChangeKind.UpdateProgress:
+                    cmd.CommandText = "UPDATE player SET level=@lv, exp=@exp, updatedAt=@t WHERE id=@id";
+                    cmd.Parameters.AddWithValue("@lv", c.Level);
+                    cmd.Parameters.AddWithValue("@exp", c.Exp);
+                    cmd.Parameters.AddWithValue("@t", Now());
+                    cmd.Parameters.AddWithValue("@id", c.Key);
+                    break;
+
+                case DataChangeKind.UpsertEquip:
+                {
+                    // 整份替换：先删后插，和批次共用同一个事务
+                    cmd.CommandText = "DELETE FROM player_equip WHERE playerId=@p";
+                    cmd.Parameters.AddWithValue("@p", c.Key);
+                    cmd.ExecuteNonQuery();
+
+                    int count = c.EquipSlots?.Length ?? 0;
+                    for (int k = 0; k < count; k++)
+                    {
+                        cmd.Parameters.Clear();
+                        cmd.CommandText = "INSERT INTO player_equip (playerId, slot, instanceId) VALUES (@p, @s, @i)";
+                        cmd.Parameters.AddWithValue("@p", c.Key);
+                        cmd.Parameters.AddWithValue("@s", (byte)c.EquipSlots[k]);
+                        cmd.Parameters.AddWithValue("@i", c.EquipInstanceIds[k]);
+                        cmd.ExecuteNonQuery();
+                    }
+
+                    n++;
+                    continue;
+                }
 
                 default:
                     continue;

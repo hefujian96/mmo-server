@@ -3,7 +3,7 @@ using ProtoBuf;
 
 namespace Mmo.Shared.Messages;
 
-// ============================ Fight（M2） ============================
+// ============================ Fight ============================
 
 /// <summary>释放技能。TargetWorldId = 0 表示无需目标（自身/地面）。</summary>
 [ProtoContract]

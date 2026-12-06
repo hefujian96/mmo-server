@@ -3,7 +3,7 @@ using ProtoBuf;
 
 namespace Mmo.Shared.Messages;
 
-// ============================ 场景服务的进程间协议（M5-2） ============================
+// ============================ 场景服务的进程间协议 ============================
 
 /// <summary>进入场景（网关 → 场景）。</summary>
 [ProtoContract]
@@ -22,7 +22,7 @@ public sealed class RpcEnterSceneReq : IMessage
     [ProtoMember(11)] public float Z { get; set; }
 
     /// <summary>
-    /// 网关的回推地址（M5-19）：场景要用它把该玩家的推送发回**这台**网关。
+    /// 网关的回推地址：场景要用它把该玩家的推送发回**这台**网关。
     /// <para>多网关部署时，场景不能按服务名瞎发 —— 玩家的连接只在一台上。</para>
     /// </summary>
     [ProtoMember(12)] public string PushHost { get; set; } = "";
@@ -65,7 +65,7 @@ public sealed class RpcTargetReq : IMessage
     [ProtoMember(1)] public long TargetWorldId { get; set; }
 }
 
-/// <summary>网关 → 场景：该玩家的下行拥塞等级（M5-17，背压反馈）。</summary>
+/// <summary>网关 → 场景：该玩家的下行拥塞等级。</summary>
 [ProtoContract]
 public sealed class RpcCongestionReq : IMessage
 {

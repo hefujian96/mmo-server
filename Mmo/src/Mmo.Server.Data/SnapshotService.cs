@@ -9,7 +9,7 @@ using Mmo.Game.Items;
 namespace Mmo.Server.Data;
 
 /// <summary>
-/// 全量快照（M3）。
+/// 全量快照。
 /// <para>
 /// 每 10 分钟把在线玩家的 PlayerData 序列化进 <c>player_snapshot</c>。
 /// 回档 = 最近快照 + 重放 item_log，所以快照不需要很频繁。

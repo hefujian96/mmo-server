@@ -10,6 +10,30 @@ using Mmo.Shared.Redis;
 namespace Mmo.Shared.Rpc;
 
 /// <summary>
+/// RPC 客户端耗时分段诊断（手工排查用，常驻成本只有几个 Interlocked）。
+/// <para>connect=建连 build=序列化 send=写 socket wait=等响应</para>
+/// </summary>
+public static class RpcDiag
+{
+    public static long ConnectTicks, BuildTicks, SendTicks, WaitTicks, Calls, PayloadBytes;
+    public static long MaxWaitTicks;
+
+    private static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    public static string Snapshot()
+    {
+        long n = Interlocked.Read(ref Calls);
+        if (n <= 0) return "rpcDiag=n/a";
+        return $"rpcDiag[calls={n} connectMs={Ms(Interlocked.Read(ref ConnectTicks)) / n:F1} " +
+               $"buildMs={Ms(Interlocked.Read(ref BuildTicks)) / n:F1} " +
+               $"sendMs={Ms(Interlocked.Read(ref SendTicks)) / n:F1} " +
+               $"waitMs={Ms(Interlocked.Read(ref WaitTicks)) / n:F1} " +
+               $"waitMaxMs={Ms(Interlocked.Read(ref MaxWaitTicks)):F1} " +
+               $"avgKB={Interlocked.Read(ref PayloadBytes) / n / 1024}]";
+    }
+}
+
+/// <summary>
 /// RPC 客户端：一条到目标服务的长连接 + 请求响应关联。
 /// <para>
 /// 语义（对应设计 §2.1）：
@@ -42,11 +66,15 @@ public sealed class RpcClient : IDisposable
     private readonly string _hostOverride;
     private readonly int _portOverride;
 
+    /// <summary>只给推送通道记账，避免 base/scene 等其它 RPC 把诊断数据搅浑。</summary>
+    private readonly bool _diagEnabled;
+
     private RpcClient(string service, string host = null, int port = 0)
     {
         _service = service;
         _hostOverride = host;
         _portOverride = port;
+        _diagEnabled = service == "gatewayrpc";
         _codec = new ProtobufNetCodec(_registry);
         _registry.Add(Msg.RpcEnvelopeId, typeof(RpcEnvelope));
     }
@@ -56,7 +84,7 @@ public sealed class RpcClient : IDisposable
         => _pool.GetOrAdd(service, s => new RpcClient(s));
 
     /// <summary>
-    /// 按**具体地址**拿客户端（M5-19）。
+    /// 按**具体地址**拿客户端。
     /// <para>
     /// 用于服务有多个实例、且必须发给指定那一台的场景 ——
     /// 例如场景要把推送发回"玩家所在的那台网关"，而不是负载最低的那台。
@@ -103,9 +131,12 @@ public sealed class RpcClient : IDisposable
 
     private async Task<RpcEnvelope> CallOnceAsync(RpcMethod method, IMessage req, int timeoutMs, string opId, string traceId)
     {
+        long tA = System.Diagnostics.Stopwatch.GetTimestamp();
+
         if (!await EnsureConnectedAsync(timeoutMs).ConfigureAwait(false))
             return new RpcEnvelope { Code = 502, Error = "connect failed" };
 
+        long tB = System.Diagnostics.Stopwatch.GetTimestamp();
         long id = Interlocked.Increment(ref _reqId);
 
         var tcs = new TaskCompletionSource<RpcEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -121,6 +152,8 @@ public sealed class RpcClient : IDisposable
             TraceId = traceId ?? "",
         };
 
+        long tC = System.Diagnostics.Stopwatch.GetTimestamp();
+
         try
         {
             await SendAsync(env).ConfigureAwait(false);
@@ -132,11 +165,29 @@ public sealed class RpcClient : IDisposable
             return new RpcEnvelope { Code = 502, Error = ex.Message };
         }
 
+        long tD = System.Diagnostics.Stopwatch.GetTimestamp();
+
         // 超时
         using var cts = new CancellationTokenSource(timeoutMs);
         var timeoutTask = Task.Delay(Timeout.Infinite, cts.Token);
 
         var done = await Task.WhenAny(tcs.Task, timeoutTask).ConfigureAwait(false);
+        long tE = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // 诊断累计（每次调用一次）
+        if (_diagEnabled)
+        {
+            Interlocked.Increment(ref RpcDiag.Calls);
+            Interlocked.Add(ref RpcDiag.ConnectTicks, tB - tA);
+            Interlocked.Add(ref RpcDiag.BuildTicks, tC - tB);
+            Interlocked.Add(ref RpcDiag.SendTicks, tD - tC);
+            Interlocked.Add(ref RpcDiag.WaitTicks, tE - tD);
+            Interlocked.Add(ref RpcDiag.PayloadBytes, env.Payload?.Length ?? 0);
+            long waitTicks = tE - tD;
+            if (waitTicks > Interlocked.Read(ref RpcDiag.MaxWaitTicks))
+                Interlocked.Exchange(ref RpcDiag.MaxWaitTicks, waitTicks);
+        }
+
         if (done == tcs.Task)
         {
             cts.Cancel();

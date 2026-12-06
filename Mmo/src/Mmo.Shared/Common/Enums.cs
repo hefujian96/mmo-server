@@ -28,20 +28,20 @@ public static class ErrorCode
     public const int SceneNotFound = 3002;
         public const int MoveRejected = 3003;
 
-    // ---- M2 战斗 ----
+    // ---- 战斗 ----
     public const int OnCooldown = 4001;
     public const int NotEnoughMp = 4002;
     public const int OutOfRange = 4003;
     public const int NoPermission = 4004;
     public const int TargetDead = 4005;
 
-    // ---- M3 物品 ----
+    // ---- 物品 ----
     public const int BagFull = 5001;
     public const int ItemNotFound = 5002;
     public const int NotEnoughItem = 5003;
     public const int CannotEquip = 5004;
 
-    // ---- M4 社交/交易 ----
+    // ---- 社交/交易 ----
     public const int AlreadyInGuild = 6001;
     public const int GuildNotFound = 6002;
     public const int GuildFull = 6003;

@@ -10,12 +10,12 @@ namespace Mmo.Server.Core.Base;
 /// <summary>
 /// MySQL 版玩家数据仓库。
 /// <para>
-/// **M5-11 起核心路径全异步**：所有查询用 <c>*Async</c> ADO 调用，
-/// 同步方法退化为 <c>GetAwaiter().GetResult()</c> 的包装，只为兼容旧调用点。
+/// **核心路径全异步**：所有查询用 <c>*Async</c> ADO 调用，
+/// 同步方法退化为 <c>GetAwaiter().GetResult()</c> 的包装，供同步调用点使用。
 /// </para>
 /// <para>
 /// 为什么重要：同步查库会**阻塞线程池线程**。高并发登录时线程池被吃光，
-/// 连 accept 的续体都排不上队 → 端口 backlog 溢出 → 内核回 RST（就是那个 1023 天花板）。
+/// 连 accept 的续体都排不上队 → 端口 backlog 溢出 → 内核回 RST。
 /// </para>
 /// </summary>
 public sealed class MySqlPlayerStore : IPlayerStore
@@ -243,59 +243,6 @@ VALUES (@a, '', 1, 1, 0, 100, 100, 50, 50, 0, 1, 0, 0, @t)";
         UpdatedAt = r.GetInt64(15),
     };
 
-    // ---------------------------------------------------------------- 写
-
-    public async Task UpdatePositionAsync(long playerId, int mapId, float x, float z)
-    {
-        await using var conn = await OpenAsync().ConfigureAwait(false);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE player SET mapId=@m, posX=@x, posZ=@z, updatedAt=@t WHERE id=@id";
-        cmd.Parameters.AddWithValue("@m", mapId);
-        cmd.Parameters.AddWithValue("@x", x);
-        cmd.Parameters.AddWithValue("@z", z);
-        cmd.Parameters.AddWithValue("@t", Now());
-        cmd.Parameters.AddWithValue("@id", playerId);
-        await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
-    }
-
-    public void UpdatePosition(long playerId, int mapId, float x, float z)
-        => UpdatePositionAsync(playerId, mapId, x, z).GetAwaiter().GetResult();
-
-    public async Task UpdateProgressAsync(long playerId, int level, long exp)
-    {
-        await using var conn = await OpenAsync().ConfigureAwait(false);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE player SET level=@l, exp=@e, updatedAt=@t WHERE id=@id";
-        cmd.Parameters.AddWithValue("@l", level);
-        cmd.Parameters.AddWithValue("@e", exp);
-        cmd.Parameters.AddWithValue("@t", Now());
-        cmd.Parameters.AddWithValue("@id", playerId);
-        await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
-    }
-
-    public void UpdateProgress(long playerId, int level, long exp)
-        => UpdateProgressAsync(playerId, level, exp).GetAwaiter().GetResult();
-
-    public async Task<bool> AddItemAsync(long playerId, int tid, int num)
-    {
-        if (tid <= 0 || num <= 0) return false;
-
-        await using var conn = await OpenAsync().ConfigureAwait(false);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"
-INSERT INTO item_instance (id, ownerId, tid, num, strengthen, bound, affixes, updatedAt)
-VALUES (@id, @owner, @tid, @num, 0, 0, NULL, @t)";
-        cmd.Parameters.AddWithValue("@id", ItemIdGen.Next());
-        cmd.Parameters.AddWithValue("@owner", playerId);
-        cmd.Parameters.AddWithValue("@tid", tid);
-        cmd.Parameters.AddWithValue("@num", num);
-        cmd.Parameters.AddWithValue("@t", Now());
-        return await cmd.ExecuteNonQueryAsync().ConfigureAwait(false) > 0;
-    }
-
-    public bool AddItem(long playerId, int tid, int num)
-        => AddItemAsync(playerId, tid, num).GetAwaiter().GetResult();
-
     // ---------------------------------------------------------------- 统计
 
     public int PlayerCount => Count("player");
@@ -313,9 +260,6 @@ VALUES (@id, @owner, @tid, @num, 0, 0, NULL, @t)";
         }
         catch { return -1; }
     }
-
-    /// <summary>M5-11 起数据走 DataService 直写，这里没有待落盘数据。</summary>
-    public void Flush() { }
 
     public void Dispose() { }
 }

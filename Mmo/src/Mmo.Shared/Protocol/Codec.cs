@@ -31,7 +31,7 @@ public sealed class MessageRegistry
 
     public int Count => _byId.Count;
 
-    /// <summary>注册 M1 的全部消息。</summary>
+    /// <summary>注册全部消息。</summary>
     public static MessageRegistry CreateDefault()
     {
         var r = new MessageRegistry();
@@ -60,7 +60,7 @@ public sealed class MessageRegistry
         r.Add(Msg.ResEntityEnter, typeof(ResEntityEnter));
         r.Add(Msg.ResEntityLeave, typeof(ResEntityLeave));
 
-        // ---- M2 战斗 ----
+        // ---- 战斗 ----
         r.Add(Msg.ResExpGain, typeof(ResExpGain));
         r.Add(Msg.ReqAttack, typeof(ReqAttack));
         r.Add(Msg.ReqPickup, typeof(ReqPickup));
@@ -78,7 +78,7 @@ public sealed class MessageRegistry
         r.Add(Msg.ResDeath, typeof(ResDeath));
         r.Add(Msg.ResRevive, typeof(ResRevive));
 
-        // ---- M3 物品 ----
+        // ---- 物品 ----
         r.Add(Msg.ReqPullBackpack, typeof(ReqPullBackpack));
         r.Add(Msg.ResBackpack, typeof(ResBackpack));
         r.Add(Msg.ReqEquip, typeof(ReqEquip));
@@ -89,7 +89,7 @@ public sealed class MessageRegistry
         r.Add(Msg.ResDestroyItem, typeof(ResDestroyItem));
         r.Add(Msg.ResItemChanged, typeof(ResItemChanged));
 
-        // ---- M4 全局 ----
+        // ---- 全局 ----
         r.Add(Msg.ReqChatSend, typeof(ReqChatSend));
         r.Add(Msg.ResChatSend, typeof(ResChat));
         r.Add(Msg.ReqChatHistory, typeof(ReqChatHistory));

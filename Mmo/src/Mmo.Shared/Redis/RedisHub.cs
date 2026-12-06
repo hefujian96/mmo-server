@@ -9,8 +9,11 @@ namespace Mmo.Shared.Redis;
 /// <summary>
 /// Redis 连接单例。
 /// <para>
-/// **降级原则**：Redis 挂了不能把业务带崩——所有调用方都要先看 <see cref="IsAvailable"/>，
-/// 不可用时退回本地实现（静态服务表 / 内存锁 / 内存排行）。
+/// **启动自检**：各进程启动时调用 <see cref="RequireAvailable"/>，Redis 不可用直接终止进程。
+/// </para>
+/// <para>
+/// **运行期降级**：连接断开后 <see cref="IsAvailable"/> 变 false，业务退回本地实现
+/// （静态服务表 / 内存锁 / 内存排行）——这是运行期容错，不是启动兜底。
 /// </para>
 /// </summary>
 public static class RedisBus
@@ -75,11 +78,24 @@ public static class RedisBus
             catch (Exception ex)
             {
                 _available = false;
-                Console.WriteLine($"[redis] 连接失败，降级到本地实现：{ex.Message}");
+                Console.WriteLine($"[redis] 连接失败：{ex.Message}");
             }
 
             return _available;
         }
+    }
+
+    /// <summary>
+    /// 启动自检：Redis 必须可用，否则打印原因并以退出码 1 终止进程。
+    /// <para>服务发现 / 分布式锁 / 排行都依赖 Redis，本项目不做文件或内存持久化兜底。</para>
+    /// </summary>
+    public static void RequireAvailable(string role)
+    {
+        if (Init()) return;
+
+        string cs = Environment.GetEnvironmentVariable("MMO_REDIS") ?? DefaultConnection;
+        Console.Error.WriteLine($"[redis] 不可用（{cs}）——{role} 拒绝启动：本项目要求 Redis 必须可用");
+        Environment.Exit(1);
     }
 
     public static void Shutdown()
@@ -92,7 +108,7 @@ public static class RedisBus
 }
 
 /// <summary>
-/// 分布式锁（M4 §2.7）。
+/// 分布式锁。
 /// <para>
 /// <c>SET key token NX PX ttl</c> 加锁；释放用 Lua 比对 token 再删，
 /// 避免"锁超时后被别人拿到，自己却把别人的锁删了"。
@@ -154,7 +170,7 @@ end";
 }
 
 /// <summary>
-/// 基于 Redis 的服务发现（M4 §2.2）。
+/// 基于 Redis 的服务发现。
 /// <para>
 /// <c>mmo:svc:{service}</c> 是一个 Hash：field = 实例 id，value = <c>host|port|load</c>。
 /// 每个进程启动时写入并每 5 秒续期（EXPIRE 15s），进程挂掉后 15 秒自动消失。
@@ -284,7 +300,7 @@ public sealed class RedisServiceRegistry : IDisposable
     }
 }
 /// <summary>
-/// 排行榜写入器（M4 §2.5）。
+/// 排行榜写入器。
 /// <para>
 /// **由 Base 进程调用**——它拥有玩家数据（名字/等级/金币），
 /// 写完 ZSET 后 Center 的 RankTop 直接读 Redis，多实例天然一致。

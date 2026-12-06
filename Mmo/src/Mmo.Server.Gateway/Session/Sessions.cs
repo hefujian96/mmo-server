@@ -39,14 +39,13 @@ public sealed class TokenBucket
 }
 
 /// <summary>
-/// 会话邮箱 + 串行执行标志（M5-15）。
+/// 会话邮箱 + 串行执行标志。
 /// <para>
-/// 解决的问题：以前每个异步 handler 各自 <c>Task.Run</c>，同一会话的两条消息
-/// 可能并发、乱序执行（例如 SelectPlayer 还没改完状态，EnterScene 就跑起来了，
-/// 结果 EnterScene 看到旧状态返回 InvalidState）。
+/// 同一会话的消息必须入队、由一个消费者按到达顺序逐条 await：
+/// 鉴权 → 选角 → 进图这条链有隐含顺序依赖，并发执行会读到旧状态
+/// （例如 SelectPlayer 还没写完状态，EnterScene 就返回 InvalidState）。
 /// </para>
 /// <para>
-/// 现在所有消息先入队，由**一个**消费者按到达顺序逐条 await 处理。
 /// 空闲时没有消费者任务，所以不会多出"每会话一个长驻 Task"。
 /// </para>
 /// </summary>
@@ -80,7 +79,7 @@ public sealed class SessionMailbox
     public void EndDrain() => System.Threading.Volatile.Write(ref _draining, 0);
 }
 
-/// <summary>网关会话。M1 只挂一条连接。</summary>
+/// <summary>网关会话。一条连接对应一个会话。</summary>
 public sealed class Session
 {
     private static long _nextId;
@@ -91,7 +90,7 @@ public sealed class Session
     public long PlayerId;
     public Net.TcpConnection Conn;
 
-    /// <summary>消息串行邮箱（M5-15）。</summary>
+    /// <summary>消息串行邮箱。</summary>
     public readonly SessionMailbox Mailbox = new();
 
     public SessionState State = SessionState.Connected;
@@ -102,7 +101,7 @@ public sealed class Session
 
     public long LastRecvMs;
 
-    /// <summary>上次统计时看到的丢弃帧数（背压判据，M5-17）。</summary>
+    /// <summary>上次统计时看到的丢弃帧数（背压判据）。</summary>
     public long LastDroppedFrames;
 
     /// <summary>当前拥塞等级：0 正常，1 降频。只在变化时通知场景。</summary>

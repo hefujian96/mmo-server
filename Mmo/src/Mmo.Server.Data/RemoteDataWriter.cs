@@ -6,7 +6,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Data;
 
 /// <summary>
-/// 远程写库（M5-7）：把一批变更通过 RPC 发给 Data 进程。
+/// 远程写库：把一批变更通过 RPC 发给 Data 进程。
 /// <para>
 /// Base 不再直连 MySQL 写库——它只负责"攒批 + 背压"，
 /// 真正的 SQL 执行在 Data 进程里。

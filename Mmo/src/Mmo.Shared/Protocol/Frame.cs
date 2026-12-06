@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 
 namespace Mmo.Shared.Protocol;
 
-/// <summary>帧通道。M1 只有 Reliable，字段保留以便后续拆双通道。</summary>
+/// <summary>帧通道。目前只有 Reliable，字段保留以便后续拆双通道。</summary>
 public enum Channel : byte
 {
     Reliable = 0,

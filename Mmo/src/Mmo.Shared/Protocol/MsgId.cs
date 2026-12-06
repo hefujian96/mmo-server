@@ -66,7 +66,7 @@ public static class SceneCmd
     public const ushort ResEntityLeave = 110;
     public const ushort ResEntitySync = 112;
 
-    // ---- M2 ----
+    // ---- 战斗 ----
     public const ushort ReqAttack = 120;        // 普攻（无读条）
     public const ushort ReqPickup = 122;
     public const ushort ResPickup = 123;
@@ -74,7 +74,7 @@ public static class SceneCmd
     public const ushort ResDropSpawn = 126;     // 掉落物出现
 }
 
-/// <summary>M4 全局服务命令号。</summary>
+/// <summary>全局服务命令号。</summary>
 public static class GlobalCmd
 {
     // Chat
@@ -123,7 +123,7 @@ public static class GlobalCmd
     public const ushort ResRankTop = 101;
 }
 
-/// <summary>Item 模块命令号（M3）。</summary>
+/// <summary>Item 模块命令号。</summary>
 public static class ItemCmd
 {
     public const ushort ReqPullBackpack = 100;
@@ -137,7 +137,7 @@ public static class ItemCmd
     public const ushort ResItemChanged = 110;
 }
 
-/// <summary>Fight 模块命令号（M2）。</summary>
+/// <summary>Fight 模块命令号。</summary>
 public static class FightCmd
 {
     public const ushort ReqCast = 100;
@@ -199,7 +199,7 @@ public static class Msg
     public static readonly uint ResMonsterState = MsgId.Make(Module.Scene, SceneCmd.ResMonsterState);
     public static readonly uint ResDropSpawn = MsgId.Make(Module.Scene, SceneCmd.ResDropSpawn);
 
-    // ---- M4 ----
+    // ---- 全局 ----
     public static readonly uint ReqChatSend = MsgId.Make(Module.Chat, GlobalCmd.ReqChatSend);
     public static readonly uint ResChatSend = MsgId.Make(Module.Chat, GlobalCmd.ResChatSend);
     public static readonly uint ReqChatHistory = MsgId.Make(Module.Chat, GlobalCmd.ReqChatHistory);

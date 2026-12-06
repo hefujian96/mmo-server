@@ -3,6 +3,5 @@
   "httpPort": 8080,
   "looperCount": 2,
   "targetFps": 20,
-  "mySql": "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=50;ConnectionTimeout=5;",
-  "dataFile": ""
+  "mySql": "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=50;ConnectionTimeout=5;"
 }

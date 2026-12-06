@@ -57,7 +57,7 @@ internal static class Program
         public long Heartbeat;
         public long Errors;
 
-        // M2
+        // 战斗
         public long CastOk;
         public long CastFail;
         public long DamageDealt;
@@ -447,7 +447,7 @@ internal static class Program
                 _selfMp = m.Mp; _selfMaxMp = m.MaxMp;
                 break;
 
-            // ---------------- M2 ----------------
+            // ---------------- 战斗 ----------------
 
             case ResMonsterState m:
             {

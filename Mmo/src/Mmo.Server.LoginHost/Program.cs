@@ -11,7 +11,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.LoginHost;
 
 /// <summary>
-/// 登录进程（M5-18）：**只做 HTTP 登录 / 发 token / 分配网关**。
+/// 登录进程：**只做 HTTP 登录 / 发 token / 分配网关**。
 /// <para>
 /// 从网关进程里拆出来的理由：
 /// ① 它独占一个 MySQL 连接池（50 个），而网关本身不需要数据库；
@@ -63,11 +63,23 @@ internal static class Program
         Log.Info("================ Login 启动（HTTP 登录）================");
         Log.Info($"[login] 兜底网关 {_fallbackHost}:{_fallbackPort}");
 
-        using var store = StoreFactory.Create(cs, null);
+        // 只允许 MySQL：连不上直接失败退出，不做文件兜底
+        IPlayerStore store;
+        try
+        {
+            store = StoreFactory.Create(cs);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[login] 存储初始化失败，拒绝启动：{ex.Message}");
+            return 1;
+        }
+
+        using var _store = store;
         var tokens = new TokenService(Secret);
 
-        // 服务发现：读网关实例的实时负载
-        RedisBus.Init();
+        // 服务发现：启动自检，Redis 必须可用
+        RedisBus.RequireAvailable("login");
 
         _http = new LoginHttpServer(store, tokens, port, PickGateway);
         _http.Start();

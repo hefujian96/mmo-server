@@ -75,7 +75,7 @@ public enum RpcMethod : int
     MailClaim = 503,
     MailSend = 504,
 
-    // ---- Base（M5 拆进程）----
+    // ---- Base----
     PlayerList = 1001,
     SelectPlayer = 1002,
     GetSpatial = 1003,
@@ -92,7 +92,7 @@ public enum RpcMethod : int
     /// <summary>托管：从背包原子扣走一件物品，返回 tid/num（拍卖上架用）。</summary>
     EscrowItem = 1013,
 
-    // ---- Scene（M5-2 拆进程）----
+    // ---- Scene----
     EnterScene = 2001,
     LeaveScene = 2002,
     MoveTo = 2003,
@@ -116,7 +116,7 @@ public enum RpcMethod : int
 }
 
 /// <summary>
-/// 服务注册表。M4 用进程内字典；换成 Redis 只需替换实现（TTL + 心跳）。
+/// 进程内服务注册表：静态 services.json 载入后的落点。
 /// </summary>
 public sealed class ServiceRegistry
 {
@@ -151,13 +151,13 @@ public sealed class RpcServer : IDisposable
     private readonly Dictionary<int, Func<RpcEnvelope, RpcEnvelope>> _handlers = new();
 
     /// <summary>
-    /// 异步处理器（M5-11）。用于内部有 async/await 的方法——
+    /// 异步处理器。用于内部有 async/await 的方法——
     /// 同步处理器里 <c>.GetAwaiter().GetResult()</c> 会阻塞线程池线程，
     /// 高并发下把池吃光就会导致 accept 停滞。
     /// </summary>
     private readonly Dictionary<int, Func<RpcEnvelope, Task<RpcEnvelope>>> _asyncHandlers = new();
 
-    /// <summary>幂等缓存的锁（M5-11：handler 已并发执行，Dictionary 必须同步）。</summary>
+    /// <summary>幂等缓存的锁。</summary>
     private readonly object _opLock = new();
     private readonly ConcurrentDictionary<string, RpcEnvelope> _opCache = new();
     private readonly Queue<string> _opOrder = new();
@@ -166,8 +166,22 @@ public sealed class RpcServer : IDisposable
     private CancellationTokenSource _cts;
     private RedisServiceRegistry _discovery;
 
+    /// <summary>诊断：从"收到请求"到"handler 真正开始执行"的排队耗时。</summary>
+    private long _queueTicks;
+    private long _dispatchCount;
+
+    public double AvgQueueMs
+    {
+        get
+        {
+            long n = Interlocked.Read(ref _dispatchCount);
+            return n <= 0 ? 0 : Interlocked.Read(ref _queueTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / n;
+        }
+    }
+
     public string Name => _service;
     public int Port => _port;
+    public int MethodCount => _handlers.Count + _asyncHandlers.Count;
 
     public RpcServer(string service, int port)
     {
@@ -195,8 +209,8 @@ public sealed class RpcServer : IDisposable
 
         ServiceRegistry.Register(_service, "127.0.0.1", _port);
 
-        // 注册到 Redis（服务发现）。Redis 不可用时自动只保留静态配置。
-        RedisBus.Init();
+        // 启动自检：Redis 必须可用，否则拒绝启动（服务发现依赖它）
+        RedisBus.RequireAvailable(_service);
         _discovery = new RedisServiceRegistry(_service, "127.0.0.1", _port);
         _discovery.Start();
 
@@ -246,10 +260,8 @@ public sealed class RpcServer : IDisposable
 
                         if (req == null) continue;
 
-                        // M5-11：**读与处理解耦**。
-                        // 以前这里 await 处理完才读下一个请求，导致同一条连接上的
-                        // 请求完全串行——1200 并发登录时队列排到几秒，客户端超时。
-                        // 现在读到就派发，响应按 RequestId 回给客户端（顺序无关）。
+                        // **读与处理解耦**：读到就派发，响应按 RequestId 回给客户端（顺序无关）。
+                        // 处理完再读下一个请求会让同一条连接上的请求完全串行。
                         Dispatch(socket, req, ct);
                     }
 
@@ -271,8 +283,12 @@ public sealed class RpcServer : IDisposable
 
     private void Dispatch(Socket socket, RpcEnvelope req, CancellationToken ct)
     {
+        long queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         _ = Task.Run(async () =>
         {
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            Interlocked.Increment(ref _dispatchCount);
+            Interlocked.Add(ref _queueTicks, startedAt - queuedAt);
             try
             {
                 var resp = await HandleAsync(req).ConfigureAwait(false);

@@ -11,7 +11,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Global;
 
 /// <summary>
-/// Trade 服务（M4/M5）：**拍卖行 + 邮件**。
+/// Trade 服务：**拍卖行 + 邮件**。
 /// <para>
 /// 独立进程，RPC 服务名 <c>trade</c>。
 /// </para>

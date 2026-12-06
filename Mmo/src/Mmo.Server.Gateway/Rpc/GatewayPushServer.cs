@@ -7,7 +7,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Gateway.Rpc;
 
 /// <summary>
-/// 网关的 **RPC 服务端**（M5-2）：只做一件事——接收场景推来的批量数据包，写回客户端连接。
+/// 网关的 **RPC 服务端**：只做一件事——接收场景推来的批量数据包，写回客户端连接。
 /// <para>
 /// 为什么单独开一个端口而不是复用 7001：
 /// 7001 是**客户端协议**（16 字节帧头 + 游戏消息），
@@ -23,6 +23,13 @@ public sealed class GatewayPushServer : IDisposable
     private long _items;
     private long _missed;
 
+    // 诊断：拆开"反序列化"和"逐条投递"的耗时
+    private long _deserTicks;
+    private long _deliverTicks;
+    private long _deliverMaxTicks;
+    private long _bytes;
+    private long _maxBytes;
+
     public GatewayPushServer(int port, Action<long, uint, byte[]> deliver)
     {
         _deliver = deliver;
@@ -32,17 +39,38 @@ public sealed class GatewayPushServer : IDisposable
 
     public void Start() => _server.Start();
 
-    public string Stats => $"batches={_batches} items={_items} missed={_missed}";
+    public string Stats
+    {
+        get
+        {
+            double f = System.Diagnostics.Stopwatch.Frequency / 1000.0;
+            long b = Interlocked.Read(ref _batches);
+            double deser = b <= 0 ? 0 : Interlocked.Read(ref _deserTicks) / f / b;
+            double deliver = b <= 0 ? 0 : Interlocked.Read(ref _deliverTicks) / f / b;
+            double max = Interlocked.Read(ref _deliverMaxTicks) / f;
+            long bytes = Interlocked.Read(ref _bytes);
+            return $"batches={b} items={_items} missed={_missed} " +
+                   $"deserAvgMs={deser:F2} deliverAvgMs={deliver:F2} deliverMaxMs={max:F1} " +
+                   $"avgBytes={(b <= 0 ? 0 : bytes / b)} maxBytes={Interlocked.Read(ref _maxBytes)} " +
+                   $"queueAvgMs={_server.AvgQueueMs:F1}";
+        }
+    }
 
     private RpcEnvelope HandlePush(RpcEnvelope env)
     {
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var batch = RpcCodec.Deserialize<GatewayPushBatch>(env.Payload);
+        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
         var items = batch?.Items;
 
         if (items == null || items.Length == 0) return new RpcEnvelope { Code = 0 };
 
-        _batches++;
+        Interlocked.Increment(ref _batches);
         _items += items.Length;
+
+        int payloadBytes = env.Payload?.Length ?? 0;
+        Interlocked.Add(ref _bytes, payloadBytes);
+        if (payloadBytes > Interlocked.Read(ref _maxBytes)) Interlocked.Exchange(ref _maxBytes, payloadBytes);
 
         for (int i = 0; i < items.Length; i++)
         {
@@ -54,6 +82,11 @@ public sealed class GatewayPushServer : IDisposable
                 Log.Debug($"[gateway-push] 投递失败 pid={it.PlayerId} msg=0x{it.MsgId:X8}: {ex.Message}");
             }
         }
+
+        long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+        Interlocked.Add(ref _deserTicks, t1 - t0);
+        Interlocked.Add(ref _deliverTicks, t2 - t1);
+        if (t2 - t1 > Interlocked.Read(ref _deliverMaxTicks)) Interlocked.Exchange(ref _deliverMaxTicks, t2 - t1);
 
         return new RpcEnvelope { Code = 0 };
     }

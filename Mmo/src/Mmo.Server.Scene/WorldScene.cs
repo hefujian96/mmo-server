@@ -20,7 +20,7 @@ public static class SceneMsgKind
     public const int PlayerLeave = 2;
     public const int PlayerMove = 3;
 
-    // ---- M2 ----
+    // ---- 战斗 ----
     public const int CastSkill = 4;
     public const int MeleeAttack = 5;
     public const int Pickup = 6;
@@ -64,7 +64,7 @@ public sealed partial class WorldScene : SceneActor
     private readonly AoiGrid _grid = new();
     private readonly Dictionary<long, PlayerEntity> _players = new();
 
-    /// <summary>worldId → node，O(1) 查找（M1 里是线性扫，已修）。</summary>
+    /// <summary>worldId → node，O(1) 查找。</summary>
     private readonly Dictionary<long, AoiNode> _nodeIndex = new();
 
     private readonly List<AoiNode> _nodeBuf = new();
@@ -128,7 +128,7 @@ public sealed partial class WorldScene : SceneActor
                 break;
             }
 
-            // ---- M2 ----
+            // ---- 战斗 ----
             case SceneMsgKind.CastSkill:
             {
                 var payload = (CastPayload)msg.Payload;
@@ -319,7 +319,7 @@ public sealed partial class WorldScene : SceneActor
             if (p.Moving) anyMoved = true;
         }
 
-        // 3) 战斗/怪物/掉落（M2）
+        // 3) 战斗/怪物/掉落
         CombatTick(nowMs, ref anyMoved);
 
         // 4) 位置广播（10Hz）

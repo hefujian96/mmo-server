@@ -8,7 +8,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.ChatHost;
 
 /// <summary>
-/// Chat 进程（M5-3）：**频道 + 历史**。
+/// Chat 进程：**频道 + 历史**。
 /// <para>
 /// 纯内存（消息不落库），进程重启即丢——这是有意的：
 /// 聊天是"即时消费"的数据，不需要持久化和回档。

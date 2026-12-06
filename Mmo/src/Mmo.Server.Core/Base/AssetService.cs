@@ -12,7 +12,7 @@ using Mmo.Shared.Messages;
 namespace Mmo.Server.Core.Base;
 
 /// <summary>
-/// 资产服务（M3）：背包 / 装备 / 金币。
+/// 资产服务：背包 / 装备 / 金币。
 /// <para>
 /// **所有资产变更都经过这里**，这样：
 /// ① 每个变更都能记流水（可追溯）
@@ -20,9 +20,7 @@ namespace Mmo.Server.Core.Base;
 /// ③ 写库统一走 DataService（分级 + 批量）
 /// </para>
 /// <para>
-/// **锁粒度（M5-6 优化）**：早期用一个全局锁保护整个缓存字典，
-/// 导致"一个玩家查背包会阻塞其他所有玩家"，300 并发时登录失败率 7.7%。
-/// 现在改成：
+/// **锁粒度**：
 /// ① 缓存用 ConcurrentDictionary（查表无锁）
 /// ② 每个玩家一把锁（同一个玩家串行，不同玩家并行）
 /// ③ **绝不在锁内做 DB IO**（加载时用双检锁，只有首次加载才进锁）
@@ -188,7 +186,7 @@ public sealed class AssetService : IAssetService, IDisposable
             if (!p.TryEquip(instanceId, _items, out int err)) return err;
 
             p.ApplyEquipStats(_items);
-            _repo.SaveEquip(playerId, p.Equip);
+            _data.WriteUrgent(DataChange.ForEquip(playerId, p.Equip));
 
             foreach (var kv in p.Equip) _data.WriteUrgent(DataChange.ForItem(playerId, kv.Value));
             _data.Enqueue(DataChange.ForPlayer(p));
@@ -213,7 +211,7 @@ public sealed class AssetService : IAssetService, IDisposable
             if (!p.TryUnequip((EquipSlot)slot, out int err)) return err;
 
             p.ApplyEquipStats(_items);
-            _repo.SaveEquip(playerId, p.Equip);
+            _data.WriteUrgent(DataChange.ForEquip(playerId, p.Equip));
 
             _data.WriteUrgent(DataChange.ForItem(playerId, item));
             _data.Enqueue(DataChange.ForPlayer(p));
@@ -291,8 +289,9 @@ public sealed class AssetService : IAssetService, IDisposable
             else _data.Enqueue(c);
         }
 
-        try { _repo.SaveEquip(p.PlayerId, p.Equip); }
-        catch (Exception ex) { Log.Warn($"[asset] save equip failed: {ex.Message}"); }
+        var equipChange = DataChange.ForEquip(p.PlayerId, p.Equip);
+        if (urgent) _data.WriteUrgent(equipChange);
+        else _data.Enqueue(equipChange);
     }
 
     public void Dispose()

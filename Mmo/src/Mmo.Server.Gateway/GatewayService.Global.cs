@@ -11,7 +11,7 @@ using Mmo.Server.Gateway.Sessions;
 namespace Mmo.Server.Gateway;
 
 /// <summary>
-/// 网关的**纯转发层**（M5-4 瘦身后）。
+/// 网关的**纯转发层**。
 /// <para>
 /// 这里只做三件事：
 /// ① 把 msgId 映射到「哪个服务 / 哪个方法」
@@ -59,7 +59,7 @@ public sealed partial class GatewayService
         [Msg.ReqAuctionBuy]    = new() { Service = "trade", Method = RpcMethod.AuctionBuy,    ResponseMsgId = Msg.ResAuctionBuy,    ResponseType = typeof(ResAuction) },
         [Msg.ReqAuctionCancel] = new() { Service = "trade", Method = RpcMethod.AuctionCancel, ResponseMsgId = Msg.ResAuctionCancel, ResponseType = typeof(ResAuction) },
 
-        // ---- 物品（M3 的消息也统一走路由，网关不再有物品业务代码）----
+        // ---- 物品 ----
         [Msg.ReqPullBackpack] = new() { Service = "base", Method = RpcMethod.Backpack,    ResponseMsgId = Msg.ResBackpack,    ResponseType = typeof(ResBackpack), Idempotent = true },
         [Msg.ReqEquip]        = new() { Service = "base", Method = RpcMethod.Equip,       ResponseMsgId = Msg.ResEquip,       ResponseType = typeof(ResEquip) },
         [Msg.ReqUnequip]      = new() { Service = "base", Method = RpcMethod.Unequip,     ResponseMsgId = Msg.ResUnequip,     ResponseType = typeof(ResUnequip) },

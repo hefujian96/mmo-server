@@ -108,7 +108,7 @@ public sealed class DropEntity
     public int Tid;
     public int Num;
 
-    /// <summary>M3 起掉落物就是物品实例。</summary>
+    /// <summary>掉落物就是物品实例。</summary>
     public long InstanceId;
 
     /// <summary>归属玩家（0 = 无归属，谁都能捡）。</summary>

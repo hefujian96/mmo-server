@@ -15,7 +15,7 @@ namespace Mmo.Server.Gateway.Net;
 public delegate void FrameHandler(TcpConnection conn, in FrameHeader header, ReadOnlySpan<byte> payload);
 
 /// <summary>
-/// 一条客户端连接（M5-14：<see cref="Pipe"/> 拆帧 + 批量发送）。
+/// 一条客户端连接。
 /// <para>
 /// **接收**：socket → <see cref="Pipe"/> → <see cref="SequenceReader{T}"/> 拆帧。
 /// 不再手写"半包拷贝到缓冲区头部"那段逻辑——Pipe 自己管剩余数据。
@@ -65,7 +65,7 @@ public sealed class TcpConnection
     private long _dropped;          // 因队列满被丢弃的帧数（背压判据）
     private int _closed;
 
-    /// <summary>累计丢弃帧数（M5-17 用它判断该玩家下行是否拥塞）。</summary>
+    /// <summary>累计丢弃帧数。</summary>
     public long DroppedFrames => Interlocked.Read(ref _dropped);
 
     public readonly string RemoteAddress;
@@ -248,7 +248,6 @@ public sealed class TcpConnection
                 if (flush.IsCompleted) break;
 
                 // 刚 flush 过，数据一定已就绪 —— 用同步 TryRead，省掉一次异步往返。
-                // （这一点在实测里影响明显：用 await ReadAsync 时进图 p99 会多出约 30%）
                 if (!_recvPipe.Reader.TryRead(out ReadResult result)) continue;
 
                 SequencePosition consumed = result.Buffer.Start;

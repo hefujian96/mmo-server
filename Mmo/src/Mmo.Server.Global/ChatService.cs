@@ -9,7 +9,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Global;
 
 /// <summary>
-/// Chat 服务（M4/M5）：**频道 + 历史**。
+/// Chat 服务：**频道 + 历史**。
 /// <para>
 /// 独立进程，RPC 服务名 <c>chat</c>。
 /// 纯内存（消息不落库），进程重启即丢——这是有意的：

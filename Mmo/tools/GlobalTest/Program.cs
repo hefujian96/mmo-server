@@ -15,7 +15,7 @@ using Mmo.Shared.Protocol;
 namespace Mmo.Tools.GlobalTest;
 
 /// <summary>
-/// M4 端到端测试：两个真实客户端走完整协议，验证
+/// 端到端测试：两个真实客户端走完整协议，验证
 /// 公会 / 好友 / 聊天 / 排行 / 邮件 / 拍卖（含托管与幂等）。
 /// <para>
 /// 用法：<c>GlobalTest [httpPort]</c>，服务端需先启动。

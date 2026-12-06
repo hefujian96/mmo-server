@@ -8,7 +8,7 @@ using Mmo.Shared.Contracts;
 namespace Mmo.Server.Scene;
 
 /// <summary>
-/// 场景服务门面。M2 仍是同进程直调；M4 换成 RPC 后接口不变。
+/// 场景服务门面。进程内直调与网关侧的 RPC 实现共用同一接口。
 /// <para>
 /// 所有世界状态操作都通过 <see cref="SceneActor.Post"/> 投递，绝不直接改。
 /// </para>
@@ -24,7 +24,7 @@ public sealed class SceneService : ISceneService
     public WorldScene Scene => _scene;
 
     /// <summary>
-    /// 注册"该玩家的推送该发回哪台网关"（M5-19）。由宿主注入，指向 <c>SceneDownlink.SetRoute</c>。
+    /// 注册"该玩家的推送该发回哪台网关"。由宿主注入，指向 <c>SceneDownlink.SetRoute</c>。
     /// <para>port ≤ 0 表示清除路由。</para>
     /// </summary>
     public Action<long, string, int> OnRoute { get; set; }
@@ -56,7 +56,7 @@ public sealed class SceneService : ISceneService
     public void MoveTo(long playerId, float x, float z)
         => _scene.Post(new SceneMessage(SceneMsgKind.PlayerMove, playerId, new MovePayload { X = x, Z = z }));
 
-    // ---- M2：战斗 ----
+    // ---- 战斗 ----
 
     public void Cast(long playerId, int skillId, long targetWorldId)
         => _scene.Post(new SceneMessage(SceneMsgKind.CastSkill, playerId,
@@ -75,7 +75,7 @@ public sealed class SceneService : ISceneService
             new TargetPayload { TargetWorldId = targetWorldId }));
 
     /// <summary>
-    /// 背压回调（M5-17）：由宿主注入，指向 <c>SceneDownlink.SetCongestion</c>。
+    /// 背压回调：由宿主注入，指向 <c>SceneDownlink.SetCongestion</c>。
     /// <para>下行通道线程安全，不需要绕场景线程。</para>
     /// </summary>
     public Action<long, byte> OnCongestion { get; set; }

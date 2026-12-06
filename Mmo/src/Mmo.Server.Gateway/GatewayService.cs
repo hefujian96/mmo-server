@@ -31,7 +31,6 @@ public sealed partial class GatewayService : IClientDownlink
     private readonly ISceneService _scene;
 
     [ThreadStatic] private static byte[] _scratch;
-    [ThreadStatic] private static byte[] _scratchShared;
 
     private CancellationTokenSource _cts;
 
@@ -65,13 +64,6 @@ public sealed partial class GatewayService : IClientDownlink
     }
 
     // ---------------------------------------------------------------- 连接
-
-    /// <summary>
-    /// A/B 对照开关：<c>MMO_SERIAL_MAILBOX=0</c> 时回退到旧的并发分发路径（不保证同会话顺序）。
-    /// 默认开启串行。
-    /// </summary>
-    private static readonly bool SerialMailbox =
-        Environment.GetEnvironmentVariable("MMO_SERIAL_MAILBOX") != "0";
 
     private void OnAccepted(TcpConnection conn)
     {
@@ -114,28 +106,10 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        if (SerialMailbox)
-        {
-            // 投递到会话邮箱，由串行消费者按"到达顺序"处理（M5-15）。
-            // 这里不 await：读循环必须立刻回去读下一个包，否则同一条连接会被串行化。
-            session.Mailbox.Post(header.MsgId, msg);
-            TryDrain(session);
-        }
-        else
-        {
-            // 忠实复现改造前的行为（仅用于性能 A/B 对照）：
-            //   同步消息（心跳/鉴权/移动/战斗）就地执行；
-            //   只有会 await 的 handler 才 fire-and-forget —— 顺序不保证。
-            if (IsAsyncHandler(header.MsgId))
-            {
-                uint mid = header.MsgId;
-                _ = Task.Run(() => DispatchAsync(session, mid, msg));
-            }
-            else
-            {
-                _ = DispatchAsync(session, header.MsgId, msg);   // 同步 handler，立即完成
-            }
-        }
+        // 投递到会话邮箱，由串行消费者按"到达顺序"处理。
+        // 这里不 await：读循环必须立刻回去读下一个包，否则同一条连接会被串行化。
+        session.Mailbox.Post(header.MsgId, msg);
+        TryDrain(session);
     }
 
     private async Task DispatchAsync(Session session, uint msgId, IMessage msg)
@@ -166,12 +140,12 @@ public sealed partial class GatewayService : IClientDownlink
                 HandleMoveTo(session, (ReqMoveTo)msg);
                 return;
 
-            // ---- M4：全局服务（统一转发到 RPC）----
+            // ---- 全局服务（统一转发到 RPC）----
             case var _ when GatewayGlobalMap.ContainsKey(msgId):
                 await HandleGlobalAsync(session, msgId, msg).ConfigureAwait(false);
                 return;
 
-            // ---- M2：战斗 ----
+            // ---- 战斗 ----
             case var _ when msgId == Msg.ReqCast:
                 HandleCast(session, (ReqCast)msg);
                 return;
@@ -190,16 +164,9 @@ public sealed partial class GatewayService : IClientDownlink
         }
     }
 
-    /// <summary>哪些消息的处理会 await（只有它们需要用 Task.Run 挪走）。</summary>
-    private static bool IsAsyncHandler(uint msgId)
-        => msgId == Msg.ReqPlayerList
-        || msgId == Msg.ReqSelectPlayer
-        || msgId == Msg.ReqEnterScene
-        || GatewayGlobalMap.ContainsKey(msgId);
-
     // ---------------------------------------------------------------- 串行消费
 
-    /// <summary>尝试启动该会话的串行消费（M5-15）。</summary>
+    /// <summary>尝试启动该会话的串行消费。</summary>
     private void TryDrain(Session session)
     {
         if (!session.Mailbox.TryBeginDrain()) return;   // 已有消费者在跑
@@ -209,9 +176,8 @@ public sealed partial class GatewayService : IClientDownlink
     /// <summary>
     /// 按到达顺序逐条处理该会话的消息。
     /// <para>
-    /// 修复的问题：以前每个异步 handler 各自 <c>Task.Run</c>，同一会话的两条消息
-    /// 可能并发/乱序执行（比如 SelectPlayer 还没改完状态，EnterScene 就跑起来了）。
-    /// 现在一条会话最多一个消费者，**顺序由到达顺序保证**。
+    /// 一条会话最多一个消费者，**顺序由到达顺序保证**——
+    /// 鉴权 → 选角 → 进图这条链有隐含顺序依赖，乱序会直接失败。
     /// </para>
     /// </summary>
     private async Task DrainAsync(Session session)
@@ -408,7 +374,7 @@ public sealed partial class GatewayService : IClientDownlink
             Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.SystemErr });
         }
     }
-    // ---------------------------------------------------------------- M2 战斗
+    // ---------------------------------------------------------------- 战斗
 
     private void HandleCast(Session session, ReqCast req)
     {
@@ -482,7 +448,7 @@ public sealed partial class GatewayService : IClientDownlink
     }
 
 
-    // ---------------------------------------------------------------- M5：场景远程推送
+    // ---------------------------------------------------------------- 场景远程推送
 
     /// <summary>
     /// 场景进程推来的原始包体，网关只负责套上帧头写回客户端。

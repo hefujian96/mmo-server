@@ -16,19 +16,16 @@ public sealed class MmoConfig
     /// <summary>网关的内部 RPC 端口（接收场景推送）。</summary>
     public int GatewayRpcPort { get; set; } = 7002;
 
-    // ---- M4 全局服务端口 ----
+    // ---- 全局服务端口 ----
     public int CenterPort { get; set; } = 7204;
     public int TradePort { get; set; } = 7205;
     public int ChatPort { get; set; } = 7206;
 
-    /// <summary>为空则强制使用文件存储。</summary>
+    /// <summary>MySQL 连接串；连不上时进程拒绝启动。</summary>
     public string MySql { get; set; } =
         "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
         "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;" +
         "MinimumPoolSize=2;MaximumPoolSize=50;ConnectionTimeout=5;";
-
-    /// <summary>MySQL 不可用时的兜底文件路径（为空则用默认路径）。</summary>
-    public string DataFile { get; set; } = "";
 
     public int LooperCount { get; set; } = 2;
     public int TargetFps { get; set; } = 20;
@@ -71,10 +68,10 @@ public sealed class MmoConfig
     /// <code>
     /// MMO_MYSQL          完整连接串
     /// MMO_GATEWAY_PORT   网关端口
+    /// MMO_GATEWAY_RPC_PORT 网关内部 RPC 端口（接收场景推送；同机多网关必须各用一个）
     /// MMO_HTTP_PORT      登录服端口
     /// MMO_LOOPER         looper 线程数
     /// MMO_FPS            逻辑帧率
-    /// MMO_DATA_FILE      文件存储兜底路径
     /// </code>
     /// </summary>
     private static void ApplyEnvironmentOverrides(MmoConfig cfg)
@@ -87,6 +84,11 @@ public sealed class MmoConfig
         env = Environment.GetEnvironmentVariable("MMO_GATEWAY_PORT");
         if (int.TryParse(env, out int gw) && gw > 0) cfg.GatewayPort = gw;
 
+        // 同机跑第二台网关时，server.json 是共用的，只能靠环境变量区分 RPC 端口。
+        // 场景按 host:port 回推，两台网关共用 7002 会直接 bind 失败。
+        env = Environment.GetEnvironmentVariable("MMO_GATEWAY_RPC_PORT");
+        if (int.TryParse(env, out int gwRpc) && gwRpc > 0) cfg.GatewayRpcPort = gwRpc;
+
         env = Environment.GetEnvironmentVariable("MMO_HTTP_PORT");
         if (int.TryParse(env, out int http) && http > 0) cfg.HttpPort = http;
 
@@ -95,8 +97,5 @@ public sealed class MmoConfig
 
         env = Environment.GetEnvironmentVariable("MMO_FPS");
         if (int.TryParse(env, out int fps) && fps > 0) cfg.TargetFps = fps;
-
-        env = Environment.GetEnvironmentVariable("MMO_DATA_FILE");
-        if (!string.IsNullOrWhiteSpace(env)) cfg.DataFile = env;
     }
 }

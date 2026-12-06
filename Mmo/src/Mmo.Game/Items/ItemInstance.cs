@@ -4,7 +4,7 @@ using System.Threading;
 namespace Mmo.Game.Items;
 
 /// <summary>
-/// 物品实例。**从 M1 就按实例存**，避免后面加强化/词条时全表迁移。
+/// 物品实例。**按实例存**，避免后面加强化/词条时全表迁移。
 /// </summary>
 public sealed class ItemInstance
 {

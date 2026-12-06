@@ -14,7 +14,7 @@ using Mmo.Shared.Protocol;
 namespace Mmo.Server.Scene;
 
 /// <summary>
-/// 战斗/怪物/掉落部分（M2）。
+/// 战斗/怪物/掉落部分。
 /// <para>
 /// 和移动一样：**只在 looper 线程上跑**，无锁。
 /// </para>
@@ -623,7 +623,7 @@ public sealed partial class WorldScene
         var leave = new ResEntityLeave { WorldId = d.WorldId };
         foreach (var pid in before) _downlink.Send(pid, Msg.ResEntityLeave, leave);
 
-        // 生成物品实例并通知 Base（M3 会换成走 DataService）
+        // 生成物品实例并通知 Base
         if (d.InstanceId <= 0) d.InstanceId = ItemIdGen.Next();
         OnPlayerGainItem?.Invoke(p.PlayerId, d.Tid, d.Num, d.InstanceId);
 
@@ -727,7 +727,7 @@ public sealed partial class WorldScene
                     }
                     break;
 
-                // Summon / Knockback / TriggerSkill：M2 先留空，扩展原子时再实现
+                // Summon / Knockback / TriggerSkill：暂未实现
             }
         }
 
@@ -854,7 +854,7 @@ public sealed partial class WorldScene
 
         Log.Info($"[{Name}] player died player={p.PlayerId} killer={killerWorldId}");
 
-        // M2 简化：5 秒后原地满血复活（M3 接墓地/复活点）
+        // 5 秒后原地满血复活
         _timers.Schedule(Frame, MmoConst.TickRate * 5, p.PlayerId, p.Generation, TimerKind.Custom, (int)TimerKind.Custom);
         p.Generation++;
         p.Hp = p.MaxHp;

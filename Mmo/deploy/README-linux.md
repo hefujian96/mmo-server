@@ -69,8 +69,8 @@ mysql -h127.0.0.1 -P3306 -uroot -p123456 --default-character-set=utf8mb4 < sql/s
 mysql -h127.0.0.1 -P3306 -uroot -p123456 -e "SHOW TABLES FROM mmo;"
 ```
 
-> 如果不想装 MySQL：把 `server.json` 里的 `mySql` 改成 `""`，
-> 服务端会自动回退到文件存储（`data/store.json`），功能一样能跑。
+> MySQL 与 Redis 都是**硬依赖**：进程启动时会自检，连不上直接退出（退出码 1），
+> 不提供文件存储或内存持久化兜底。
 
 ---
 
@@ -245,7 +245,8 @@ docker compose -f deploy/docker-compose.yml up --build
 | `Couldn't find a valid ICU package` | 用了 alpine 且没设 InvariantGlobalization | 我们已在 `Directory.Build.props` 设了 `InvariantGlobalization=true`；若仍报错，加环境变量 `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` |
 | 中文日志乱码 | locale 不是 UTF-8 | `export LANG=C.UTF-8` |
 | `Access denied for user 'root'` | MySQL 密码不是 123456 | 改 `server.json` 的 `mySql`，或用 `MMO_MYSQL` 环境变量覆盖 |
-| `Unable to connect ... MySQL` 且自动回退文件存储 | 库没起 / 端口不对 | 看日志里 `[store] MySQL 不可用，回退文件存储。原因：...` |
+| `Unable to connect ... MySQL` | 库没起 / 端口不对 / 密码错 | 进程会直接退出；看日志 `[store] MySQL 不可用：...` |
+| `[redis] 不可用（...）` | Redis 没起 / 地址不对 | 进程会直接退出（退出码 1）；起 Redis 或改 `MMO_REDIS` |
 | 端口被占用 | 7001/8080 已有进程 | `sudo lsof -i :7001`，或改 `server.json` |
 | `dotnet: command not found` | PATH 没生效 | `export PATH="$HOME/.dotnet:$PATH"` 或重开终端 |
 | 构建报 `NU1301` | 无网且无缓存 | 见第 3 节「离线机器」说明 |

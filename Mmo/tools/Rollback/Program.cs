@@ -7,7 +7,7 @@ using MySqlConnector;
 namespace Mmo.Tools.Rollback;
 
 /// <summary>
-/// 回档工具（M3）。
+/// 回档工具。
 /// <para>
 /// 用法：
 /// <code>
@@ -16,7 +16,7 @@ namespace Mmo.Tools.Rollback;
 /// Rollback --list                            // 列出该玩家所有快照
 /// </code>
 /// 恢复 = 找 T 之前最近的快照 → 写回 player/item_instance/player_equip
-/// （item_log 的重放留作 M4，因为需要逐条解析 delta）
+/// （item_log 的重放暂未实现，需要逐条解析 delta）
 /// </para>
 /// </summary>
 internal static class Program

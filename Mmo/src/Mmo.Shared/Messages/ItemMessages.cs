@@ -3,7 +3,7 @@ using ProtoBuf;
 
 namespace Mmo.Shared.Messages;
 
-// ============================ Item（M3） ============================
+// ============================ Item ============================
 
 /// <summary>背包里的一格。</summary>
 [ProtoContract]

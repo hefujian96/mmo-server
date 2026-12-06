@@ -10,7 +10,7 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Gateway.Rpc;
 
 /// <summary>
-/// Scene 服务的**远程实现**（M5-2）。
+/// Scene 服务的**远程实现**。
 /// <para>
 /// 网关不再持有世界状态：所有空间/战斗操作都转发到场景进程。
 /// 场景要发数据包给客户端时，通过 <see cref="GatewayPushServer"/> 反向推回来。
@@ -23,7 +23,7 @@ public sealed class SceneRpcClient : ISceneService
 
     private static RpcClient Client => RpcClient.For("scene");
 
-    /// <summary>本网关的回推地址（M5-19）：进场景时告诉场景"这个玩家的推送发回我这里"。</summary>
+    /// <summary>本网关的回推地址：进场景时告诉场景"这个玩家的推送发回我这里"。</summary>
     private readonly string _pushHost;
     private readonly int _pushPort;
 
@@ -97,7 +97,7 @@ public sealed class SceneRpcClient : ISceneService
     public void SetTarget(long playerId, long targetWorldId)
         => Fire(RpcMethod.SetTargetId, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
 
-    /// <summary>背压反馈：告诉场景该玩家的下行拥塞等级（M5-17）。</summary>
+    /// <summary>背压反馈：告诉场景该玩家的下行拥塞等级。</summary>
     public void SetCongestion(long playerId, byte level)
         => Fire(RpcMethod.SetCongestion, new RpcCongestionReq { PlayerId = playerId, Level = level }, playerId);
 
