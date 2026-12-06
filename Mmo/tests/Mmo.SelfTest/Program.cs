@@ -135,6 +135,11 @@ internal static class Program
         // 4) 未注册消息号
         var unknown = new FrameHeader(16, 0xDEADBEEF, 0, 1, 0, 0, 0);
         Check("未注册消息返回 null", codec.Decode(in unknown, ReadOnlySpan<byte>.Empty) == null);
+
+        // 5) 空消息是合法的 16 字节（只有帧头），不能被当作编码失败
+        n = codec.Encode(Msg.ResEnterAOI, 0, Channel.Reliable,
+                         new ResEnterAOI { Entities = Array.Empty<EntityView>() }, buf);
+        CheckEq("空 ResEnterAOI 编码为 16B", FrameHeader.Size, n);
     }
 
     /// <summary>P0-1：推送批次按字节切分，不能只按条数。</summary>

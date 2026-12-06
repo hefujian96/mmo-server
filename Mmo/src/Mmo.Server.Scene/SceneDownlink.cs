@@ -291,12 +291,27 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private byte[] EncodeBody(uint msgId, IMessage msg)
     {
         int n = _codec.Encode(msgId, 0, Mmo.Shared.Protocol.Channel.Reliable, msg, _scratch);
-        if (n <= FrameHeader.Size)
+
+        // Codec 三态：
+        //   n == -1             → 目标缓冲不足（超过单帧上限），真失败
+        //   n == FrameHeader.Size → 合法的空消息（protobuf 全默认值/空数组），照常发送
+        //   n >  FrameHeader.Size → 正常 payload
+        if (n < FrameHeader.Size)
         {
             Interlocked.Increment(ref _encodeFailed);
-            Log.Error($"[scene-downlink] encode 0x{msgId:X8} 失败（消息体超过 {_scratch.Length}B），该条丢弃");
+
+            string detail = msg switch
+            {
+                ResEnterAOI aoi => $"ResEnterAOI entities={aoi.Entities?.Length ?? 0}",
+                null => "null",
+                _ => msg.GetType().Name,
+            };
+
+            Log.Error($"[scene-downlink] encode 0x{msgId:X8} 失败（{detail}，scratch={_scratch.Length}B，n={n}），该条丢弃");
             return null;
         }
+
+        if (n == FrameHeader.Size) return Array.Empty<byte>();
 
         var body = new byte[n - FrameHeader.Size];
         Buffer.BlockCopy(_scratch, FrameHeader.Size, body, 0, body.Length);
@@ -343,7 +358,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
             if (!_queue.TryDequeue(out var it)) break;
 
-            if (it.Body == null || it.Body.Length == 0)
+            if (it.Body == null)
             {
                 Interlocked.Decrement(ref _pending);
                 Interlocked.Increment(ref _dropped);
