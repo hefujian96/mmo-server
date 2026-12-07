@@ -363,9 +363,7 @@ public sealed class RpcClient : IDisposable
             int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, env, scratch);
             if (n <= 0) throw new InvalidOperationException("encode failed");
 
-            var frame = new byte[n];
-            Buffer.BlockCopy(scratch, 0, frame, 0, n);
-
+            // 直接从池化缓冲发送，不再 new byte[n] 拷一份（每批 ~26KB，800 批/秒）
             if (!await _sendLock.WaitAsync(SendTimeoutMs).ConfigureAwait(false))
                 throw new TimeoutException("send lock timeout");
 
@@ -375,9 +373,9 @@ public sealed class RpcClient : IDisposable
 
                 using var cts = new CancellationTokenSource(SendTimeoutMs);
                 int offset = 0;
-                while (offset < frame.Length)
+                while (offset < n)
                 {
-                    int sent = await socket.SendAsync(frame.AsMemory(offset), SocketFlags.None, cts.Token)
+                    int sent = await socket.SendAsync(scratch.AsMemory(offset, n - offset), SocketFlags.None, cts.Token)
                                              .ConfigureAwait(false);
                     if (sent <= 0) throw new IOException("send returned 0");
                     offset += sent;

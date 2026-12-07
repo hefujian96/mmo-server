@@ -37,6 +37,15 @@ public static class Metrics
     public static long StoreSave;
     public static long StoreFail;
 
+    // ---------------- 分配来源（按线程） ----------------
+    /// <summary>
+    /// 各线程的累计分配字节数。用 <c>GC.GetAllocatedBytesForCurrentThread</c> 采集，
+    /// 用于回答"GC 压力到底是场景线程编码、flusher 切批、还是 RPC 序列化造成的"。
+    /// </summary>
+    public static long AllocSceneThread;
+    public static long AllocFlusherThread;
+    public static long AllocSenderThread;
+
     // ---------------- 场景邮箱 ----------------
     /// <summary>场景邮箱满导致的消息丢弃数（见 SceneActor.InboxCapacity）。</summary>
     public static long InboxDropped;

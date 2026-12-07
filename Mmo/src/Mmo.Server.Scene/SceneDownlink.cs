@@ -1096,6 +1096,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             {
                 // 计时：这一轮唤醒"等了多少 / 干了多少"。
                 long wakeStart = Stopwatch.GetTimestamp();
+                long allocStart = GC.GetAllocatedBytesForCurrentThread();
 
                 // 合并窗口：先攒 BatchWindowMs 再切，否则"入队就切"会把每批切到只有几 KB。
                 // 实测教训：纯信号唤醒（每来一条就切）→ batchKB 3.3、batches 3.4k/s、sqDrop 13 万。
@@ -1122,6 +1123,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
                 Interlocked.Add(ref _workTicks, workTicks > 0 ? workTicks : 0);
                 if (sleptTicks > Interlocked.Read(ref _sleepMaxTicks))
                     Interlocked.Exchange(ref _sleepMaxTicks, sleptTicks);
+
+                Interlocked.Add(ref Metrics.AllocFlusherThread,
+                    GC.GetAllocatedBytesForCurrentThread() - allocStart);
             }
             catch (Exception ex) { Log.Warn($"[scene-downlink] flush failed: {ex.Message}"); }
         }
@@ -1310,6 +1314,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         {
             foreach (var batch in _queue.GetConsumingEnumerable())
             {
+                long allocStart = GC.GetAllocatedBytesForCurrentThread();
                 try
                 {
                     _send(this, batch).GetAwaiter().GetResult();
@@ -1317,6 +1322,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
                 catch (Exception ex)
                 {
                     Log.Warn($"[scene-downlink] 发送器 {Key} 异常：{ex.Message}");
+                }
+                finally
+                {
+                    Interlocked.Add(ref Metrics.AllocSenderThread,
+                        GC.GetAllocatedBytesForCurrentThread() - allocStart);
                 }
             }
         }

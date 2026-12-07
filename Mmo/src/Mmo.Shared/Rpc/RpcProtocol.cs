@@ -375,14 +375,22 @@ public sealed class RpcServer : IDisposable
 
     private async Task SendAsync(Socket socket, RpcEnvelope msg, CancellationToken ct)
     {
-        var scratch = new byte[MaxFrame];
-        int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, msg, scratch);
-        if (n <= 0) return;
+        // ⚠️ 这里曾经是 `new byte[MaxFrame]`（256KB）：**每个 RPC 响应**都分配一个 256KB 大对象，
+        // 直接进 LOH（大对象堆）。场景每秒处理几千个 MoveTo/Attack，就是几百 MB/s 的 LOH 分配，
+        // 进而把 GC 逼成"每次都是全量回收"（实测 gcN 60/60/60、GC 占墙钟 14~18%）。
+        // 改为池化 + 直接从池化缓冲发送（顺带省掉一次整包拷贝）。
+        var scratch = System.Buffers.ArrayPool<byte>.Shared.Rent(MaxFrame);
+        try
+        {
+            int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, msg, scratch);
+            if (n <= 0) return;
 
-        var frame = new byte[n];
-        Buffer.BlockCopy(scratch, 0, frame, 0, n);
-
-        await socket.SendAsync(frame, SocketFlags.None, ct).ConfigureAwait(false);
+            await socket.SendAsync(scratch.AsMemory(0, n), SocketFlags.None, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(scratch);
+        }
     }
 
     public void Dispose()

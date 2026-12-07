@@ -345,6 +345,7 @@ public sealed partial class WorldScene : SceneActor
         // 帧内分段计时（只统计，不影响逻辑）：0=total 1=sweep 2=timers 3=move 4=combat 5=bcast 6=down
         long tFrame = Stopwatch.GetTimestamp();
         long tMark = tFrame;
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
 
         Frame++;
 
@@ -408,6 +409,7 @@ public sealed partial class WorldScene : SceneActor
         MarkSection(8, ref tMark);
 
         _secTicks[0] += Stopwatch.GetTimestamp() - tFrame;
+        Interlocked.Add(ref Metrics.AllocSceneThread, GC.GetAllocatedBytesForCurrentThread() - allocStart);
     }
 
     // ================================================================
@@ -430,6 +432,11 @@ public sealed partial class WorldScene : SceneActor
     private long _secPrevProfileTicks = Stopwatch.GetTimestamp();
     private double _secPrevCpuMs;
     private double _secPrevGcMs;
+
+    // GC 诊断：分配速率（MB/s）与各代回收次数（每窗口）
+    private long _prevAllocBytes;
+    private int _prevGc0, _prevGc1, _prevGc2;
+    private long _prevAllocScene, _prevAllocFlusher, _prevAllocSender;
     private static readonly Process SelfProcess = Process.GetCurrentProcess();
     private readonly object _secLock = new();
 
@@ -575,9 +582,36 @@ public sealed partial class WorldScene : SceneActor
             gcMs = gcNow - _secPrevGcMs;
             _secPrevGcMs = gcNow;
 
+            // 分配速率：这是判断"GC 是不是被自己喂爆"的直接证据
+            long allocNow = GC.GetTotalAllocatedBytes(false);
+            double allocMBs = winSec > 0 ? (allocNow - _prevAllocBytes) / 1048576.0 / winSec : 0;
+            _prevAllocBytes = allocNow;
+
+            int gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2);
+            int d0 = gc0 - _prevGc0, d1 = gc1 - _prevGc1, d2 = gc2 - _prevGc2;
+            _prevGc0 = gc0;
+            _prevGc1 = gc1;
+            _prevGc2 = gc2;
+
+            var memInfo = GC.GetGCMemoryInfo();
+            long heapLimitMB = memInfo.TotalAvailableMemoryBytes >> 20;
+
+            // 按线程拆分配来源
+            long aScene = Interlocked.Read(ref Metrics.AllocSceneThread);
+            long aFlush = Interlocked.Read(ref Metrics.AllocFlusherThread);
+            long aSend = Interlocked.Read(ref Metrics.AllocSenderThread);
+            double mbScene = winSec > 0 ? (aScene - _prevAllocScene) / 1048576.0 / winSec : 0;
+            double mbFlush = winSec > 0 ? (aFlush - _prevAllocFlusher) / 1048576.0 / winSec : 0;
+            double mbSend = winSec > 0 ? (aSend - _prevAllocSender) / 1048576.0 / winSec : 0;
+            _prevAllocScene = aScene;
+            _prevAllocFlusher = aFlush;
+            _prevAllocSender = aSend;
+
             var sb = new StringBuilder(288);
             sb.Append($"n={frames} fps={fps:F1} sum={total + pump:F2}ms (pump={pump:F2} tick={total:F2}) | ");
-            sb.Append($"cpu={cpuMs:F2}ms gc={gcMs:F0}ms | ");
+            sb.Append($"cpu={cpuMs:F2}ms gc={gcMs:F0}ms alloc={allocMBs:F1}MB/s ");
+            sb.Append($"(scene={mbScene:F1} flush={mbFlush:F1} send={mbSend:F1}) ");
+            sb.Append($"gcN={d0}/{d1}/{d2} heapLimit={heapLimitMB}MB | ");
             sb.Append($"move={move:F2} combat={combat:F2} bcast={bcast:F2} down={down:F2} ");
             sb.Append($"timers={timers:F2} sweep={sweep:F2} obs={obs:F2} other={other:F2} ");
             sb.Append($"| obsCheck={checks} obsMismatch={mismatch} ");
