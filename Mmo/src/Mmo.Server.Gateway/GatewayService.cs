@@ -515,22 +515,16 @@ public sealed partial class GatewayService : IClientDownlink
         SendFrame(session, msgId, frame);
     }
     /// <summary>
-    /// 高频状态同步包：**允许丢**（丢了下一次同步会补上）。
+    /// 高频状态/表现包：**允许丢**（丢了下一次同步会补上）。
     /// 其余消息（交易/邮件/背包/选角/进图）一律走关键队列，不丢。
+    /// <para>
+    /// 判据统一在 <see cref="Msg.IsDiscardableDownlink"/>：场景侧的拥塞降频
+    /// 和网关侧的队列分级必须用同一张表，否则会出现"场景认为可丢、网关当关键消息堵死"。
+    /// </para>
     /// </summary>
-    private static readonly HashSet<uint> DiscardableDownlink = new()
-    {
-        Msg.ResMonsterState,
-        Msg.ResEntityEnter,
-        Msg.ResEntityLeave,
-        Msg.ResSyncStatus,
-        Msg.ResMoveTo,
-        Msg.ResEntityStates,
-    };
-
     private static void SendFrame(Session session, uint msgId, byte[] frame)
     {
-        if (DiscardableDownlink.Contains(msgId)) session.Conn.Send(frame);
+        if (Msg.IsDiscardableDownlink(msgId)) session.Conn.Send(frame);
         else session.Conn.SendCritical(frame);
     }
 

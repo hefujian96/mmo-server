@@ -78,6 +78,7 @@ public sealed class MessageRegistry
         r.Add(Msg.ResAuraChange, typeof(ResAuraChange));
         r.Add(Msg.ResDeath, typeof(ResDeath));
         r.Add(Msg.ResRevive, typeof(ResRevive));
+        r.Add(Msg.ResCombatBatch, typeof(ResCombatBatch));
 
         // ---- 物品 ----
         r.Add(Msg.ReqPullBackpack, typeof(ReqPullBackpack));

@@ -43,6 +43,9 @@ internal static class Program
     private static long _monsterStateFrames;
     private static long _entityStateFrames;
     private static long _entityStateEntries;
+    private static long _combatBatches;
+    private static long _combatEvents;
+    private static long _damageDealt;
 
     private static async Task<int> Main(string[] args)
     {
@@ -203,6 +206,8 @@ internal static class Program
         Console.WriteLine($"  看到怪的客户端  {Interlocked.Read(ref _monsterClients)} / {ok}");
         Console.WriteLine($"  怪物状态包      {Interlocked.Read(ref _monsterStateFrames)}");
         Console.WriteLine($"  聚合状态包      {Interlocked.Read(ref _entityStateFrames)}（实体 {Interlocked.Read(ref _entityStateEntries)}）");
+        Console.WriteLine($"  战斗表现包      {Interlocked.Read(ref _combatBatches)}（事件 {Interlocked.Read(ref _combatEvents)}）");
+        Console.WriteLine($"  自己造成伤害    {Interlocked.Read(ref _damageDealt)}");
         Console.WriteLine($"  错误            {Interlocked.Read(ref _errors)}");
         Console.WriteLine("==========================================");
 
@@ -214,7 +219,10 @@ internal static class Program
                           $"monsterClients={Interlocked.Read(ref _monsterClients)} " +
                           $"monsterState={Interlocked.Read(ref _monsterStateFrames)} " +
                           $"statePkts={Interlocked.Read(ref _entityStateFrames)} " +
-                          $"stateEnts={Interlocked.Read(ref _entityStateEntries)}");
+                          $"stateEnts={Interlocked.Read(ref _entityStateEntries)} " +
+                          $"combatBatches={Interlocked.Read(ref _combatBatches)} " +
+                          $"combatEvents={Interlocked.Read(ref _combatEvents)} " +
+                          $"damageDealt={Interlocked.Read(ref _damageDealt)}");
     }
 
     // =================================================================
@@ -241,8 +249,24 @@ internal static class Program
 
         private long _worldId;
         private float _x, _z;
-        private readonly List<long> _monsters = new();
+
+        // 战斗单位（怪）的实时位置：worldId → 坐标。
+        // 只用于"打谁、往哪走"，所以允许过期，靠 SeenMs 淘汰。
+        private sealed class MonsterSpot
+        {
+            public float X;
+            public float Z;
+            public long SeenMs;
+        }
+
+        private readonly ConcurrentDictionary<long, MonsterSpot> _monsters = new();
         private readonly Random _rng;
+
+        /// <summary>true = 战斗型 Bot（长期贴怪输出），由 MMO_STRESS_COMBAT 控制比例。</summary>
+        private readonly bool _fighter;
+        private long _lastCastMs;
+        private long _castingUntilMs;
+        private long _lastPruneMs;
 
         private TaskCompletionSource<ResPlayerList> _listTcs;
         private TaskCompletionSource<ResSelectPlayer> _selectTcs;
@@ -258,6 +282,16 @@ internal static class Program
             _gwHost = gwHost;
             _gwPort = gwPort;
             _rng = new Random(index * 7919 + 13);
+
+            // 战斗型 Bot 比例：默认 60%（接近"真实手游地图里大部分人都在打怪"）。
+            // 老的行为配比仍可用 MMO_STRESS_COMBAT=0 复现。
+            int combatPct = 60;
+            var env = Environment.GetEnvironmentVariable("MMO_STRESS_COMBAT");
+            if (!string.IsNullOrEmpty(env) && int.TryParse(env, out int pct))
+                combatPct = Math.Clamp(pct, 0, 100);
+
+            _fighter = combatPct > 0 && (index * 37) % 100 < combatPct;
+
             _ = Task.Run(RunAsync);
         }
 
@@ -336,7 +370,8 @@ internal static class Program
                 await Task.Delay(100, _cts.Token).ConfigureAwait(false);
 
                 // 5) 行为循环
-                await BehaviorLoopAsync().ConfigureAwait(false);
+                if (_fighter) await FighterLoopAsync().ConfigureAwait(false);
+                else await BehaviorLoopAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
@@ -380,10 +415,10 @@ internal static class Program
                     }
                     else if (roll < 97)
                     {
-                        // 战斗
-                        if (_monsters.Count > 0)
+                        // 战斗（顺手打一下，不追怪）
+                        long target = PickNearestMonster(45f, out _, out _);
+                        if (target != 0)
                         {
-                            long target = _monsters[_rng.Next(_monsters.Count)];
                             await SendAsync(Msg.ReqAttack, new ReqAttack { TargetWorldId = target }).ConfigureAwait(false);
                             await SendAsync(Msg.ReqCast, new ReqCast { SkillId = 1001, TargetWorldId = target })
                                 .ConfigureAwait(false);
@@ -400,6 +435,107 @@ internal static class Program
                 }
                 catch (OperationCanceledException) { break; }
             }
+        }
+
+        /// <summary>
+        /// 战斗型 Bot：找最近的怪 → 走过去 → 贴脸普攻 + 火球循环。
+        /// <para>
+        /// 这条路径才是"真实 MMO 地图的战斗量级"：1000+ 玩家持续输出，
+        /// 而不是原来 7% 动作占比里再乘一堆 3 秒 sleep。
+        /// </para>
+        /// </summary>
+        private async Task FighterLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                try
+                {
+                    // 读条中不要移动：服务端把"读条中移动"判定为打断（ResCastInterrupt），
+                    // 真实玩家也不会边跑边读条。等 1.6 秒（火球读条 1.5s）再动。
+                    if (Environment.TickCount64 < _castingUntilMs)
+                    {
+                        await Task.Delay(120, _cts.Token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    long target = PickNearestMonster(50f, out float tx, out float tz);
+
+                    if (target == 0)
+                    {
+                        // 视野里没怪：往营地密集区走，换个地方找
+                        float wx = (float)(_rng.NextDouble() * 260 - 130);
+                        float wz = (float)(_rng.NextDouble() * 260 - 130);
+                        await SendAsync(Msg.ReqMoveTo, new ReqMoveTo { X = wx, Z = wz }).ConfigureAwait(false);
+                        await Task.Delay(1000 + _rng.Next(600), _cts.Token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    float dx = tx - _x;
+                    float dz = tz - _z;
+                    float dist = MathF.Sqrt(dx * dx + dz * dz);
+
+                    if (dist > 2.2f)
+                    {
+                        // 服务端按 12 米/秒走，不需要每 50ms 发一次；近了再加快
+                        await SendAsync(Msg.ReqMoveTo, new ReqMoveTo { X = tx, Z = tz }).ConfigureAwait(false);
+                        await Task.Delay(dist > 12f ? 350 : 180, _cts.Token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    await SendAsync(Msg.ReqAttack, new ReqAttack { TargetWorldId = target }).ConfigureAwait(false);
+
+                    long now = Environment.TickCount64;
+                    if (now - _lastCastMs >= 3200)
+                    {
+                        _lastCastMs = now;
+                        _castingUntilMs = now + 1600;
+                        await SendAsync(Msg.ReqCast, new ReqCast { SkillId = 1001, TargetWorldId = target })
+                            .ConfigureAwait(false);
+                    }
+
+                    await Task.Delay(280 + _rng.Next(120), _cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch { await Task.Delay(500, _cts.Token).ConfigureAwait(false); }
+            }
+        }
+
+        /// <summary>找半径内最近的活怪；同时顺手淘汰 10 秒没更新过的目标（多半已经死了）。</summary>
+        private long PickNearestMonster(float radius, out float tx, out float tz)
+        {
+            long best = 0;
+            float bestSq = radius * radius;
+            tx = 0;
+            tz = 0;
+
+            long now = Environment.TickCount64;
+            bool prune = now - _lastPruneMs > 5000;
+            if (prune) _lastPruneMs = now;
+
+            foreach (var kv in _monsters)
+            {
+                var spot = kv.Value;
+                // 怪物站着不动时不会发状态包，SeenMs 会一直不变；
+                // 这里只做"兜底淘汰"，真正失效靠 ResEntityLeave / ResDeath。
+                if (prune && now - spot.SeenMs > 30_000)
+                {
+                    _monsters.TryRemove(kv.Key, out _);
+                    continue;
+                }
+
+                float dx = spot.X - _x;
+                float dz = spot.Z - _z;
+                float d2 = dx * dx + dz * dz;
+                if (d2 < bestSq)
+                {
+                    bestSq = d2;
+                    best = kv.Key;
+                    tx = spot.X;
+                    tz = spot.Z;
+                }
+            }
+
+            return best;
         }
 
         private async Task SendAsync(uint msgId, IMessage msg)
@@ -466,14 +602,18 @@ internal static class Program
             if (header.MsgId == Msg.ResEntityStates)
                 Interlocked.Increment(ref _entityStateFrames);
 
-            // 压测不解析所有消息，只解析少量必要状态
+            // 压测不解析所有消息，只解析"战斗 Bot 决策需要的"这几类
             if (header.MsgId != Msg.ResEntityEnter
                 && header.MsgId != Msg.ResEnterAOI
+                && header.MsgId != Msg.ResEntityLeave
                 && header.MsgId != Msg.ResEnterScene
                 && header.MsgId != Msg.ResPlayerList
                 && header.MsgId != Msg.ResSelectPlayer
                 && header.MsgId != Msg.ResEntityStates
-                && header.MsgId != Msg.ResSyncStatus)
+                && header.MsgId != Msg.ResSyncStatus
+                && header.MsgId != Msg.ResMoveTo
+                && header.MsgId != Msg.ResDeath
+                && header.MsgId != Msg.ResCombatBatch)
                 return;
 
             IMessage msg;
@@ -494,24 +634,84 @@ internal static class Program
                     break;
 
                 case ResEntityStates m:
-                    Interlocked.Add(ref _entityStateEntries, m.States?.Length ?? 0);
+                {
+                    var states = m.States;
+                    if (states == null) break;
+
+                    Interlocked.Add(ref _entityStateEntries, states.Length);
+
+                    // 用状态包刷新已知怪物的位置（10Hz，比自己算省事且和服务端一致）
+                    long nowMs = Environment.TickCount64;
+                    for (int i = 0; i < states.Length; i++)
+                    {
+                        var st = states[i];
+                        if (!_monsters.TryGetValue(st.WorldId, out var spot)) continue;
+                        spot.X = st.Xcm * 0.01f;
+                        spot.Z = st.Zcm * 0.01f;
+                        spot.SeenMs = nowMs;
+                    }
                     break;
+                }
 
                 case ResSyncStatus m:
                     if (m.WorldId == _worldId) { _x = m.X; _z = m.Z; }
                     break;
 
-                case ResEntityEnter m2 when m2.Entity != null && m2.Entity.Kind == 2:
-                    lock (_monsters) { if (!_monsters.Contains(m2.Entity.WorldId)) _monsters.Add(m2.Entity.WorldId); }
-                    MarkMonster();
+                // 自己移动的 10Hz 权威位置，战斗 Bot 靠它判断"到没到攻击距离"
+                case ResMoveTo m:
+                    if (m.WorldId == _worldId) { _x = m.X; _z = m.Z; }
                     break;
 
+                case ResEntityEnter m2 when m2.Entity != null && m2.Entity.Kind == 2:
+                {
+                    _monsters[m2.Entity.WorldId] = new MonsterSpot
+                    {
+                        X = m2.Entity.X,
+                        Z = m2.Entity.Z,
+                        SeenMs = Environment.TickCount64,
+                    };
+                    MarkMonster();
+                    break;
+                }
+
                 case ResEnterAOI m3:
+                {
                     bool anyMonster = false;
+                    long nowAoi = Environment.TickCount64;
+
                     foreach (var e in m3.Entities ?? Array.Empty<EntityView>())
-                        if (e.Kind == 2) lock (_monsters) { _monsters.Add(e.WorldId); anyMonster = true; }
+                    {
+                        if (e.Kind != 2) continue;
+                        _monsters[e.WorldId] = new MonsterSpot { X = e.X, Z = e.Z, SeenMs = nowAoi };
+                        anyMonster = true;
+                    }
+
                     if (anyMonster) MarkMonster();
                     break;
+                }
+
+                case ResEntityLeave m4:
+                    _monsters.TryRemove(m4.WorldId, out _);
+                    break;
+
+                case ResDeath m5:
+                    _monsters.TryRemove(m5.WorldId, out _);
+                    break;
+
+                case ResCombatBatch m6:
+                {
+                    Interlocked.Increment(ref _combatBatches);
+                    var evts = m6.Events;
+                    if (evts == null) break;
+
+                    Interlocked.Add(ref _combatEvents, evts.Length);
+                    for (int i = 0; i < evts.Length; i++)
+                    {
+                        if (evts[i].Kind != CombatEventKind.Damage) continue;
+                        if (evts[i].AttackerWorldId == _worldId) Interlocked.Add(ref _damageDealt, evts[i].Amount);
+                    }
+                    break;
+                }
             }
         }
 

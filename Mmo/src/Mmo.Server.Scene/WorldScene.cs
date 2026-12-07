@@ -356,9 +356,12 @@ public sealed partial class WorldScene : SceneActor
         if (anyMoved && Frame % MmoConst.BroadcastEveryNTick == 0)
             BroadcastPositions();
 
-        // 5) 聚合边界：每 100ms 给每个玩家打一个状态包
+        // 5) 聚合边界：每 100ms 给每个玩家打一个状态包 + 一个战斗表现包
         if (Frame % MmoConst.AggregateEveryNTick == 0)
+        {
             _downlink.FlushStates((uint)Frame);
+            _downlink.FlushCombat();
+        }
     }
 
     private readonly TimerHeap _timers = new();

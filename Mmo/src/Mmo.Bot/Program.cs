@@ -521,6 +521,39 @@ internal static class Program
                 else { Stats.CastFail++; }
                 break;
 
+            // 战斗表现现在走批量包；Stats 口径保持不变，方便和旧日志对比
+            case ResCombatBatch m:
+            {
+                var evts = m.Events;
+                if (evts == null) break;
+
+                for (int i = 0; i < evts.Length; i++)
+                {
+                    var e = evts[i];
+                    switch (e.Kind)
+                    {
+                        case CombatEventKind.Damage:
+                            if (e.AttackerWorldId == _selfWorldId) Stats.DamageDealt += e.Amount;
+                            if (e.TargetWorldId == _selfWorldId)
+                            {
+                                Stats.DamageTaken += e.Amount;
+                                _selfHp = e.TargetHp;
+                            }
+                            if (e.TargetWorldId != _selfWorldId && World.TryGetValue(e.TargetWorldId, out var te2))
+                            {
+                                te2.Hp = e.TargetHp;
+                                if (e.TargetHp <= 0) World.TryRemove(e.TargetWorldId, out _);
+                            }
+                            break;
+
+                        case CombatEventKind.Heal:
+                            if (e.TargetWorldId == _selfWorldId) _selfHp = e.TargetHp;
+                            break;
+                    }
+                }
+                break;
+            }
+
             case ResCastStart _:
                 break;
 

@@ -150,6 +150,9 @@ public static class FightCmd
     public const ushort ResAuraChange = 106;    // Buff 增删改
     public const ushort ResDeath = 108;
     public const ushort ResRevive = 110;
+
+    /// <summary>战斗表现批量包（同一观察者、同一窗口内的伤害/治疗/读条合并）。</summary>
+    public const ushort ResCombatBatch = 112;
 }
 
 /// <summary>常用消息号的便捷常量。</summary>
@@ -176,7 +179,10 @@ public static class Msg
         || msgId == ResEntityLeave
         || msgId == ResSyncStatus
         || msgId == ResMoveTo
-        || msgId == ResEntityStates;
+        || msgId == ResEntityStates
+        // 战斗表现包也是"下一包自愈"的：HP 由实体状态包承载，
+        // 伤害数字丢了只影响观感，不该因为拥塞去挤掉交易/死亡这类关键消息。
+        || msgId == ResCombatBatch;
 
     public static readonly uint ReqPlayerList = MsgId.Make(Module.Player, PlayerCmd.ReqPlayerList);
     public static readonly uint ResPlayerList = MsgId.Make(Module.Player, PlayerCmd.ResPlayerList);
@@ -262,4 +268,5 @@ public static class Msg
     public static readonly uint ResAuraChange = MsgId.Make(Module.Fight, FightCmd.ResAuraChange);
     public static readonly uint ResDeath = MsgId.Make(Module.Fight, FightCmd.ResDeath);
     public static readonly uint ResRevive = MsgId.Make(Module.Fight, FightCmd.ResRevive);
+    public static readonly uint ResCombatBatch = MsgId.Make(Module.Fight, FightCmd.ResCombatBatch);
 }

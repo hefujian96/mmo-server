@@ -119,6 +119,7 @@ internal static class Program
             {
                 await System.Threading.Tasks.Task.Delay(5000).ConfigureAwait(false);
                 Log.Info($"[downlink] {_downlink.Stats}  玩家={_scene.OnlinePlayers} 怪物={_scene.MonsterCount}");
+                foreach (var line in _downlink.ProfileLines(_scene.OnlinePlayers)) Log.Info(line);
                 Log.Info($"[egress] {baseEgress.Stats}");
                 Log.Info($"[metrics] {Metrics.SceneSnapshot()}| {Metrics.Snapshot()}");
             }

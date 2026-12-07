@@ -92,6 +92,15 @@ public static class MmoConst
     /// <summary>按玩家聚合包的发送间隔（1/2 → 100ms）。</summary>
     public const int AggregateEveryNTick = 2;
 
+    /// <summary>
+    /// 场景内 MP 自然回复（每秒）。只有进图/复活/升级才回蓝的话，
+    /// 持续战斗压测里玩家放完 10 个技能就永久空蓝，战斗量级根本起不来。
+    /// </summary>
+    public const int MpRegenPerSec = 8;
+
+    /// <summary>MP 回复结算间隔（1/20 帧率 → 1 秒）。</summary>
+    public const int RegenEveryNTick = 20;
+
     /// <summary>AOI 格子大小（单位）。</summary>
     public const int AoiCellSize = 24;
 

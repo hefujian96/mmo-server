@@ -23,6 +23,18 @@ public sealed partial class WorldScene
 {
     private static readonly CombatConfig FallbackConfig = CombatConfig.Empty;
 
+    /// <summary>
+    /// 伤害/治疗数字的可见半径（米）。
+    /// <para>
+    /// 旧实现按 3×3 格（72×72 米方框）广播，1200 人时一个事件要发 ~80 条；
+    /// 伤害数字是纯表现，按半径裁剪后约 20 条。血条不依赖它——HP 走 10Hz 状态包。
+    /// </para>
+    /// </summary>
+    private const float CombatNoticeRadius = 20f;
+
+    /// <summary>读条/打断的可见半径。动作比伤害数字稍微远一点更自然。</summary>
+    private const float CastNoticeRadius = 30f;
+
     /// <summary>战斗配置（可从外部替换做热更）。</summary>
     private CombatConfig _config;
     public CombatConfig Config => _config ?? FallbackConfig;
@@ -121,9 +133,23 @@ public sealed partial class WorldScene
         UpdateAuras(nowMs);
         UpdateMonsters(nowMs, ref anyMoved);
         UpdateDrops(nowMs);
+        if (Frame % MmoConst.RegenEveryNTick == 0) UpdateRegen();
 
         // 怪物状态同步 2Hz；具体条目还会做"有变化才发"过滤
         if (Frame % MmoConst.MonsterStateEveryNTick == 0) BroadcastMonsterStates();
+    }
+
+    /// <summary>每秒一次的 MP 回复。没有它，持续战斗的玩家会永久空蓝。</summary>
+    private void UpdateRegen()
+    {
+        int gain = MmoConst.MpRegenPerSec;
+        if (gain <= 0) return;
+
+        foreach (var p in _players.Values)
+        {
+            if (!p.IsAlive) continue;
+            if (p.Mp < p.MaxMp) p.Mp = Math.Min(p.MaxMp, p.Mp + gain);
+        }
     }
 
     // ---------------------------------------------------------------- Buff
@@ -412,7 +438,9 @@ public sealed partial class WorldScene
             Num = num,
             InstanceId = instanceId,
             OwnerPlayerId = ownerPlayerId,
-            ExpireMs = NowMs + 60_000,   // 60 秒后消失
+            // 25 秒后消失：战斗量级拉起来以后，60 秒会让地图上同时躺着几千个掉落物，
+            // 每个掉落物都是 AOI 实体，进出视野都要发消息，纯属自找负载。
+            ExpireMs = NowMs + 25_000,
         };
         node.Entity = d;
 
@@ -515,15 +543,16 @@ public sealed partial class WorldScene
             };
             p.Cast.TimerHandle = _timers.Schedule(Frame, frames, p.PlayerId, p.Generation, TimerKind.CastEnd, skillId);
 
-            // 广播读条
-            var start = new ResCastStart
+            // 读条表现进战斗批量包（100ms 合并，半径 30 米）；
+            // 施法者本人不需要——下面那条 ResCast 已经立刻回了。
+            BroadcastCombat(p.Node, new CombatEventWire
             {
-                CasterWorldId = p.WorldId,
-                SkillId = skillId,
+                Kind = CombatEventKind.CastStart,
+                AttackerWorldId = p.WorldId,
                 TargetWorldId = p.TargetWorldId,
-                CastTimeMs = (int)(skill.CastTime * 1000f),
-            };
-            SendToAll(p, Msg.ResCastStart, start);
+                SkillId = skillId,
+                Param = (int)(skill.CastTime * 1000f),
+            }, radius: CastNoticeRadius, includeAttacker: false);
         }
         else
         {
@@ -1017,11 +1046,12 @@ public sealed partial class WorldScene
                     var node = NodeOfWorldId(e.TargetWorldId);
                     if (node == null) break;
 
-                    var msg = new ResDamage
+                    var wire = new CombatEventWire
                     {
+                        Kind = CombatEventKind.Damage,
                         AttackerWorldId = e.AttackerWorldId,
                         TargetWorldId = e.TargetWorldId,
-                        Damage = e.Amount,
+                        Amount = e.Amount,
                         Crit = e.Crit,
                         Miss = e.Miss,
                         SkillId = e.SkillId,
@@ -1029,11 +1059,11 @@ public sealed partial class WorldScene
 
                     if (FindEntityByWorldId(e.TargetWorldId) is ICombatEntity t)
                     {
-                        msg.TargetHp = t.Hp;
-                        msg.TargetMaxHp = t.MaxHp;
+                        wire.TargetHp = t.Hp;
+                        wire.TargetMaxHp = t.MaxHp;
                     }
 
-                    BroadcastAround(node, Msg.ResDamage, msg);
+                    BroadcastCombat(node, wire, hpTarget: node.Entity as PlayerEntity);
                     break;
                 }
 
@@ -1042,17 +1072,21 @@ public sealed partial class WorldScene
                     var node = NodeOfWorldId(e.TargetWorldId);
                     if (node == null) break;
 
-                    var msg = new ResHeal
+                    var wire = new CombatEventWire
                     {
-                        CasterWorldId = e.AttackerWorldId,
+                        Kind = CombatEventKind.Heal,
+                        AttackerWorldId = e.AttackerWorldId,
                         TargetWorldId = e.TargetWorldId,
                         Amount = e.Amount,
                     };
-                    if (FindEntityByWorldId(e.TargetWorldId) is ICombatEntity t)
-                        msg.TargetHp = t.Hp;
-                    msg.TargetMaxHp = (FindEntityByWorldId(e.TargetWorldId) as ICombatEntity)?.MaxHp ?? 0;
 
-                    BroadcastAround(node, Msg.ResHeal, msg);
+                    if (FindEntityByWorldId(e.TargetWorldId) is ICombatEntity t)
+                    {
+                        wire.TargetHp = t.Hp;
+                        wire.TargetMaxHp = t.MaxHp;
+                    }
+
+                    BroadcastCombat(node, wire, hpTarget: node.Entity as PlayerEntity);
                     break;
                 }
 
@@ -1079,8 +1113,69 @@ public sealed partial class WorldScene
         }
     }
 
-    /// <summary>发给"能看到这个节点"的所有玩家（含自己）。</summary>
-    private void BroadcastAround(AoiNode node, uint msgId, IMessage msg)
+    /// <summary>
+    /// 伤害/治疗事件的可见压力测试：只发给目标周围 <see cref="CombatNoticeRadius"/> 内的玩家，
+    /// 并且合并进观察者的 <c>ResCombatBatch</c>，不再一条事件一个包。
+    /// <para>
+    /// 血条不依赖这个距离：被打的是玩家时，同时把 HP 写进 10Hz 的实体状态包，
+    /// 20 米外的观察者依然能看到正确血量。
+    /// </para>
+    /// </summary>
+    private void BroadcastCombat(AoiNode node, CombatEventWire wire, PlayerEntity hpTarget = null,
+                                 float radius = CombatNoticeRadius, bool includeAttacker = true)
+    {
+        var attacker = includeAttacker ? FindPlayerByWorldId(wire.AttackerWorldId) : null;
+        long attackerPid = attacker?.PlayerId ?? 0;
+
+        _grid.Query9(node, _nodeBuf0);
+        float r2 = radius * radius;
+        float nx = node.X;
+        float nz = node.Z;
+
+        for (int i = 0; i < _nodeBuf0.Count; i++)
+        {
+            var n = _nodeBuf0[i];
+            if (n.Kind != EntityKind.Player) continue;
+
+            var p = (PlayerEntity)n.Entity;
+
+            // 攻击者永远要看到自己的伤害数字，哪怕刚好在半径边缘外
+            if (p.PlayerId == attackerPid
+                || MonsterEntity.DistanceSq(p.X, p.Z, nx, nz) <= r2)
+            {
+                _downlink.StageCombat(p.PlayerId, wire);
+            }
+
+            if (hpTarget != null)
+                _downlink.StageHp(p.PlayerId, hpTarget.WorldId, hpTarget.Hp);
+        }
+    }
+
+    /// <summary>只发给半径内的玩家（读条/打断这类表现事件）。</summary>
+    private void BroadcastAroundRadius(AoiNode node, uint msgId, IMessage msg, float radius, long skipPlayerId = 0)
+    {
+        _broadcastIds.Clear();
+        _grid.Query9(node, _nodeBuf0);
+        float r2 = radius * radius;
+        float nx = node.X;
+        float nz = node.Z;
+
+        for (int i = 0; i < _nodeBuf0.Count; i++)
+        {
+            var n = _nodeBuf0[i];
+            if (n.Kind != EntityKind.Player) continue;
+
+            var p = (PlayerEntity)n.Entity;
+            if (p.PlayerId == skipPlayerId) continue;
+            if (MonsterEntity.DistanceSq(p.X, p.Z, nx, nz) > r2) continue;
+            _broadcastIds.Add(p.PlayerId);
+        }
+
+        if (_broadcastIds.Count > 0) _downlink.Broadcast(_broadcastIds, msgId, msg);
+    }
+
+    /// <summary>发给"能看到这个节点"的所有玩家（含自己，可指定排除某个玩家）。</summary>
+    private void BroadcastAround(AoiNode node, uint msgId, IMessage msg, long skipPlayerId = 0)
     {
         _broadcastIds.Clear();
         _grid.Query9(node, _nodeBuf0);
@@ -1088,17 +1183,27 @@ public sealed partial class WorldScene
         {
             var n = _nodeBuf0[i];
             if (n.Kind != EntityKind.Player) continue;
-            _broadcastIds.Add(((PlayerEntity)n.Entity).PlayerId);
+
+            long pid = ((PlayerEntity)n.Entity).PlayerId;
+            if (pid == skipPlayerId) continue;
+            _broadcastIds.Add(pid);
         }
 
         if (_broadcastIds.Count > 0) _downlink.Broadcast(_broadcastIds, msgId, msg);
     }
 
-    /// <summary>发给玩家自己 + 周围能看见他的人。</summary>
+    /// <summary>发给玩家自己 + 周围能看见他的人（自己不会重复收到）。</summary>
     private void SendToAll(PlayerEntity p, uint msgId, IMessage msg)
     {
         _downlink.Send(p.PlayerId, msgId, msg);
-        BroadcastAround(p.Node, msgId, msg);
+        BroadcastAround(p.Node, msgId, msg, skipPlayerId: p.PlayerId);
+    }
+
+    /// <summary>发给玩家自己 + 半径内的人（读条/打断用，表现事件不需要发满整个视野）。</summary>
+    private void SendToNear(PlayerEntity p, uint msgId, IMessage msg, float radius)
+    {
+        _downlink.Send(p.PlayerId, msgId, msg);
+        BroadcastAroundRadius(p.Node, msgId, msg, radius, skipPlayerId: p.PlayerId);
     }
 
     private void BroadcastMonsterStates()
@@ -1166,7 +1271,7 @@ public sealed partial class WorldScene
             SkillId = skillId,
             Reason = (byte)reason,
         };
-        SendToAll(p, Msg.ResCastInterrupt, msg);
+        SendToNear(p, Msg.ResCastInterrupt, msg, CastNoticeRadius);
     }
 
     /// <summary>读条被击退：取消原定时器，按剩余时间 ×(1+pushback) 重排。</summary>

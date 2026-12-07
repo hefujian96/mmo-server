@@ -103,7 +103,7 @@
       "id": 3001,
       "name": "野狼",
       "level": 1,
-      "maxHp": 120,
+      "maxHp": 1200,
       "attack": 12,
       "defense": 5,
       "critChance": 0.05,
@@ -120,7 +120,7 @@
       "id": 3002,
       "name": "山贼",
       "level": 3,
-      "maxHp": 300,
+      "maxHp": 3600,
       "attack": 20,
       "defense": 10,
       "critChance": 0.08,
@@ -155,13 +155,27 @@
   ],
 
   "spawns": [
-    { "mapId": 1, "templateId": 3001, "x": 18,  "z": 12,  "radius": 5, "maxCount": 2, "respawnSec": 15 },
-    { "mapId": 1, "templateId": 3001, "x": -22, "z": 18,  "radius": 5, "maxCount": 2, "respawnSec": 15 },
-    { "mapId": 1, "templateId": 3002, "x": 32,  "z": -20, "radius": 6, "maxCount": 1, "respawnSec": 30 },
-    { "mapId": 1, "templateId": 3001, "x": 60,  "z": 40,  "radius": 6, "maxCount": 3, "respawnSec": 20 },
-    { "mapId": 1, "templateId": 3001, "x": -50, "z": 70,  "radius": 6, "maxCount": 3, "respawnSec": 20 },
-    { "mapId": 1, "templateId": 3001, "x": 80,  "z": -60, "radius": 6, "maxCount": 2, "respawnSec": 20 },
-    { "mapId": 1, "templateId": 3002, "x": -80, "z": -80, "radius": 8, "maxCount": 2, "respawnSec": 45 },
-    { "mapId": 1, "templateId": 3002, "x": 120, "z": 110, "radius": 8, "maxCount": 2, "respawnSec": 45 }
+    { "mapId": 1, "templateId": 3001, "x": 64,  "z": 0,   "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 45,  "z": 45,  "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 0,   "z": 64,  "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -45, "z": 45,  "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -64, "z": 0,   "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -45, "z": -45, "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 0,   "z": -64, "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 45,  "z": -45, "radius": 14, "maxCount": 12, "respawnSec": 8 },
+
+    { "mapId": 1, "templateId": 3001, "x": 128, "z": 0,   "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 90,  "z": 90,  "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 0,   "z": 128, "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -90, "z": 90,  "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -128, "z": 0,  "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -90, "z": -90, "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 0,   "z": -128, "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 90,  "z": -90, "radius": 16, "maxCount": 12, "respawnSec": 8 },
+
+    { "mapId": 1, "templateId": 3002, "x": 96,  "z": 96,  "radius": 12, "maxCount": 12, "respawnSec": 14 },
+    { "mapId": 1, "templateId": 3002, "x": -96, "z": 96,  "radius": 12, "maxCount": 12, "respawnSec": 14 },
+    { "mapId": 1, "templateId": 3002, "x": -96, "z": -96, "radius": 12, "maxCount": 12, "respawnSec": 14 },
+    { "mapId": 1, "templateId": 3002, "x": 96,  "z": -96, "radius": 12, "maxCount": 12, "respawnSec": 14 }
   ]
 }
