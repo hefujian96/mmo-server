@@ -394,6 +394,9 @@ public sealed partial class WorldScene : SceneActor
     private readonly long[] _secPrev = new long[8];
     private long _secPrevFrame;
     private long _secPrevProfileTicks = Stopwatch.GetTimestamp();
+    private double _secPrevCpuMs;
+    private double _secPrevGcMs;
+    private static readonly Process SelfProcess = Process.GetCurrentProcess();
     private readonly object _secLock = new();
 
     private void MarkSection(int index, ref long mark)
@@ -434,8 +437,25 @@ public sealed partial class WorldScene : SceneActor
             _secPrevProfileTicks = nowTicks;
             double fps = winSec > 0 ? frames / winSec : 0;
 
-            var sb = new StringBuilder(256);
+            // 真算 vs 被抢占：进程 CPU / 帧 与 GC 暂停增量。
+            // 若 cpu 明显小于 sum，说明时间片被别的进程抢走了（压测时 1800 个 Bot 也在本机跑）。
+            double cpuMs = 0, gcMs = 0;
+            try
+            {
+                SelfProcess.Refresh();
+                double cpuNow = SelfProcess.TotalProcessorTime.TotalMilliseconds;
+                cpuMs = frames > 0 ? (cpuNow - _secPrevCpuMs) / frames : 0;
+                _secPrevCpuMs = cpuNow;
+            }
+            catch { }
+
+            double gcNow = GC.GetTotalPauseDuration().TotalMilliseconds;
+            gcMs = gcNow - _secPrevGcMs;
+            _secPrevGcMs = gcNow;
+
+            var sb = new StringBuilder(288);
             sb.Append($"n={frames} fps={fps:F1} sum={total + pump:F2}ms (pump={pump:F2} tick={total:F2}) | ");
+            sb.Append($"cpu={cpuMs:F2}ms gc={gcMs:F0}ms | ");
             sb.Append($"move={move:F2} combat={combat:F2} bcast={bcast:F2} down={down:F2} ");
             sb.Append($"timers={timers:F2} sweep={sweep:F2} other={other:F2}");
             return sb.ToString();
@@ -497,7 +517,11 @@ public sealed partial class WorldScene : SceneActor
 
         if (distSq <= step * step)
         {
-            FillObservers(p.Node, _obsBefore);
+            // S1：只有跨格才需要"移动前"的观察者集合。格内移动视野集合不变，
+            // 旧实现每次都 Query9（3×3 格），是帧耗时最大的一项。
+            if (WillCrossCell(p.Node, p.TargetX, p.TargetZ))
+                FillObservers(p.Node, _obsBefore);
+
             bool crossed = _grid.Move(p.Node, p.TargetX, p.TargetZ);
             p.Moving = false;
             p.Dir = MathF.Atan2(dx, dz);
@@ -522,10 +546,17 @@ public sealed partial class WorldScene : SceneActor
         p.Dir = MathF.Atan2(dx, dz);
 
         var before2 = _obsBefore;
-        FillObservers(p.Node, before2);
+        if (WillCrossCell(p.Node, nx, nz)) FillObservers(p.Node, before2);
         bool crossed2 = _grid.Move(p.Node, nx, nz);
         if (crossed2) OnCellChanged(p, before2);
     }
+
+    /// <summary>
+    /// 这一步是否会跨 AOI 格。用于跳过不必要的 3×3 查询——
+    /// 格内移动时视野集合与观察者集合都不变。
+    /// </summary>
+    private static bool WillCrossCell(AoiNode node, float nx, float nz)
+        => AoiGrid.ToCell(nx) != node.CellX || AoiGrid.ToCell(nz) != node.CellZ;
 
     private void OnCellChanged(PlayerEntity p, HashSet<long> beforeObservers)
     {

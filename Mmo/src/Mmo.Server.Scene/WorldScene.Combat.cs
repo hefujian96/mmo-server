@@ -346,7 +346,8 @@ public sealed partial class WorldScene
         m.MoveTargetX = nx;
         m.MoveTargetZ = nz;
 
-        FillObservers(m.Node, _obsBefore);
+        // S1：只有跨格才需要"移动前"的观察者集合，格内移动视野不变
+        if (WillCrossCell(m.Node, nx, nz)) FillObservers(m.Node, _obsBefore);
         bool crossed = _grid.Move(m.Node, nx, nz);
 
         if (crossed) NotifyEntityCrossCell(m.Node, _obsBefore, BuildView(m.Node));

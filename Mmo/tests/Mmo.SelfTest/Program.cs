@@ -45,10 +45,81 @@ internal static class Program
         TestCombatConfig();
         TestBackpack();
         TestPlayerDataAssets();
+        TestStatePacketWriter();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
         return _fail == 0 ? 0 : 1;
+    }
+
+    // ---------------------------------------------------------------- 状态包手写编码
+
+    /// <summary>
+    /// StatePacketWriter 必须和 protobuf-net 解出来的结果完全一致——
+    /// 它是手写 wire format，字段号/符号扩展写错就是静默的客户端错位。
+    /// </summary>
+    private static void TestStatePacketWriter()
+    {
+        Console.WriteLine("[状态包手写编码]");
+
+        var codec = new ProtobufNetCodec(MessageRegistry.CreateDefault());
+        int[] sizeBuf = null;
+
+        // 覆盖：负数坐标、负角度、超大 WorldId、HP=0、Flags=0、ServerTick 边界
+        var states = new[]
+        {
+            new EntityState
+            {
+                WorldId = 1_000_002_345, Xcm = -12_345, Zcm = 67_890, Dir = -157,
+                Hp = 1200, AiState = 3, TargetWorldId = 1_000_009_999, Flags = 0x0F,
+            },
+            new EntityState { WorldId = 5, Xcm = 0, Zcm = -1, Dir = 0, Hp = 0, AiState = 0, TargetWorldId = 0, Flags = 0 },
+            new EntityState { WorldId = 7, Xcm = 1, Zcm = 2, Dir = 314, Hp = 1, AiState = 1, TargetWorldId = 9, Flags = 1 },
+        };
+
+        foreach (uint tick in new uint[] { 0, 1, 127, 128, 65535 })
+        {
+            var body = StatePacketWriter.Encode(states, tick, ref sizeBuf);
+
+            var header = new FrameHeader(
+                (uint)(FrameHeader.Size + body.Length), Msg.ResEntityStates, 0,
+                FrameHeader.CurrentVersion, (byte)Channel.Reliable, 0, 0);
+
+            var decoded = codec.Decode(in header, body) as ResEntityStates;
+
+            bool ok = decoded != null
+                      && decoded.ServerTick == tick
+                      && decoded.States != null
+                      && decoded.States.Length == states.Length;
+
+            if (ok)
+            {
+                for (int i = 0; i < states.Length; i++)
+                {
+                    var a = states[i];
+                    var b = decoded.States[i];
+                    if (a.WorldId != b.WorldId || a.Xcm != b.Xcm || a.Zcm != b.Zcm || a.Dir != b.Dir
+                        || a.Hp != b.Hp || a.AiState != b.AiState || a.TargetWorldId != b.TargetWorldId
+                        || a.Flags != b.Flags)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+
+            Check($"手写编码往返一致 tick={tick}", ok);
+        }
+
+        // 空包：所有默认值都必须解码成默认实例（不能当失败）
+        var empty = StatePacketWriter.Encode(Array.Empty<EntityState>(), 0, ref sizeBuf);
+        var emptyHeader = new FrameHeader(
+            (uint)(FrameHeader.Size + empty.Length), Msg.ResEntityStates, 0,
+            FrameHeader.CurrentVersion, (byte)Channel.Reliable, 0, 0);
+        var emptyMsg = codec.Decode(in emptyHeader, empty) as ResEntityStates;
+
+        Check("空状态包可解码", emptyMsg != null);
+        Check("空状态包 States 为空", emptyMsg?.States == null || emptyMsg.States.Length == 0);
     }
 
     // ---------------------------------------------------------------- 断言

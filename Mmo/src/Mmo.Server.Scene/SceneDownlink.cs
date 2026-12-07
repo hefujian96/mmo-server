@@ -69,6 +69,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>单个玩家 outbox 的硬上限，防止极端视野churn 导致内存无界。</summary>
     private const int MaxOutboxStates = 256;
 
+    /// <summary>状态包手写编码用的临时长度数组（场景线程独占，复用）。</summary>
+    private int[] _stateSizeBuf = Array.Empty<int>();
+
     /// <summary>
     /// 每个网关的发送分片数（必须是 2 的幂）。
     /// <para>
@@ -572,6 +575,28 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             return;
         }
 
+        EnqueueEncoded(playerId, msgId, body);
+    }
+
+    /// <summary>
+    /// 已经编码好的包体直接入队（状态包走手写编码器，见 <see cref="StatePacketWriter"/>）。
+    /// </summary>
+    private void SendEncoded(long playerId, uint msgId, byte[] body)
+    {
+        if (!ShouldSend(playerId, msgId))
+        {
+            Interlocked.Increment(ref _throttled);
+            Interlocked.Increment(ref StatOf(msgId).Throttled);
+            return;
+        }
+
+        if (!TryReserveQueueSlot(msgId)) return;
+
+        EnqueueEncoded(playerId, msgId, body);
+    }
+
+    private void EnqueueEncoded(long playerId, uint msgId, byte[] body)
+    {
         _queue.Enqueue(new GatewayPushItem
         {
             PlayerId = playerId,
@@ -705,11 +730,10 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             var states = new EntityState[box.Dirty.Count];
             for (int i = 0; i < states.Length; i++) states[i] = box.Dirty[i];
 
-            Send(kv.Key, Msg.ResEntityStates, new ResEntityStates
-            {
-                States = states,
-                ServerTick = serverTick,
-            });
+            // 手写编码（protobuf-net 在这个包上约 30µs，手写 3~5µs）。
+            // 状态包是下行编码的大头：1800 人时占场景帧 28%。
+            var body = StatePacketWriter.Encode(states, serverTick, ref _stateSizeBuf);
+            SendEncoded(kv.Key, Msg.ResEntityStates, body);
 
             Interlocked.Increment(ref _statePackets);
             Interlocked.Add(ref _stateEntities, states.Length);
