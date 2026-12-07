@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Text;
 using Mmo.Core.Actor;
 using Mmo.Core.Diagnostics;
 using Mmo.Core.Timing;
@@ -111,6 +113,14 @@ public sealed partial class WorldScene : SceneActor
     // ---------------------------------------------------------------- 邮箱
 
     protected override void Handle(in SceneMessage msg)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        HandleCore(in msg);
+        _secTicks[7] += Stopwatch.GetTimestamp() - t0;
+    }
+
+    /// <summary>真正的消息分发（被 <see cref="Handle"/> 包一层计时）。</summary>
+    private void HandleCore(in SceneMessage msg)
     {
         TouchPlayer(msg.PlayerId);
 
@@ -315,6 +325,10 @@ public sealed partial class WorldScene : SceneActor
 
     public override void Tick(long nowMs)
     {
+        // 帧内分段计时（只统计，不影响逻辑）：0=total 1=sweep 2=timers 3=move 4=combat 5=bcast 6=down
+        long tFrame = Stopwatch.GetTimestamp();
+        long tMark = tFrame;
+
         Frame++;
 
         // 用真实时钟算本帧步长：进程被挂起/调度延迟时不会让角色瞬移一大步
@@ -330,6 +344,7 @@ public sealed partial class WorldScene : SceneActor
         // 0) 幽灵清理：网关崩溃后没人再 Touch，超过 TTL 就移除
         if (Frame % MmoConst.PlayerTimeoutScanEveryNTick == 0)
             SweepTimeouts();
+        MarkSection(1, ref tMark);
 
         // 1) 定时器（读条结束等）
         _timers.Collect(Frame, _dueBuf);
@@ -339,6 +354,7 @@ public sealed partial class WorldScene : SceneActor
             if (_players.TryGetValue(t.OwnerId, out var owner) && owner.Generation == t.Generation)
                 HandleTimer(owner, t);
         }
+        MarkSection(2, ref tMark);
 
         // 2) 推进玩家移动
         bool anyMoved = false;
@@ -348,19 +364,81 @@ public sealed partial class WorldScene : SceneActor
             StepMove(p, nowMs);
             if (p.Moving) anyMoved = true;
         }
+        MarkSection(3, ref tMark);
 
         // 3) 战斗/怪物/掉落
         CombatTick(nowMs, ref anyMoved);
+        MarkSection(4, ref tMark);
 
         // 4) 位置采样：自己 10Hz 校正；其他玩家写入 outbox（10Hz）
         if (anyMoved && Frame % MmoConst.BroadcastEveryNTick == 0)
             BroadcastPositions();
+        MarkSection(5, ref tMark);
 
         // 5) 聚合边界：每 100ms 给每个玩家打一个状态包 + 一个战斗表现包
         if (Frame % MmoConst.AggregateEveryNTick == 0)
         {
             _downlink.FlushStates((uint)Frame);
             _downlink.FlushCombat();
+        }
+        MarkSection(6, ref tMark);
+
+        _secTicks[0] += Stopwatch.GetTimestamp() - tFrame;
+    }
+
+    // ================================================================
+    //  帧内分段计时
+    // ================================================================
+
+    private readonly long[] _secTicks = new long[8];
+    private readonly long[] _secPrev = new long[8];
+    private long _secPrevFrame;
+    private long _secPrevProfileTicks = Stopwatch.GetTimestamp();
+    private readonly object _secLock = new();
+
+    private void MarkSection(int index, ref long mark)
+    {
+        long now = Stopwatch.GetTimestamp();
+        _secTicks[index] += now - mark;
+        mark = now;
+    }
+
+    private static double TicksToMs(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+    /// <summary>
+    /// 上一窗口的平均帧内分段耗时。只给日志线程调用。
+    /// <para>
+    /// 帧超预算时先看这一行："combat 大"是怪物 AI/AOI，"down 大"才是下行编码/入队。
+    /// </para>
+    /// </summary>
+    public string FrameProfile()
+    {
+        lock (_secLock)
+        {
+            long frames = Frame - _secPrevFrame;
+            if (frames <= 0) return "n=0";
+
+            double F(int i) => TicksToMs(_secTicks[i] - _secPrev[i]) / frames;
+
+            double total = F(0), sweep = F(1), timers = F(2), move = F(3);
+            double combat = F(4), bcast = F(5), down = F(6), pump = F(7);
+            double other = total - sweep - timers - move - combat - bcast - down;
+
+            for (int i = 0; i < _secTicks.Length; i++) _secPrev[i] = _secTicks[i];
+            _secPrevFrame = Frame;
+
+            // 注意：Metrics 里的 frame avg 是"自启动以来累计平均"，会把当前超载值稀释；
+            // 这里按窗口算 fps，才是此刻真实的调度频率（20Hz 目标）。
+            long nowTicks = Stopwatch.GetTimestamp();
+            double winSec = (nowTicks - _secPrevProfileTicks) / (double)Stopwatch.Frequency;
+            _secPrevProfileTicks = nowTicks;
+            double fps = winSec > 0 ? frames / winSec : 0;
+
+            var sb = new StringBuilder(256);
+            sb.Append($"n={frames} fps={fps:F1} sum={total + pump:F2}ms (pump={pump:F2} tick={total:F2}) | ");
+            sb.Append($"move={move:F2} combat={combat:F2} bcast={bcast:F2} down={down:F2} ");
+            sb.Append($"timers={timers:F2} sweep={sweep:F2} other={other:F2}");
+            return sb.ToString();
         }
     }
 
