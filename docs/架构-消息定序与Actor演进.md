@@ -1,5 +1,7 @@
 # 消息定序与 Actor 演进
 
+> **状态**：第 3 节的 v1（A 版）在 Mmo/；**C-lite 已在 Mmo-Clite-actor/ 实现**（ActorRuntime + Epoch 围栏 + Seq 校验 + 聊天频道 actor，自测 183/183）。
+
 > 本文记录"同一玩家的消息必须按到达顺序处理"这一不变量的**现行实现**，
 > 以及后续两个演进形态（C-lite / C-full）的完整设计，供未来迭代取用。
 
@@ -112,7 +114,7 @@ Task PickupAsync(long pid, long dropWorldId);
 
 ---
 
-## 4. C-lite：完整的 Actor 运行时（下一站）
+## 4. C-lite：完整的 Actor 运行时（已实现，见 `Mmo-Clite-actor/`）
 
 C-lite = 把 v1 的 `OrderedLanes` 升级为显式 Actor 抽象，**状态归属不变**。
 

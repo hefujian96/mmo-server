@@ -1,0 +1,474 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+
+using Mmo.Shared.Protocol;
+using ProtoBuf;
+using Mmo.Shared.Redis;
+
+namespace Mmo.Shared.Rpc;
+
+/// <summary>
+/// RPC 信封。复用游戏那套 16 字节帧头，消息体就是它。
+/// </summary>
+[ProtoContract]
+public sealed class RpcEnvelope : IMessage
+{
+    /// <summary>请求 id，用于响应关联。</summary>
+    [ProtoMember(1)] public long RequestId { get; set; }
+
+    /// <summary>服务名（base / center / trade / chat / data）。</summary>
+    [ProtoMember(2)] public string Service { get; set; } = "";
+
+    /// <summary>方法 id（每个服务自己编号）。</summary>
+    [ProtoMember(3)] public int Method { get; set; }
+
+    /// <summary>业务载荷（protobuf 序列化后的 request/response）。</summary>
+    [ProtoMember(4)] public byte[] Payload { get; set; }
+
+    /// <summary>幂等键：写操作必须带，接收方去重。</summary>
+    [ProtoMember(5)] public string OpId { get; set; } = "";
+
+    /// <summary>traceId，贯穿全链路。</summary>
+    [ProtoMember(6)] public string TraceId { get; set; } = "";
+
+    /// <summary>0 = 成功。</summary>
+    [ProtoMember(7)] public int Code { get; set; }
+
+    [ProtoMember(8)] public string Error { get; set; } = "";
+
+    /// <summary>true 表示这是响应。</summary>
+    [ProtoMember(9)] public bool IsResponse { get; set; }
+
+    /// <summary>
+    /// Actor key（C-lite）：请求要投递给哪个有序 actor。
+    /// 0 表示回退到从 OpId 里解析 playerId（兼容旧调用）。
+    /// </summary>
+    [ProtoMember(10)] public long ActorKey { get; set; }
+
+    /// <summary>会话围栏：重连后旧会话的在途消息带着更小的 epoch，接收端直接丢弃。</summary>
+    [ProtoMember(11)] public long Epoch { get; set; }
+
+    /// <summary>同一 actor 内的单调序号（由网关分配），用于重复/缺口检测。</summary>
+    [ProtoMember(12)] public long Seq { get; set; }
+}
+
+public enum RpcMethod : int
+{
+    // ---- Center: 公会 ----
+    GuildCreate = 101,
+    GuildApply = 102,
+    GuildApprove = 103,
+    GuildLeave = 104,
+    GuildInfo = 105,
+
+    // ---- Center: 好友 ----
+    FriendAdd = 201,
+    FriendRemove = 202,
+    FriendList = 203,
+
+    // ---- Center: 排行 ----
+    RankTop = 301,
+    RankMyRank = 302,
+
+    // ---- Trade: 拍卖 ----
+    AuctionList = 401,
+    AuctionSell = 402,
+    AuctionBuy = 403,
+    AuctionCancel = 404,
+
+    // ---- Trade: 邮件 ----
+    MailList = 501,
+    MailRead = 502,
+    MailClaim = 503,
+    MailSend = 504,
+
+    // ---- Base----
+    PlayerList = 1001,
+    SelectPlayer = 1002,
+    GetSpatial = 1003,
+    Backpack = 1004,
+    Equip = 1005,
+    Unequip = 1006,
+    DestroyItem = 1007,
+    SavePosition = 1008,
+    AddItem = 1009,
+    AddCoin = 1010,
+    GainExp = 1011,
+    Offline = 1012,
+
+    /// <summary>托管：从背包原子扣走一件物品，返回 tid/num（拍卖上架用）。</summary>
+    EscrowItem = 1013,
+
+    // ---- Scene----
+    EnterScene = 2001,
+    LeaveScene = 2002,
+    MoveTo = 2003,
+    CastSkill = 2004,
+    MeleeAttack = 2005,
+    PickupDrop = 2006,
+    SetTargetId = 2007,
+
+    /// <summary>网关 → 场景：下行拥塞反馈（背压）。</summary>
+    SetCongestion = 2008,
+
+    /// <summary>网关 → 场景：玩家存活心跳（防幽灵，TTL 兜底）。</summary>
+    SceneTouch = 2009,
+
+    /// <summary>Base → Data：写一批变更。</summary>
+    DataWriteBatch = 3001,
+
+    /// <summary>场景 → 网关：反向批量推送。</summary>
+    GatewayPush = 2100,
+
+    // ---- Chat ----
+    ChatSend = 601,
+    ChatHistory = 602,
+}
+
+/// <summary>
+/// 进程内服务注册表：静态 services.json 载入后的落点。
+/// </summary>
+public sealed class ServiceRegistry
+{
+    private static readonly ConcurrentDictionary<string, (string host, int port)> _map = new();
+
+    public static void Register(string service, string host, int port) => _map[service] = (host, port);
+
+    public static bool TryResolve(string service, out string host, out int port)
+    {
+        if (_map.TryGetValue(service, out var v)) { host = v.host; port = v.port; return true; }
+        host = null; port = 0; return false;
+    }
+
+    public static IReadOnlyDictionary<string, (string host, int port)> All => _map;
+}
+
+/// <summary>
+/// RPC 服务端：一个 TCP 监听 + 方法表。
+/// <para>
+/// 幂等：写操作带 OpId，<see cref="OpCache"/> 记住最近的结果，重复请求直接返回上次结果。
+/// </para>
+/// </summary>
+public sealed class RpcServer : IDisposable
+{
+    public const int MaxFrame = 256 * 1024;
+
+    private readonly string _service;
+    private readonly int _port;
+    private readonly MessageRegistry _registry = MessageRegistry.CreateDefault();
+    private readonly ProtobufNetCodec _codec;
+
+    private readonly Dictionary<int, Func<RpcEnvelope, RpcEnvelope>> _handlers = new();
+
+    /// <summary>
+    /// 异步处理器。用于内部有 async/await 的方法——
+    /// 同步处理器里 <c>.GetAwaiter().GetResult()</c> 会阻塞线程池线程，
+    /// 高并发下把池吃光就会导致 accept 停滞。
+    /// </summary>
+    private readonly Dictionary<int, Func<RpcEnvelope, Task<RpcEnvelope>>> _asyncHandlers = new();
+
+    /// <summary>幂等缓存的锁。</summary>
+    private readonly object _opLock = new();
+    private readonly ConcurrentDictionary<string, RpcEnvelope> _opCache = new();
+    private readonly Queue<string> _opOrder = new();
+
+    private Socket _listener;
+    private CancellationTokenSource _cts;
+    private RedisServiceRegistry _discovery;
+
+    /// <summary>诊断：从"收到请求"到"handler 真正开始执行"的排队耗时。</summary>
+    private long _queueTicks;
+    private long _dispatchCount;
+
+    public double AvgQueueMs
+    {
+        get
+        {
+            long n = Interlocked.Read(ref _dispatchCount);
+            return n <= 0 ? 0 : Interlocked.Read(ref _queueTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / n;
+        }
+    }
+
+    public string Name => _service;
+    public int Port => _port;
+    public int MethodCount => _handlers.Count + _asyncHandlers.Count;
+
+    public RpcServer(string service, int port)
+    {
+        _service = service;
+        _port = port;
+        _codec = new ProtobufNetCodec(_registry);
+        _registry.Add(Msg.RpcEnvelopeId, typeof(RpcEnvelope));
+    }
+
+    public void Register(RpcMethod method, Func<RpcEnvelope, RpcEnvelope> handler)
+        => _handlers[(int)method] = handler;
+
+    /// <summary>注册异步处理器（推荐用于任何会碰 IO 的方法）。</summary>
+    public void Register(RpcMethod method, Func<RpcEnvelope, Task<RpcEnvelope>> handler)
+        => _asyncHandlers[(int)method] = handler;
+
+    public void Start()
+    {
+        _cts = new CancellationTokenSource();
+
+        _listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        _listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        _listener.Bind(new IPEndPoint(IPAddress.Any, _port));
+        _listener.Listen(128);
+
+        ServiceRegistry.Register(_service, "127.0.0.1", _port);
+
+        // 启动自检：Redis 必须可用，否则拒绝启动（服务发现依赖它）
+        RedisBus.RequireAvailable(_service);
+        _discovery = new RedisServiceRegistry(_service, "127.0.0.1", _port);
+        _discovery.Start();
+
+        _ = Task.Run(() => AcceptLoop(_cts.Token));
+        RpcLog.Info($"[rpc] {_service} 监听 :{_port}，方法 {_handlers.Count + _asyncHandlers.Count} 个");
+    }
+
+    private async Task AcceptLoop(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            Socket socket;
+            try { socket = await _listener.AcceptAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex) { RpcLog.Error("[rpc] accept failed", ex); continue; }
+
+            _ = Task.Run(() => ServeAsync(socket, ct));
+        }
+    }
+
+    private async Task ServeAsync(Socket socket, CancellationToken ct)
+    {
+        using (socket)
+        {
+            var buf = new byte[64 * 1024];
+            int len = 0;
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    int n = await socket.ReceiveAsync(buf.AsMemory(len), SocketFlags.None, ct).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    len += n;
+
+                    int offset = 0;
+                    while (len - offset >= FrameHeader.Size)
+                    {
+                        var span = buf.AsSpan(offset, len - offset);
+                        if (!FrameHeader.TryRead(span, out var header)) return;
+
+                        int total = (int)header.Length;
+                        if (span.Length < total) break;
+
+                        var req = _codec.Decode(in header, span.Slice(FrameHeader.Size, total - FrameHeader.Size)) as RpcEnvelope;
+                        offset += total;
+
+                        if (req == null) continue;
+
+                        // **读与处理解耦**：读到就派发，响应按 RequestId 回给客户端（顺序无关）。
+                        // 处理完再读下一个请求会让同一条连接上的请求完全串行。
+                        Dispatch(socket, req, ct);
+                    }
+
+                    if (offset > 0)
+                    {
+                        int remain = len - offset;
+                        if (remain > 0) Buffer.BlockCopy(buf, offset, buf, 0, remain);
+                        len = remain;
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { RpcLog.Debug($"[rpc] serve error: {ex.Message}"); }
+        }
+    }
+
+    /// <summary>每条连接一把发送锁：多个 handler 并发完成时要串行写 socket。</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Socket, SemaphoreSlim> _sendGates = new();
+
+    /// <summary>C-lite：按 ActorKey（playerId / teamId / channelId）串行派发 + 围栏 + 序号校验。</summary>
+    private readonly Concurrency.ActorRuntime _actors = new(64);
+
+    /// <summary>Actor 运行时诊断（actor 数/投递/执行/stale/dupSeq/gaps/拒绝/最大队列）。</summary>
+    public string LaneStats => _actors.Stats;
+
+    /// <summary>
+    /// 按 key（playerId）有序派发。**同一个玩家的请求严格串行、按到达顺序执行**。
+    /// <para>
+    /// 之前是每个请求一个 <c>Task.Run</c>：字节顺序对了，但 handler 里的
+    /// <c>_scene.Post(...)</c> 顺序由线程池调度决定，于是"移动 → 施法"可能被反过来处理。
+    /// </para>
+    /// <para>
+    /// key 从 <c>OpId</c> 里的 pid 解析；没有 OpId 的请求（如场景下行推送批次）走共享车道，
+    /// 保证批次之间也有序。
+    /// </para>
+    /// </summary>
+    private void Dispatch(Socket socket, RpcEnvelope req, CancellationToken ct)
+    {
+        long queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // ActorKey 优先；没带就回退到 OpId 里的 pid（兼容旧客户端代码）
+        long key = req.ActorKey != 0 ? req.ActorKey : RpcCodec.PidOf(req.OpId);
+
+        var r = _actors.Post(key, req.Epoch, req.Seq, () => ExecuteAsync(socket, req, ct, queuedAt));
+        if (r == Concurrency.ActorRuntime.PostResult.Accepted) return;
+
+        if (r == Concurrency.ActorRuntime.PostResult.Rejected)
+        {
+            // actor 数超上限（极端情况）：降级为并发执行，至少不丢请求
+            _ = Task.Run(() => ExecuteAsync(socket, req, ct, queuedAt), ct);
+            return;
+        }
+
+        // stale / 重复序号：**必须回一个响应**，否则调用方会一直等到超时
+        _ = Task.Run(() => RejectAsync(socket, req, r, ct), ct);
+    }
+
+    private async Task RejectAsync(Socket socket, RpcEnvelope req,
+                                   Concurrency.ActorRuntime.PostResult reason, CancellationToken ct)
+    {
+        var resp = new RpcEnvelope
+        {
+            RequestId = req.RequestId,
+            IsResponse = true,
+            Service = req.Service,
+            TraceId = req.TraceId,
+            Code = reason == Concurrency.ActorRuntime.PostResult.StaleEpoch ? 409 : 0,
+            Error = reason == Concurrency.ActorRuntime.PostResult.StaleEpoch ? "stale epoch" : "duplicate seq",
+        };
+
+        try
+        {
+            var gate = _sendGates.GetOrAdd(socket, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try { await SendAsync(socket, resp, ct).ConfigureAwait(false); }
+            finally { gate.Release(); }
+        }
+        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task ExecuteAsync(Socket socket, RpcEnvelope req, CancellationToken ct, long queuedAt)
+    {
+        {
+            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            Interlocked.Increment(ref _dispatchCount);
+            Interlocked.Add(ref _queueTicks, startedAt - queuedAt);
+            try
+            {
+                var resp = await HandleAsync(req).ConfigureAwait(false);
+                resp.RequestId = req.RequestId;
+                resp.IsResponse = true;
+                resp.Service = req.Service;
+                resp.TraceId = req.TraceId;
+
+                var gate = _sendGates.GetOrAdd(socket, _ => new SemaphoreSlim(1, 1));
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try { await SendAsync(socket, resp, ct).ConfigureAwait(false); }
+                finally { gate.Release(); }
+            }
+            catch (ObjectDisposedException) { }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { RpcLog.Error($"[rpc] 派发失败 {req.Method}", ex); }
+        }
+    }
+
+    private async Task<RpcEnvelope> HandleAsync(RpcEnvelope req)
+    {
+        // 幂等：key 必须包含 Method——同一个 OpId 用在不同方法上不能互相命中。
+        // （曾经只按 OpId 缓存，导致 SavePosition 的结果把 Offline 吞掉。）
+        string opKey = string.IsNullOrEmpty(req.OpId) ? null : req.Method + "|" + req.OpId;
+
+        if (opKey != null)
+        {
+            RpcEnvelope cached = null;
+            lock (_opLock) { _opCache.TryGetValue(opKey, out cached); }
+
+            if (cached != null)
+            {
+                RpcLog.Debug($"[rpc] 幂等命中 {req.Service}/{req.Method} op={req.OpId}");
+                return new RpcEnvelope { Code = cached.Code, Payload = cached.Payload, IsResponse = true };
+            }
+        }
+
+        RpcEnvelope resp;
+
+        if (_asyncHandlers.TryGetValue(req.Method, out var asyncHandler))
+        {
+            try { resp = await asyncHandler(req).ConfigureAwait(false) ?? new RpcEnvelope(); }
+            catch (Exception ex)
+            {
+                RpcLog.Error($"[rpc] {req.Service}/{req.Method} 处理失败（async）", ex);
+                return new RpcEnvelope { Code = 500, Error = ex.Message };
+            }
+        }
+        else if (_handlers.TryGetValue(req.Method, out var handler))
+        {
+            try { resp = handler(req) ?? new RpcEnvelope(); }
+            catch (Exception ex)
+            {
+                RpcLog.Error($"[rpc] {req.Service}/{req.Method} 处理失败", ex);
+                return new RpcEnvelope { Code = 500, Error = ex.Message };
+            }
+        }
+        else
+        {
+            return new RpcEnvelope { Code = 404, Error = $"method {req.Method} not found" };
+        }
+
+        if (opKey != null)
+        {
+            lock (_opLock)
+            {
+            _opCache[opKey] = new RpcEnvelope { Code = resp.Code, Payload = resp.Payload };
+            _opOrder.Enqueue(opKey);
+
+            // 只保留最近 1 万个幂等键
+            while (_opOrder.Count > 10000)
+            {
+                var old = _opOrder.Dequeue();
+                _opCache.TryRemove(old, out _);
+            }
+            }
+        }
+
+        return resp;
+    }
+
+    private async Task SendAsync(Socket socket, RpcEnvelope msg, CancellationToken ct)
+    {
+        // ⚠️ 这里曾经是 `new byte[MaxFrame]`（256KB）：**每个 RPC 响应**都分配一个 256KB 大对象，
+        // 直接进 LOH（大对象堆）。场景每秒处理几千个 MoveTo/Attack，就是几百 MB/s 的 LOH 分配，
+        // 进而把 GC 逼成"每次都是全量回收"（实测 gcN 60/60/60、GC 占墙钟 14~18%）。
+        // 改为池化 + 直接从池化缓冲发送（顺带省掉一次整包拷贝）。
+        var scratch = System.Buffers.ArrayPool<byte>.Shared.Rent(MaxFrame);
+        try
+        {
+            int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, msg, scratch);
+            if (n <= 0) return;
+
+            await socket.SendAsync(scratch.AsMemory(0, n), SocketFlags.None, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
+
+    public void Dispose()
+    {
+        try { _discovery?.Dispose(); } catch { }
+        try { _cts?.Cancel(); } catch { }
+        try { _listener?.Close(); } catch { }
+    }
+}

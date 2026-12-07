@@ -1,0 +1,11 @@
+{
+  "login":   { "host": "127.0.0.1", "port": 8080 },
+  "gateway": { "host": "127.0.0.1", "port": 7001 },
+  "gatewayrpc": { "host": "127.0.0.1", "port": 7002 },
+  "base":    { "host": "127.0.0.1", "port": 7201 },
+  "scene":   { "host": "127.0.0.1", "port": 7202 },
+  "data":    { "host": "127.0.0.1", "port": 7203 },
+  "center":  { "host": "127.0.0.1", "port": 7204 },
+  "trade":   { "host": "127.0.0.1", "port": 7205 },
+  "chat":    { "host": "127.0.0.1", "port": 7206 }
+}

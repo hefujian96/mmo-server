@@ -1,0 +1,281 @@
+using System;
+using System.Text;
+using System.Threading;
+using Mmo.Core.Diagnostics;
+using Mmo.Game.Combat;
+using Mmo.Game.Items;
+using Mmo.Server.Core.Base;
+using Mmo.Server.Data;
+using Mmo.Shared.Common;
+using Mmo.Shared.Messages;
+using Mmo.Shared.Protocol;
+using Mmo.Shared.Rpc;
+using Mmo.Shared.Redis;
+
+namespace Mmo.Server.BaseHost;
+
+/// <summary>
+/// Base 进程。
+/// <para>
+/// 职责：**玩家长期数据**——角色列表、选角、空间快照、背包、装备、金币、经验。
+/// 不碰：网络、场景、战斗、拍卖邮件（那些在别的进程）。
+/// </para>
+/// <para>
+/// 只通过 RPC 对外；所有写库走 DataService（批量/分级/背压）。
+/// </para>
+/// </summary>
+internal static class Program
+{
+    private const string DefaultCs =
+        "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
+        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=20;";
+
+    private static IPlayerStore _store;
+    private static BaseService _base;
+    private static AssetService _assets;
+    private static DataService _data;
+    private static RpcServer _rpc;
+
+    private static int Main(string[] args)
+    {
+        try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        Log.MinLevel = LogLevel.Info;
+
+        var baseDir = AppContext.BaseDirectory;
+        var catalogPath = ServiceCatalog.FindDefault(baseDir);
+        if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
+
+        int port = args.Length > 0 ? int.Parse(args[0]) : 7201;
+        string cs = Environment.GetEnvironmentVariable("MMO_MYSQL") ?? DefaultCs;
+
+        ItemIdGen.Configure(1);
+
+        // Base 仍有 10 个同步 RPC 处理器，高并发下需要池线程兜底。
+        ThreadPool.GetMinThreads(out int bw, out int bio);
+        ThreadPool.SetMinThreads(Math.Max(bw, 200), Math.Max(bio, 200));
+
+        Log.Info("================ Base 启动 ================");
+
+        // 只允许 MySQL：连不上直接失败退出，不做文件兜底
+        try
+        {
+            _store = StoreFactory.Create(cs);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[base] 存储初始化失败，拒绝启动：{ex.Message}");
+            return 1;
+        }
+
+        // Data 是独立进程：Base 只攒批，SQL 由 DataHost 执行
+        _data = new DataService(cs, new RemoteDataWriter());
+        _data.Start();
+
+        _base = new BaseService(_store, _data);
+
+        var itemCfgPath = ItemConfig.FindDefaultFile(baseDir);
+        var itemCfg = itemCfgPath != null ? ItemConfig.LoadFromFile(itemCfgPath) : null;
+        itemCfg ??= ItemConfig.Empty;
+        ItemConfig.Current = itemCfg;
+
+        var repo = new PlayerDataRepository(cs, itemCfg);
+        _assets = new AssetService(repo, _data, itemCfg);
+
+        _rpc = new RpcServer("base", port);
+        Register();
+        _rpc.Start();
+
+        Log.Info($"[base] 端口 {port}，方法 {_rpc.MethodCount} 个，存储={_store.Kind}");
+        Log.Info("================ 启动完成 ================");
+
+        using var stop = new ManualResetEventSlim(false);
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; Shutdown(); stop.Set(); };
+
+        try
+        {
+            var reg = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+                System.Runtime.InteropServices.PosixSignal.SIGTERM,
+                ctx => { ctx.Cancel = true; Shutdown(); stop.Set(); });
+            stop.Wait();
+            reg.Dispose();
+        }
+        catch (PlatformNotSupportedException)
+        {
+            stop.Wait();
+        }
+
+        return 0;
+    }
+
+    private static void Shutdown()
+    {
+        Log.Info("[base] 正在关闭…");
+        try { _rpc?.Dispose(); } catch { }
+        try { _assets?.Dispose(); } catch { }
+        try { _data?.Dispose(); } catch { }
+        Log.Info("[base] 关闭完成");
+    }
+
+    // =================================================================
+    //  RPC 注册
+    // =================================================================
+
+    private static void Register()
+    {
+        _rpc.Register(RpcMethod.PlayerList, async env =>
+        {
+            long acc = RpcCodec.AccOf(env.OpId);
+            var r = await _base.GetPlayerListAsync(acc).ConfigureAwait(false);
+            return Ok(new ResPlayerList { Code = r.Code, Players = r.Players });
+        });
+
+        _rpc.Register(RpcMethod.SelectPlayer, async env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var r = await _base.SelectPlayerAsync(pid).ConfigureAwait(false);
+            return Ok(new ResSelectPlayer
+            {
+                Code = r.Code,
+                Player = r.Player,
+                Hp = r.Hp,
+                MaxHp = r.MaxHp,
+                Mp = r.Mp,
+                MaxMp = r.MaxMp,
+            });
+        });
+
+        _rpc.Register(RpcMethod.GetSpatial, async env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<RpcSpatialReq>(env.Payload);
+            var s = await _base.GetSpatialAsync(pid, req.MapId).ConfigureAwait(false);
+
+            if (s == null) return Ok(new RpcSpatialResp { Code = ErrorCode.PlayerNotFound });
+
+            // 玩家进图时刷新排行（Base 拥数据，直接写 ZSET）
+            var pd = _assets.Get(pid);
+            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
+
+            return Ok(new RpcSpatialResp
+            {
+                Code = ErrorCode.Ok,
+                PlayerId = s.PlayerId,
+                AccountId = s.AccountId,
+                Name = s.Name,
+                Level = s.Level,
+                Hp = s.Hp,
+                MaxHp = s.MaxHp,
+                Mp = s.Mp,
+                MaxMp = s.MaxMp,
+                MapId = s.MapId,
+                X = s.X,
+                Z = s.Z,
+            });
+        });
+
+        _rpc.Register(RpcMethod.Backpack, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            return Ok(_assets.GetBackpack(pid));
+        });
+
+        _rpc.Register(RpcMethod.Equip, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<ReqEquip>(env.Payload);
+            string trace = RpcCodec.TraceOf(env.OpId);
+
+            int code = _assets.Equip(pid, req.InstanceId, trace);
+            _assets.GetEquipSummary(pid, out int atk, out int def, out int mhp);
+
+            return Ok(new ResEquip
+            {
+                Code = code,
+                InstanceId = req.InstanceId,
+                Attack = atk,
+                Defense = def,
+                MaxHp = mhp,
+            });
+        });
+
+        _rpc.Register(RpcMethod.Unequip, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<ReqUnequip>(env.Payload);
+            int code = _assets.Unequip(pid, req.Slot, RpcCodec.TraceOf(env.OpId));
+            return Ok(new ResUnequip { Code = code, Slot = req.Slot });
+        });
+
+        _rpc.Register(RpcMethod.DestroyItem, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<ReqDestroyItem>(env.Payload);
+            int code = _assets.Destroy(pid, req.InstanceId, req.Num, RpcCodec.TraceOf(env.OpId));
+            return Ok(new ResDestroyItem { Code = code, InstanceId = req.InstanceId });
+        });
+
+        _rpc.Register(RpcMethod.SavePosition, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<RpcSavePosReq>(env.Payload);
+            _base.SavePosition(pid, req.MapId, req.X, req.Z);
+            return Ok(new RpcAck());
+        });
+
+        _rpc.Register(RpcMethod.AddItem, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<RpcAddItemReq>(env.Payload);
+            string trace = RpcCodec.TraceOf(env.OpId);
+
+            int code = _assets.AddItem(pid, req.Tid, req.Num,
+                string.IsNullOrEmpty(req.Reason) ? "rpc_add" : req.Reason, trace);
+
+            return Ok(new RpcAck { Code = code });
+        });
+
+        _rpc.Register(RpcMethod.AddCoin, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<RpcAddCoinReq>(env.Payload);
+            int code = _assets.AddCoin(pid, req.Delta,
+                string.IsNullOrEmpty(req.Reason) ? "rpc_coin" : req.Reason, RpcCodec.TraceOf(env.OpId));
+
+            var pd = _assets.Get(pid);
+            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
+
+            return Ok(new RpcAck { Code = code });
+        });
+
+        _rpc.Register(RpcMethod.GainExp, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<RpcGainExpReq>(env.Payload);
+            _base.GainExp(pid, req.Exp, req.Level);
+
+            var pd = _assets.Get(pid);
+            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
+
+            return Ok(new RpcAck());
+        });
+
+        _rpc.Register(RpcMethod.EscrowItem, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            var req = RpcCodec.Deserialize<RpcEscrowReq>(env.Payload);
+
+            int code = _assets.Escrow(pid, req.InstanceId, out int tid, out int num);
+            return Ok(new RpcEscrowResp { Code = code, Tid = tid, Num = num });
+        });
+
+        _rpc.Register(RpcMethod.Offline, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            _base.MarkOffline(pid);
+            _assets.Unload(pid);
+            return Ok(new RpcAck());
+        });
+    }
+
+    private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };
+}

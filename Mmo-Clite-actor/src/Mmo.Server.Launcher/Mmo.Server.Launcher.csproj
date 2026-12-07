@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Mmo.Server.Gateway\Mmo.Server.Gateway.csproj" />
+    <ProjectReference Include="..\Mmo.Server.Core\Mmo.Server.Core.csproj" />
+    <ProjectReference Include="..\Mmo.Server.Scene\Mmo.Server.Scene.csproj" />
+    <ProjectReference Include="..\Mmo.Server.Global\Mmo.Server.Global.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 配置文件随输出走：这样 bin/ 和 publish/ 里都能直接读到，不用靠相对路径猜 -->
+    <None Include="..\..\server.json" Link="server.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+</Project>

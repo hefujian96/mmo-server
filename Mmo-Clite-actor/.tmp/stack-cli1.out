@@ -1,0 +1,20 @@
+================ dev stack [cli1] ================
+[start] data       pid=34988  log=D:\HuaweiMoveData\Users\hefujian\Desktop\网关模式分区部署服务端\Mmo-Clite-actor\.tmp\logs\cli1\cli1-data.log
+[start] base       pid=24660  log=D:\HuaweiMoveData\Users\hefujian\Desktop\网关模式分区部署服务端\Mmo-Clite-actor\.tmp\logs\cli1\cli1-base.log
+[start] scene      pid=5732   log=D:\HuaweiMoveData\Users\hefujian\Desktop\网关模式分区部署服务端\Mmo-Clite-actor\.tmp\logs\cli1\cli1-scene.log
+[start] center     pid=34712  log=D:\HuaweiMoveData\Users\hefujian\Desktop\网关模式分区部署服务端\Mmo-Clite-actor\.tmp\logs\cli1\cli1-center.log
+[start] trade      pid=19024  log=D:\HuaweiMoveData\Users\hefujian\Desktop\网关模式分区部署服务端\Mmo-Clite-actor\.tmp\logs\cli1\cli1-trade.log
+[start] chat       pid=36680  log=D:\HuaweiMoveData\Users\hefujian\Desktop\网关模式分区部署服务端\Mmo-Clite-actor\.tmp\logs\cli1\cli1-chat.log
+[start] gateway-a  pid=13628  log=D:\HuaweiMoveData\Users\hefujian\Desktop\网关模式分区部署服务端\Mmo-Clite-actor\.tmp\logs\cli1\cli1-gateway-a.log
+[start] login      pid=36856  log=D:\HuaweiMoveData\Users\hefujian\Desktop\网关模式分区部署服务端\Mmo-Clite-actor\.tmp\logs\cli1\cli1-login.log
+port check:
+  7201 listening
+  7202 listening
+  7203 listening
+  7204 listening
+  7205 listening
+  7206 listening
+  7001 listening
+  7002 listening
+  8080 listening
+[stack] alive, waiting (Ctrl+C / -Stop to end)

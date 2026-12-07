@@ -1,0 +1,158 @@
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using Mmo.Core.Diagnostics;
+using Mmo.Shared.Common;
+using Mmo.Shared.Messages;
+using Mmo.Shared.Protocol;
+using Mmo.Shared.Rpc;
+using Mmo.Server.Gateway.Sessions;
+
+namespace Mmo.Server.Gateway;
+
+/// <summary>
+/// 网关的**纯转发层**。
+/// <para>
+/// 这里只做三件事：
+/// ① 把 msgId 映射到「哪个服务 / 哪个方法」
+/// ② 带上调用者身份（pid/acc/trace）发一次 RPC
+/// ③ 把响应原样回给客户端
+/// </para>
+/// <para>
+/// **不做**：业务规则校验、资产操作、跨服务编排——那些都在服务侧。
+/// </para>
+/// </summary>
+public sealed partial class GatewayService
+{
+    private sealed class GlobalRoute
+    {
+        public string Service;
+        public RpcMethod Method;
+        public uint ResponseMsgId;
+        public Type ResponseType;
+        public bool Idempotent;
+    }
+
+    private static readonly Dictionary<uint, GlobalRoute> GatewayGlobalMap = new()
+    {
+        // ---- Chat ----
+        [Msg.ReqChatSend]    = new() { Service = "chat", Method = RpcMethod.ChatSend,    ResponseMsgId = Msg.ResChatSend,    ResponseType = typeof(ResChat) },
+        [Msg.ReqChatHistory] = new() { Service = "chat", Method = RpcMethod.ChatHistory, ResponseMsgId = Msg.ResChatHistory, ResponseType = typeof(ResChat), Idempotent = true },
+
+        // ---- 好友 ----
+        [Msg.ReqFriendAdd]    = new() { Service = "center", Method = RpcMethod.FriendAdd,    ResponseMsgId = Msg.ResFriendAdd,    ResponseType = typeof(ResFriend) },
+        [Msg.ReqFriendRemove] = new() { Service = "center", Method = RpcMethod.FriendRemove, ResponseMsgId = Msg.ResFriendRemove, ResponseType = typeof(ResFriend) },
+        [Msg.ReqFriendList]   = new() { Service = "center", Method = RpcMethod.FriendList,   ResponseMsgId = Msg.ResFriendList,   ResponseType = typeof(ResFriend), Idempotent = true },
+
+        // ---- 公会 ----
+        [Msg.ReqGuildCreate] = new() { Service = "center", Method = RpcMethod.GuildCreate, ResponseMsgId = Msg.ResGuildCreate, ResponseType = typeof(ResGuild) },
+        [Msg.ReqGuildJoin]   = new() { Service = "center", Method = RpcMethod.GuildApply,  ResponseMsgId = Msg.ResGuildJoin,   ResponseType = typeof(ResGuild) },
+        [Msg.ReqGuildLeave]  = new() { Service = "center", Method = RpcMethod.GuildLeave,  ResponseMsgId = Msg.ResGuildLeave,  ResponseType = typeof(ResGuild) },
+        [Msg.ReqGuildInfo]   = new() { Service = "center", Method = RpcMethod.GuildInfo,   ResponseMsgId = Msg.ResGuildInfo,   ResponseType = typeof(ResGuild), Idempotent = true },
+
+        // ---- 排行 ----
+        [Msg.ReqRankTop] = new() { Service = "center", Method = RpcMethod.RankTop, ResponseMsgId = Msg.ResRankTop, ResponseType = typeof(ResRank), Idempotent = true },
+
+        // ---- 拍卖 ----
+        [Msg.ReqAuctionList]   = new() { Service = "trade", Method = RpcMethod.AuctionList,   ResponseMsgId = Msg.ResAuctionList,   ResponseType = typeof(ResAuction), Idempotent = true },
+        [Msg.ReqAuctionSell]   = new() { Service = "trade", Method = RpcMethod.AuctionSell,   ResponseMsgId = Msg.ResAuctionSell,   ResponseType = typeof(ResAuction) },
+        [Msg.ReqAuctionBuy]    = new() { Service = "trade", Method = RpcMethod.AuctionBuy,    ResponseMsgId = Msg.ResAuctionBuy,    ResponseType = typeof(ResAuction) },
+        [Msg.ReqAuctionCancel] = new() { Service = "trade", Method = RpcMethod.AuctionCancel, ResponseMsgId = Msg.ResAuctionCancel, ResponseType = typeof(ResAuction) },
+
+        // ---- 物品 ----
+        [Msg.ReqPullBackpack] = new() { Service = "base", Method = RpcMethod.Backpack,    ResponseMsgId = Msg.ResBackpack,    ResponseType = typeof(ResBackpack), Idempotent = true },
+        [Msg.ReqEquip]        = new() { Service = "base", Method = RpcMethod.Equip,       ResponseMsgId = Msg.ResEquip,       ResponseType = typeof(ResEquip) },
+        [Msg.ReqUnequip]      = new() { Service = "base", Method = RpcMethod.Unequip,     ResponseMsgId = Msg.ResUnequip,     ResponseType = typeof(ResUnequip) },
+        [Msg.ReqDestroyItem]  = new() { Service = "base", Method = RpcMethod.DestroyItem, ResponseMsgId = Msg.ResDestroyItem, ResponseType = typeof(ResDestroyItem) },
+
+        // ---- 邮件 ----
+        [Msg.ReqMailList]  = new() { Service = "trade", Method = RpcMethod.MailList,  ResponseMsgId = Msg.ResMailList,  ResponseType = typeof(ResMail), Idempotent = true },
+        [Msg.ReqMailSend]  = new() { Service = "trade", Method = RpcMethod.MailSend,  ResponseMsgId = Msg.ResMailSend,  ResponseType = typeof(ResMail) },
+        [Msg.ReqMailClaim] = new() { Service = "trade", Method = RpcMethod.MailClaim, ResponseMsgId = Msg.ResMailClaim, ResponseType = typeof(ResMail) },
+    };
+
+    /// <summary>
+    /// 调试专用路由：只在 MMO_DEBUG=1 时存在。
+    /// 生产环境不注册，客户端就算发这个号也只会得到 "unknown msg"。
+    /// </summary>
+    static GatewayService()
+    {
+        if (Environment.GetEnvironmentVariable("MMO_DEBUG") != "1") return;
+
+        GatewayGlobalMap[Msg.ReqDebugGrantItem] = new GlobalRoute
+        {
+            Service = "base",
+            Method = RpcMethod.AddItem,
+            ResponseMsgId = Msg.ResDebugGrantItem,
+            ResponseType = typeof(RpcAck),
+        };
+    }
+
+    private async Task HandleGlobalAsync(Session session, uint msgId, IMessage msg)
+    {
+        if (!GatewayGlobalMap.TryGetValue(msgId, out var route)) return;
+
+        // 连接级状态检查：这个属于网关（"你还没选角就不能交易"）
+        if (session.State < SessionState.InBase)
+        {
+            SendError(session, msgId, ErrorCode.InvalidState);
+            return;
+        }
+
+        long pid = session.PlayerId;
+        long acc = session.AccountId;
+        string trace = Trace.Next();
+
+        try
+        {
+            string opId = RpcCodec.MakeOpId(pid, acc, trace);
+
+            var resp = await RpcClient.For(route.Service)
+                .CallAsync(route.Method, msg, timeoutMs: 3000,
+                           idempotent: route.Idempotent, opId: opId, traceId: trace)
+                .ConfigureAwait(false);
+
+            if (resp.Code != 0)
+            {
+                Log.Warn($"[gateway] rpc {route.Service}/{route.Method} code={resp.Code} {resp.Error} trace={trace}");
+                SendError(session, msgId, resp.Code);
+                return;
+            }
+
+            // 响应原样回给客户端——网关不解释业务字段
+            var typed = DecodeResponse(route.ResponseType, resp.Payload);
+            Send(session, route.ResponseMsgId, typed);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[gateway] 转发 {route.Service}/{route.Method} 异常 trace={trace}", ex);
+            SendError(session, msgId, ErrorCode.SystemErr);
+        }
+    }
+
+    private static IMessage DecodeResponse(Type type, byte[] payload)
+    {
+        // protobuf 会把"全默认值"的消息序列化成 0 字节，这里要返回默认实例
+        if (payload == null || payload.Length == 0)
+            return (IMessage)Activator.CreateInstance(type);
+
+        try
+        {
+            using var ms = new System.IO.MemoryStream(payload);
+            return (IMessage)ProtoBuf.Serializer.Deserialize(type, ms);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[gateway] 响应反序列化失败: {ex.Message}");
+            return (IMessage)Activator.CreateInstance(type);
+        }
+    }
+
+    private void SendError(Session session, uint reqMsgId, int code)
+    {
+        var route = GatewayGlobalMap[reqMsgId];
+        var empty = (IMessage)Activator.CreateInstance(route.ResponseType);
+        route.ResponseType.GetProperty("Code")?.SetValue(empty, code);
+        Send(session, route.ResponseMsgId, empty);
+    }
+}
