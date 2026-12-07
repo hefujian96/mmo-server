@@ -114,6 +114,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private readonly Dictionary<long, PlayerOutbox> _outbox = new();
     private readonly List<long> _pruneBuf = new();
     private long _lastPruneMs;
+    private int _pruneParity;
 
     private readonly byte[] _scratch = new byte[64 * 1024];
 
@@ -287,6 +288,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         $"statePkts={Interlocked.Read(ref _statePackets)} stateEnts={Interlocked.Read(ref _stateEntities)} " +
         $"entsPerState={EntsPerState():F1}/{Interlocked.Read(ref _stateEntsMax)} " +
         $"combatPkts={Interlocked.Read(ref _combatPkts)} combatEvents={Interlocked.Read(ref _combatEvents)} " +
+        $"combatClip={Interlocked.Read(ref _combatDropped)} " +
         $"roundAvgUs={RoundAvgUs():F0} roundMaxMs={TicksToMs(Interlocked.Read(ref _roundMaxTicks)):F1} " +
         $"slowRounds={Interlocked.Read(ref _slowRounds)} wakeups={Interlocked.Read(ref _wakeups)} " +
         $"sleepAvgMs={SleepAvgMs():F1} workAvgMs={WorkAvgMs():F2} " +
@@ -595,18 +597,19 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>
     /// 已经编码好的包体直接入队（状态包走手写编码器，见 <see cref="StatePacketWriter"/>）。
     /// </summary>
-    private void SendEncoded(long playerId, uint msgId, byte[] body)
+    private bool SendEncoded(long playerId, uint msgId, byte[] body)
     {
         if (!ShouldSend(playerId, msgId))
         {
             Interlocked.Increment(ref _throttled);
             Interlocked.Increment(ref StatOf(msgId).Throttled);
-            return;
+            return false;
         }
 
-        if (!TryReserveQueueSlot(msgId)) return;
+        if (!TryReserveQueueSlot(msgId)) return false;
 
         EnqueueEncoded(playerId, msgId, body);
+        return true;
     }
 
     private void EnqueueEncoded(long playerId, uint msgId, byte[] body)
@@ -753,12 +756,15 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             // 手写编码（protobuf-net 在这个包上约 30µs，手写 3~5µs）。
             // 状态包是下行编码的大头：1800 人时占场景帧 28%。
             var body = StatePacketWriter.Encode(states, count, serverTick, ref _stateSizeBuf);
-            SendEncoded(kv.Key, Msg.ResEntityStates, body);
 
-            Interlocked.Increment(ref _statePackets);
-            Interlocked.Add(ref _stateEntities, count);
-            if (count > Interlocked.Read(ref _stateEntsMax))
-                Interlocked.Exchange(ref _stateEntsMax, count);
+            // 统计"真正入队"的包；被水位丢掉的不要算进 statePkts（否则监控会虚高）
+            if (SendEncoded(kv.Key, Msg.ResEntityStates, body))
+            {
+                Interlocked.Increment(ref _statePackets);
+                Interlocked.Add(ref _stateEntities, count);
+                if (count > Interlocked.Read(ref _stateEntsMax))
+                    Interlocked.Exchange(ref _stateEntsMax, count);
+            }
 
             for (int i = 0; i < box.Dirty.Count; i++) box.Dirty[i].Flags = 0;
             box.Dirty.Clear();
@@ -786,13 +792,21 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private long _combatEvents;
     private long _combatPkts;
 
+    /// <summary>单包事件数超上限被丢掉的战斗事件数（极端群战才会触发）。</summary>
+    private long _combatDropped;
+
     /// <summary>暂存一条战斗事件给某个观察者。场景线程独占，不编码、不入队。</summary>
     public void StageCombat(long playerId, CombatEventWire wire)
     {
         if (!_combatBox.TryGetValue(playerId, out var list))
             _combatBox[playerId] = list = new List<CombatEventWire>(8);
 
-        if (list.Count >= MaxCombatEventsPerFlush) return;   // 超了直接丢，下一窗口会补
+        if (list.Count >= MaxCombatEventsPerFlush)
+        {
+            Interlocked.Increment(ref _combatDropped);   // 超了丢，下一窗口会补；但必须可见
+            return;
+        }
+
         list.Add(wire);
     }
 
@@ -868,8 +882,14 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     {
         long cutoff = now - 10_000;
 
-        foreach (var box in _outbox.Values)
+        // 分片：每次只扫一半玩家（全量约 10 秒覆盖一次），避免 5 秒一次的全表遍历尖峰
+        int parity = _pruneParity ^= 1;
+
+        foreach (var kv in _outbox)
         {
+            if ((int)(kv.Key & 1) != parity) continue;
+
+            var box = kv.Value;
             if (box.States.Count == 0) continue;
 
             _pruneBuf.Clear();

@@ -132,7 +132,10 @@ public sealed partial class WorldScene
     {
         UpdateAuras(nowMs);
         UpdateMonsters(nowMs, ref anyMoved);
-        UpdateDrops(nowMs);
+
+        // 掉落物过期扫描：每 4 tick（200ms）一次即可，没必要 20Hz 全表扫
+        if (Frame % MmoConst.MonsterStateEveryNTick == 0) UpdateDrops(nowMs);
+
         if (Frame % MmoConst.RegenEveryNTick == 0) UpdateRegen();
 
         // 怪物状态同步 2Hz；具体条目还会做"有变化才发"过滤
@@ -166,12 +169,14 @@ public sealed partial class WorldScene
             for (int i = 0; i < _auraExpired.Count; i++)
             {
                 var ch = _auraExpired[i];
-                SendToAll(p, Msg.ResAuraChange, new ResAuraChange
+
+                // 同上：按 30m 裁剪（自己一定收到）
+                SendToNear(p, Msg.ResAuraChange, new ResAuraChange
                 {
                     WorldId = p.WorldId,
                     AuraId = ch.AuraId,
                     Removed = true,
-                });
+                }, CastNoticeRadius);
             }
 
             if (p.Auras.Dirty) CombatSystem.RefreshState(p);
@@ -406,20 +411,43 @@ public sealed partial class WorldScene
             if (d.ExpireMs > 0 && d.ExpireMs <= nowMs) _dropExpired.Add(d);
 
         for (int i = 0; i < _dropExpired.Count; i++)
-        {
-            var d = _dropExpired[i];
-            FillObservers(d.Node, _obsBefore);
-            _grid.Remove(d.Node);
-            _nodeIndex.Remove(d.WorldId);
-            _drops.Remove(d.WorldId);
-
-            var leave = new ResEntityLeave { WorldId = d.WorldId };
-            foreach (var pid in _obsBefore)
-                SendEntityLeave(pid, d.WorldId, leave);
-        }
+            RemoveDrop(_dropExpired[i]);
     }
 
     private readonly List<DropEntity> _dropExpired = new();
+
+    /// <summary>
+    /// 掉落物硬上限。掉落物是 AOI 一等公民：数量一多会放大**每一次** Query9 和进出视野消息，
+    /// 高击杀率地图 25 秒能把数量堆到几千。到上限就淘汰最老的。
+    /// </summary>
+    private const int MaxDrops = 2_000;
+
+    /// <summary>掉落物生成顺序，用于达到上限时淘汰最老的。</summary>
+    private readonly Queue<DropEntity> _dropFifo = new();
+
+    /// <summary>移除一个掉落物并通知观察者（过期与淘汰共用）。</summary>
+    private void RemoveDrop(DropEntity d)
+    {
+        if (!_drops.Remove(d.WorldId)) return;   // 已被拾取/已移除
+
+        FillObservers(d.Node, _obsBefore);
+        _grid.Remove(d.Node);
+        _nodeIndex.Remove(d.WorldId);
+
+        var leave = new ResEntityLeave { WorldId = d.WorldId };
+        foreach (var pid in _obsBefore)
+            SendEntityLeave(pid, d.WorldId, leave);
+    }
+
+    /// <summary>超出上限时淘汰最老的掉落物（跳过已经被拾取的）。</summary>
+    private void TrimDrops()
+    {
+        while (_drops.Count > MaxDrops && _dropFifo.Count > 0)
+        {
+            var old = _dropFifo.Dequeue();
+            if (old != null) RemoveDrop(old);
+        }
+    }
 
     private void SpawnDrop(int tid, int num, float x, float z, long ownerPlayerId, long instanceId)
     {
@@ -454,6 +482,9 @@ public sealed partial class WorldScene
         FillObservers(node, _obsAfter);
         foreach (var pid in _obsAfter)
             SendEntityEnter(pid, node.WorldId, view);
+
+        _dropFifo.Enqueue(d);
+        if (_drops.Count > MaxDrops) TrimDrops();
     }
 
     // ================================================================
@@ -650,9 +681,12 @@ public sealed partial class WorldScene
     //  技能结算
     // ================================================================
 
-    private void CompleteCast(PlayerEntity p, int skillId)
+    private void CompleteCast(PlayerEntity p, int skillId, long handle)
     {
-        if (p.Combat != CombatState.Casting || p.Cast == null || p.Cast.SkillId != skillId)
+        // 句柄校验：读条被推迟（PushbackCast 会取消旧 timer 并重排）时，
+        // 旧 timer 若因为取消标记被回收而复活，不能让它提前完成读条。
+        if (p.Combat != CombatState.Casting || p.Cast == null
+            || p.Cast.SkillId != skillId || p.Cast.TimerHandle != handle)
             return;
 
         var skill = Config?.Skill(skillId);
@@ -764,7 +798,17 @@ public sealed partial class WorldScene
     /// <summary>瞬移（技能/传送）：立即改坐标，不走移动插值。</summary>
     private void TeleportPlayer(PlayerEntity p, float x, float z)
     {
-        FillObservers(p.Node, _obsBefore);
+        // 只有跨格才需要"移动前"的观察者集合（同 S1）
+        bool willCross = WillCrossCell(p.Node, x, z);
+        if (willCross) FillObservers(p.Node, _obsBefore);
+
+        // 传送打断读条：否则读条会在新位置结算
+        if (p.Cast != null)
+        {
+            _timers.Cancel(p.Cast.TimerHandle);
+            p.Cast = null;
+            if (p.Combat == CombatState.Casting) p.Combat = CombatState.Idle;
+        }
 
         p.TargetX = x;
         p.TargetZ = z;
@@ -780,11 +824,17 @@ public sealed partial class WorldScene
             Status = (byte)CharacterStatus.Idle,
         });
 
-        FillObservers(p.Node, _obsAfter);
-        foreach (var pid in _obsAfter)
-            _downlink.StageMove(pid, p.WorldId, p.X, p.Z, p.Dir);
-
-        if (crossed) OnCellChanged(p, _obsBefore);
+        if (crossed)
+        {
+            // 跨格：OnCellChanged 会给新观察者发 Enter（带新坐标）、给旧观察者发 Leave
+            OnCellChanged(p, _obsBefore);
+        }
+        else
+        {
+            // 格内传送：观察者不变，直接用增量集合批量写位置（不再 Query9）
+            foreach (var observer in p.Observers)
+                _downlink.StageMove(observer.PlayerId, p.WorldId, p.X, p.Z, p.Dir);
+        }
     }
 
     private List<ICombatEntity> CollectAoETargets(ICombatEntity caster, ICombatEntity center, float radius, int maxTargets)
@@ -1105,7 +1155,9 @@ public sealed partial class WorldScene
                         Removed = e.Removed,
                         CasterWorldId = e.AttackerWorldId,
                     };
-                    BroadcastAround(node, Msg.ResAuraChange, msg);
+
+                    // Buff 图标只对近处有意义：按 30m 裁剪，别跟着 3×3 全量发
+                    BroadcastAroundRadius(node, Msg.ResAuraChange, msg, CastNoticeRadius);
                     break;
                 }
 
@@ -1139,15 +1191,15 @@ public sealed partial class WorldScene
             if (n.Kind != EntityKind.Player) continue;
 
             var p = (PlayerEntity)n.Entity;
+            float d2 = MonsterEntity.DistanceSq(p.X, p.Z, nx, nz);
 
             // 攻击者永远要看到自己的伤害数字，哪怕刚好在半径边缘外
-            if (p.PlayerId == attackerPid
-                || MonsterEntity.DistanceSq(p.X, p.Z, nx, nz) <= r2)
-            {
+            if (p.PlayerId == attackerPid || d2 <= r2)
                 _downlink.StageCombat(p.PlayerId, wire);
-            }
 
-            if (hpTarget != null)
+            // 血条只给 48m 内（和 LOD 中档一致）：50 米外的血条没人看，
+            // 而每个伤害事件给 3×3 内所有人都 StageHp 是几十万次/秒的无谓字典写。
+            if (hpTarget != null && d2 <= LodMidSq)
                 _downlink.StageHp(p.PlayerId, hpTarget.WorldId, hpTarget.Hp);
         }
     }

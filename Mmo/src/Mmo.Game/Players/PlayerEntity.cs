@@ -73,13 +73,14 @@ public sealed class PlayerEntity : ICombatEntity
     public readonly HashSet<long> ViewSet = new();
 
     /// <summary>
-    /// 能看见我的玩家（PlayerId）。是 <see cref="ViewSet"/> 的逆向索引。
+    /// 能看见我的玩家实体。是 <see cref="ViewSet"/> 的逆向索引。
     /// <para>
-    /// 有了它，位置广播就不用每帧对每个移动玩家再做一次 3×3 AOI 查询——
-    /// 集合只在**跨格**时增量维护。约束：`B ∈ A.Observers ⇔ A ∈ B.ViewSet`。
+    /// 存实体引用而不是 PlayerId：位置广播/LOD 分档每次都要读观察者的坐标，
+    /// 存 id 的话每个 (观察者, 实体) 对都要再查一次 `_players` 字典（几十万次/秒）。
     /// </para>
+    /// <para>约束：`B ∈ A.Observers ⇔ A ∈ B.ViewSet`。按引用相等。</para>
     /// </summary>
-    public readonly HashSet<long> Observers = new();
+    public readonly HashSet<PlayerEntity> Observers = new();
 
     // ================================================================
     //  ICombatEntity

@@ -33,11 +33,21 @@ public readonly struct SceneMessage
 /// </summary>
 public abstract class SceneActor
 {
+    /// <summary>
+    /// 邮箱上限（条）。约 32k × 32B ≈ 1MB。
+    /// <para>
+    /// 旧实现是**无界** Channel：登录潮/重连风暴时 RPC 生产速度超过 `Pump` 消费速度（每帧 4096 条），
+    /// 队列无上限地涨、延迟无上界。现在满了就丢并计数——宁可丢消息也不能吃光内存。
+    /// </para>
+    /// </summary>
+    public const int InboxCapacity = 32_768;
+
     private readonly Channel<SceneMessage> _inbox =
-        Channel.CreateUnbounded<SceneMessage>(new UnboundedChannelOptions
+        Channel.CreateBounded<SceneMessage>(new BoundedChannelOptions(InboxCapacity)
         {
             SingleReader = true,                    // 只有调度线程读
             SingleWriter = false,                   // 多线程可投递
+            FullMode = BoundedChannelFullMode.Wait, // 配合 TryWrite：满时返回 false，不阻塞调用方
             AllowSynchronousContinuations = false,  // 避免投递方线程执行回调
         });
 
@@ -50,8 +60,20 @@ public abstract class SceneActor
     /// <summary>是否已被移除（调度器据此跳过）。</summary>
     public volatile bool Closed;
 
-    /// <summary>跨线程唯一入口。</summary>
-    public void Post(in SceneMessage msg) => _inbox.Writer.TryWrite(msg);
+    /// <summary>跨线程唯一入口。返回 false 表示邮箱已满、该消息被丢弃（已计数）。</summary>
+    public bool Post(in SceneMessage msg)
+    {
+        if (_inbox.Writer.TryWrite(msg)) return true;
+
+        long n = Diagnostics.Metrics.InboxDrop();
+        if ((n & 1023) == 1)
+            Diagnostics.Log.Warn($"[{Name}] 邮箱已满（{InboxCapacity} 条），开始丢弃消息 kind={msg.Kind}，累计 {n}");
+
+        return false;
+    }
+
+    /// <summary>邮箱当前积压（诊断用）。</summary>
+    public int InboxDepth => _inbox.Reader.CanCount ? _inbox.Reader.Count : -1;
 
     /// <summary>排干邮箱。只有调度线程调用。</summary>
     internal void Pump()

@@ -37,6 +37,12 @@ public static class Metrics
     public static long StoreSave;
     public static long StoreFail;
 
+    // ---------------- 场景邮箱 ----------------
+    /// <summary>场景邮箱满导致的消息丢弃数（见 SceneActor.InboxCapacity）。</summary>
+    public static long InboxDropped;
+
+    public static long InboxDrop() => Interlocked.Increment(ref InboxDropped);
+
     // ---------------- 帧耗时 ----------------
     private static long _costTicks;
     private static long _costCount;
@@ -89,10 +95,27 @@ public static class Metrics
 
     private static double ToMs(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 
+    // 窗口快照：frame avg 之前是"自启动以来累计平均"，会把当前超载值稀释（1200 人显示 23ms，实际 51ms）
+    private static long _prevCostCount;
+    private static long _prevCostTicks;
+    private static long _prevWallTicks = Stopwatch.GetTimestamp();
+
     public static string Snapshot()
     {
         long cnt = Interlocked.Read(ref _costCount);
-        double avg = cnt == 0 ? 0 : ToMs(Interlocked.Read(ref _costTicks)) / cnt;
+        long ticksNow = Interlocked.Read(ref _costTicks);
+        long wallNow = Stopwatch.GetTimestamp();
+
+        long dCount = cnt - _prevCostCount;
+        long dTicks = ticksNow - _prevCostTicks;
+        double winSec = (wallNow - _prevWallTicks) / (double)Stopwatch.Frequency;
+
+        _prevCostCount = cnt;
+        _prevCostTicks = ticksNow;
+        _prevWallTicks = wallNow;
+
+        double avg = dCount == 0 ? 0 : ToMs(dTicks) / dCount;
+        double fps = winSec > 0 ? dCount / winSec : 0;
         double max = ToMs(Interlocked.Read(ref _costMaxTicks));
 
         var sb = new StringBuilder(256);
@@ -100,9 +123,10 @@ public static class Metrics
         sb.Append($"drop={FramesDropped} decErr={DecodeError} rate={RateLimited} ");
         sb.Append($"auth={AuthOk}/{AuthFail} kick={Kicked} ");
         sb.Append($"moveRej={MoveRejected} aoiCross={AoiCellChanged} bcast={BroadcastFrames} ");
+        sb.Append($"inboxDrop={Interlocked.Read(ref InboxDropped)} ");
         sb.Append($"sceneErr={SceneException}/{SceneMessageError} ");
         sb.Append($"save={StoreSave}/{StoreFail} ");
-        sb.Append($"frame avg={avg:F2}ms max={max:F2}ms");
+        sb.Append($"frame avg={avg:F2}ms fps={fps:F1} max={max:F2}ms");
         return sb.ToString();
     }
 

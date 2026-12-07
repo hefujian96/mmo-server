@@ -244,7 +244,7 @@ public sealed partial class WorldScene : SceneActor
             p.ViewSet.Add(n.WorldId);
 
             // 逆向索引：我看见了 X，那么 X 的观察者里有我
-            if (n.Entity is PlayerEntity x) x.Observers.Add(p.PlayerId);
+            if (n.Entity is PlayerEntity x) x.Observers.Add(p);
         }
 
         _downlink.Send(p.PlayerId, Msg.ResEnterAOI, new ResEnterAOI { Entities = view.ToArray() });
@@ -255,7 +255,9 @@ public sealed partial class WorldScene : SceneActor
         foreach (var pid in _obsAfter)
         {
             SendEntityEnter(pid, node.WorldId, enterView);
-            p.Observers.Add(pid);   // 这些人能看见我
+
+            // 这些人能看见我（存实体引用，广播时直接读坐标）
+            if (_players.TryGetValue(pid, out var observer)) p.Observers.Add(observer);
         }
 
         Log.Info($"[{Name}] enter player={p.PlayerId} world={p.WorldId} pos=({p.X:F1},{p.Z:F1}) observers={_obsAfter.Count} selfView={view.Count} total={_players.Count}");
@@ -319,7 +321,7 @@ public sealed partial class WorldScene : SceneActor
         foreach (var wid in p.ViewSet)
         {
             if (FindPlayerByWorldId(wid) is PlayerEntity seen)
-                seen.Observers.Remove(p.PlayerId);
+                seen.Observers.Remove(p);
         }
 
         _grid.Remove(p.Node);
@@ -398,8 +400,8 @@ public sealed partial class WorldScene : SceneActor
         }
         MarkSection(6, ref tMark);
 
-        // 6) 观察者集合一致性自检（每 2 秒抽样 1/64 玩家，用 Query9 复算真值）
-        if (Frame % 40 == 0) CheckObservers();
+        // 6) 观察者集合一致性自检（每 1 秒抽样 1/32 玩家，用 Query9 复算真值；约 32 秒覆盖全量）
+        if (Frame % 20 == 0) CheckObservers();
 
         // 7) 密度统计（每秒一次，供日志线程读）
         if (Frame % 20 == 0) UpdateDensityStats();
@@ -418,6 +420,7 @@ public sealed partial class WorldScene : SceneActor
     private int _obsCheckRound;
     private long _obsMismatch;
     private long _obsChecks;
+    private long _prevObsMismatch;
 
     // 密度统计（场景线程每秒刷新，日志线程只读）
     private int _statMoving;
@@ -474,11 +477,11 @@ public sealed partial class WorldScene : SceneActor
     {
         if (_players.Count == 0) return;
 
-        int bucket = _obsCheckRound++ & 63;
+        int bucket = _obsCheckRound++ & 31;
 
         foreach (var p in _players.Values)
         {
-            if ((int)(p.PlayerId & 63) != bucket) continue;
+            if ((int)(p.PlayerId & 31) != bucket) continue;
 
             _grid.Query9(p.Node, _nodeBuf);
             _viewScratch.Clear();
@@ -491,15 +494,24 @@ public sealed partial class WorldScene : SceneActor
             _obsChecks++;
 
             int diff = 0;
-            foreach (var pid in _viewScratch) if (!p.Observers.Contains(pid)) diff++;
-            foreach (var pid in p.Observers) if (!_viewScratch.Contains(pid)) diff++;
+            foreach (var pid in _viewScratch)
+            {
+                if (!_players.TryGetValue(pid, out var e) || !p.Observers.Contains(e)) diff++;
+            }
+            foreach (var o in p.Observers)
+            {
+                if (!_viewScratch.Contains(o.PlayerId)) diff++;
+            }
 
             if (diff == 0) continue;
 
             Interlocked.Add(ref _obsMismatch, diff);
 
             p.Observers.Clear();
-            foreach (var pid in _viewScratch) p.Observers.Add(pid);
+            foreach (var pid in _viewScratch)
+            {
+                if (_players.TryGetValue(pid, out var e)) p.Observers.Add(e);
+            }
         }
     }
 
@@ -524,8 +536,11 @@ public sealed partial class WorldScene : SceneActor
             double combat = F(4), bcast = F(5), down = F(6), pump = F(7), obs = F(8);
             double other = total - sweep - timers - move - combat - bcast - down - obs;
 
+            // 只看本窗口内的不一致（累计值放在后面括号里），否则"曾经错过一次"会一直显示
             long checks = Interlocked.Read(ref _obsChecks);
-            long mismatch = Interlocked.Read(ref _obsMismatch);
+            long mismatchTotal = Interlocked.Read(ref _obsMismatch);
+            long mismatch = mismatchTotal - _prevObsMismatch;
+            _prevObsMismatch = mismatchTotal;
 
             // 诊断"越跑越慢"：密度统计由场景线程每秒刷新到字段里。
             // 注意：这里绝对不能直接遍历 _players —— 本方法跑在日志线程上，
@@ -620,7 +635,7 @@ public sealed partial class WorldScene : SceneActor
         switch (t.Kind)
         {
             case TimerKind.CastEnd:
-                CompleteCast(p, (int)t.Payload);
+                CompleteCast(p, (int)t.Payload, t.Handle);
                 break;
 
             case TimerKind.Respawn:
@@ -748,11 +763,14 @@ public sealed partial class WorldScene : SceneActor
 
                 // 逆向索引：这些人我看不见了 → 从他们的观察者集合里去掉我
                 if (FindPlayerByWorldId(_idBuf[i]) is PlayerEntity left)
-                    left.Observers.Remove(p.PlayerId);
+                    left.Observers.Remove(p);
             }
         }
 
-        // 新进入视野的实体：一次性合成一条 ResEnterAOI（增量语义，客户端按"追加实体"处理）。
+        // 新进入视野的实体：一次性合成一条 ResEnterAOI。
+        // 【客户端契约】这是一份**增量追加列表**（不是"替换整个视野"）：
+        //   - 进图首帧也是 ResEnterAOI，语义同样是"把这些实体加进来"；
+        //   - 离开视野由 ResLeaveAOI（批量 worldId）通知。
         // 旧实现是每个实体一条 ResEntityEnter：一次跨格 ~30 个实体 = 30 次编码 + 30 次入队。
         _viewEnter.Clear();
         for (int i = 0; i < _nodeBuf.Count; i++)
@@ -765,7 +783,7 @@ public sealed partial class WorldScene : SceneActor
             _viewEnter.Add(BuildView(n));
 
             // 逆向索引：新看见的玩家，其观察者里加上我
-            if (n.Entity is PlayerEntity seen) seen.Observers.Add(p.PlayerId);
+            if (n.Entity is PlayerEntity seen) seen.Observers.Add(p);
         }
 
         if (_viewEnter.Count > 0)
@@ -784,7 +802,6 @@ public sealed partial class WorldScene : SceneActor
         {
             if (_obsAfter.Contains(pid)) continue;
             _broadcastIds.Add(pid);
-            p.Observers.Remove(pid);        // 他看不见我了
         }
 
         if (_broadcastIds.Count > 0)
@@ -794,6 +811,7 @@ public sealed partial class WorldScene : SceneActor
                 if (_players.TryGetValue(_broadcastIds[i], out var observer))
                 {
                     observer.ViewSet.Remove(p.WorldId);
+                    p.Observers.Remove(observer);       // 他看不见我了
                     _downlink.ForgetState(observer.PlayerId, p.WorldId);
                 }
             }
@@ -805,7 +823,6 @@ public sealed partial class WorldScene : SceneActor
         {
             if (beforeObservers.Contains(pid)) continue;
             _broadcastIds.Add(pid);
-            p.Observers.Add(pid);           // 他能看见我了
         }
 
         if (_broadcastIds.Count > 0)
@@ -814,7 +831,10 @@ public sealed partial class WorldScene : SceneActor
             for (int i = 0; i < _broadcastIds.Count; i++)
             {
                 if (_players.TryGetValue(_broadcastIds[i], out var observer))
+                {
                     observer.ViewSet.Add(p.WorldId);
+                    p.Observers.Add(observer);          // 他能看见我了
+                }
             }
             _downlink.Broadcast(_broadcastIds, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
         }
@@ -839,20 +859,18 @@ public sealed partial class WorldScene : SceneActor
 
             // 其他玩家：写进他们的 outbox，由 100ms 聚合包统一发。
             // 观察者集合是跨格时增量维护的（PlayerEntity.Observers），这里不再做 3×3 查询。
-            // Phase 3：按距离分档，远处实体降频。
-            foreach (var pid in p.Observers)
+            // Phase 3：按距离分档，远处实体降频。Observers 存的是实体引用，直接读坐标。
+            foreach (var viewer in p.Observers)
             {
-                if (!_players.TryGetValue(pid, out var viewer)) continue;
-
                 var tier = TierOf(viewer.Node, p.Node);
-                if (!IsDue(tier, seq, (int)(pid & 7)))
+                if (!IsDue(tier, seq, (int)(viewer.PlayerId & 7)))
                 {
                     if (tier == LodTier.Mid) _lodMidSkipped++;
                     else _lodFarSkipped++;
                     continue;
                 }
 
-                _downlink.StageMove(pid, p.WorldId, p.X, p.Z, p.Dir);
+                _downlink.StageMove(viewer.PlayerId, p.WorldId, p.X, p.Z, p.Dir);
             }
         }
     }

@@ -86,8 +86,13 @@ public sealed class TimerHeap
             output.Add(top);
         }
 
-        // 清理已经没有人会再引用的取消标记（防止长期增长）
-        if (_cancelled.Count > 4096) _cancelled.Clear();
+        // 注意：**不能清空** _cancelled 来"清理"。
+        // 清空会让还没到期的已取消定时器"复活"并照常触发
+        // （例如 PushbackCast 取消旧读条后，旧 timer 复活会提前完成读条）。
+        // 这里的集合只保存"已取消但还没到期"的句柄，弹出时自然移除，规模有上限；
+        // 真涨到离谱说明有泄漏，只告警不动数据。
+        if (_cancelled.Count > 200_000)
+            Diagnostics.Log.Warn($"[timer] 取消标记异常增长 {_cancelled.Count} 条，疑似句柄泄漏");
     }
 
     // ---------------- heap internals ----------------
