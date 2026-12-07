@@ -7,7 +7,6 @@ public enum CombatState : byte
 {
     Idle = 0,
     Casting = 1,
-    Channeling = 2,
     Stunned = 3,
     Silenced = 4,
     Dead = 5,

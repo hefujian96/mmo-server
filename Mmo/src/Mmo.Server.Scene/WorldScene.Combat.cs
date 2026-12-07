@@ -31,7 +31,6 @@ public sealed partial class WorldScene
     // ---------------- 怪物 ----------------
     private readonly Dictionary<long, MonsterEntity> _monsters = new();
     private readonly List<MonsterEntity> _monsterList = new();
-    private readonly List<MonsterEntity> _respawnBuf = new();
 
     // ---------------- 掉落 ----------------
     private readonly Dictionary<long, DropEntity> _drops = new();
@@ -289,7 +288,6 @@ public sealed partial class WorldScene
                     m.Hp = m.MaxHp;
                     m.MoveTargetX = m.X;
                     m.MoveTargetZ = m.Z;
-                    m.Threat.Clear();
                     break;
                 }
 
@@ -361,7 +359,7 @@ public sealed partial class WorldScene
         CheckDeaths(_events);
     }
 
-    private long NowMs => Frame * (long)_frameDeltaMs;
+    private long NowMs => FrameClock.NowMs;
 
     private static SkillDef MakeFallbackMeleeSkill(MonsterEntity m) => new()
     {
@@ -659,13 +657,11 @@ public sealed partial class WorldScene
                             var t = _aoeTargets[k];
                             if (t.Faction == caster.Faction) continue;
                             CombatSystem.ApplyDamage(caster, t, skill, effect, _rng, _events, skipRangeCheck: true);
-                            AddThreat(t, caster.WorldId, (int)(caster.Attack * effect.Value));
                         }
                     }
                     else if (mainTarget != null)
                     {
                         CombatSystem.ApplyDamage(caster, mainTarget, skill, effect, _rng, _events);
-                        AddThreat(mainTarget, caster.WorldId, (int)(caster.Attack * effect.Value));
                     }
                     break;
                 }
@@ -781,12 +777,6 @@ public sealed partial class WorldScene
         }
 
         return _aoeResult;
-    }
-
-    private void AddThreat(ICombatEntity target, long attackerWorldId, int amount)
-    {
-        if (target is MonsterEntity m && m.IsAlive)
-            m.Threat.Add(attackerWorldId, amount);
     }
 
     // ================================================================

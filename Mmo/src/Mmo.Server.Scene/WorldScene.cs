@@ -80,6 +80,7 @@ public sealed partial class WorldScene : SceneActor
     private long _nextWorldId;
 
     private float _frameDeltaMs = 1000f / MmoConst.TickRate;
+    private long _lastTickMs;
 
     /// <summary>玩家离开场景时回调（用于把位置写回 Base）。</summary>
     public Action<long, int, float, float> OnPlayerLeft;
@@ -316,6 +317,16 @@ public sealed partial class WorldScene : SceneActor
     {
         Frame++;
 
+        // 用真实时钟算本帧步长：进程被挂起/调度延迟时不会让角色瞬移一大步
+        if (_lastTickMs != 0)
+        {
+            long delta = nowMs - _lastTickMs;
+            _frameDeltaMs = delta > 0 && delta <= 200
+                ? delta
+                : 1000f / MmoConst.TickRate;
+        }
+        _lastTickMs = nowMs;
+
         // 0) 幽灵清理：网关崩溃后没人再 Touch，超过 TTL 就移除
         if (Frame % MmoConst.PlayerTimeoutScanEveryNTick == 0)
             SweepTimeouts();
@@ -386,10 +397,6 @@ public sealed partial class WorldScene : SceneActor
     {
         switch (t.Kind)
         {
-            case TimerKind.MoveStop:
-                p.Moving = false;
-                break;
-
             case TimerKind.CastEnd:
                 CompleteCast(p, (int)t.Payload);
                 break;

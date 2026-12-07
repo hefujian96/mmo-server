@@ -66,8 +66,6 @@ public sealed class MonsterEntity : ICombatEntity
     public float Z => Node.Z;
     public bool IsAlive => Combat != CombatState.Dead;
 
-    public ThreatTable Threat = new();
-
     // ---------------- 广播去重 ----------------
     // 上次广播出去的状态；用于"2Hz + 有变化才发"，静止/满血怪不占带宽。
     public int LastSentHp = int.MinValue;
@@ -92,7 +90,6 @@ public sealed class MonsterEntity : ICombatEntity
         Combat = CombatState.Idle;
         Ai = AiState.Idle;
         TargetWorldId = 0;
-        Threat.Clear();
         Auras.Clear();
 
         // 重生后强制再广播一次完整状态

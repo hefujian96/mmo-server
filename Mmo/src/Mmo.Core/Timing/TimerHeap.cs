@@ -18,7 +18,6 @@ public enum TimerKind : byte
     CooldownEnd = 2,
     AuraExpire = 3,
     Respawn = 4,
-    MoveStop = 5,
     Custom = 100,
 }
 
@@ -89,13 +88,6 @@ public sealed class TimerHeap
 
         // 清理已经没有人会再引用的取消标记（防止长期增长）
         if (_cancelled.Count > 4096) _cancelled.Clear();
-    }
-
-    /// <summary>实体销毁时调用：把它所有未到期的定时器标为取消。</summary>
-    public void CancelAllOf(long ownerId)
-    {
-        foreach (var e in _heap)
-            if (e.OwnerId == ownerId) _cancelled.Add(e.Handle);
     }
 
     // ---------------- heap internals ----------------

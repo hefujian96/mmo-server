@@ -42,7 +42,6 @@ internal static class Program
         TestSceneScheduler();
         TestDamagePipeline();
         TestAuraSystem();
-        TestThreatTable();
         TestCombatConfig();
         TestBackpack();
         TestPlayerDataAssets();
@@ -528,29 +527,6 @@ internal static class Program
         c.Apply(cfg.Auras[2], 100, 0);   // 眩晕
         c.GetControlState(out bool stunned, out bool silenced);
         Check("一次扫描识别眩晕", stunned && !silenced);
-    }
-
-    private static void TestThreatTable()
-    {
-        var t = new ThreatTable();
-        t.Add(1, 100);
-        t.Add(2, 300);
-        t.Add(3, 200);
-
-        CheckEq("仇恨最高的是 2", 2L, t.SelectTarget(_ => true));
-        CheckEq("血量最高威胁", 300f, t.TopThreat());
-
-        // 嘲讽
-        t.Taunt(1);
-        CheckEq("嘲讽后目标变成 1", 1L, t.SelectTarget(_ => true));
-
-        // 目标死亡后换人
-        CheckEq("2 死了就选 3", 3L, t.SelectTarget(id => id != 2 && id != 1));
-
-        t.Remove(3);
-        CheckEq("移除 3 后只剩 1", 1L, t.SelectTarget(_ => true));
-        t.Clear();
-        CheckEq("清空后无目标", 0L, t.SelectTarget(_ => true));
     }
 
     private static void TestCombatConfig()
