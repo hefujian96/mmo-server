@@ -367,10 +367,15 @@ internal static class Program
                     }
                     else if (roll < 90)
                     {
-                        // 移动
-                        float tx = (float)(_rng.NextDouble() * 160 - 80);
-                        float tz = (float)(_rng.NextDouble() * 160 - 80);
-                        await SendAsync(Msg.ReqMoveTo, new ReqMoveTo { X = tx, Z = tz }).ConfigureAwait(false);
+                        // 移动：可选高频模式，用来验证网关的输入合并
+                        int moves = Environment.GetEnvironmentVariable("MMO_STRESS_FAST_MOVE") == "1" ? 10 : 1;
+                        for (int i = 0; i < moves && !_cts.IsCancellationRequested; i++)
+                        {
+                            float tx = (float)(_rng.NextDouble() * 160 - 80);
+                            float tz = (float)(_rng.NextDouble() * 160 - 80);
+                            await SendAsync(Msg.ReqMoveTo, new ReqMoveTo { X = tx, Z = tz }).ConfigureAwait(false);
+                            if (moves > 1) await Task.Delay(20, _cts.Token).ConfigureAwait(false);
+                        }
                         await Task.Delay(1000 + _rng.Next(2000), _cts.Token).ConfigureAwait(false);
                     }
                     else if (roll < 97)

@@ -32,10 +32,19 @@ public sealed partial class GatewayService : IClientDownlink
 
     [ThreadStatic] private static byte[] _scratch;
 
+    private long _moveIn;
+    private long _moveOut;
+
     private CancellationTokenSource _cts;
 
     public SessionManager Sessions => _sessions;
     public int Port => _server.Port;
+
+    /// <summary>收到的移动输入数（合并前）。</summary>
+    public long MoveIn => Interlocked.Read(ref _moveIn);
+
+    /// <summary>实际转给场景的 MoveTo RPC 数（合并后）。</summary>
+    public long MoveOut => Interlocked.Read(ref _moveOut);
 
 
     public GatewayService(int port, IAuthService auth, IBaseService baseSvc, ISceneService scene)
@@ -413,14 +422,49 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        try
+        // 不立即发 RPC：只记录最新目标，由 FlushPendingMoves 每 50ms 合并发送。
+        // 客户端 10~20Hz 的移动输入如果逐条转发，网关会为每个包付一次 Task.Run+RPC。
+        lock (session.MoveGate)
         {
-            _scene.MoveTo(session.PlayerId, req.X, req.Z);
+            session.PendingMoveX = req.X;
+            session.PendingMoveZ = req.Z;
+            session.MovePending = true;
         }
-        catch (Exception ex)
+
+        Interlocked.Increment(ref _moveIn);
+    }
+
+    /// <summary>把各会话待发的移动目标合并成每会话一条 RPC（由 50ms 循环调用）。</summary>
+    public int FlushPendingMoves()
+    {
+        int sent = 0;
+
+        foreach (var s in _sessions.All)
         {
-            Log.Error("[gateway] move failed", ex);
+            if (s.PlayerId == 0 || s.State != SessionState.InScene) continue;
+
+            float x, z;
+            lock (s.MoveGate)
+            {
+                if (!s.MovePending) continue;
+                s.MovePending = false;
+                x = s.PendingMoveX;
+                z = s.PendingMoveZ;
+            }
+
+            try
+            {
+                _scene.MoveTo(s.PlayerId, x, z);
+                sent++;
+                Interlocked.Increment(ref _moveOut);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("[gateway] move flush failed", ex);
+            }
         }
+
+        return sent;
     }
 
     // ---------------------------------------------------------------- 下行

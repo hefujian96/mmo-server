@@ -97,6 +97,7 @@ public sealed class Launcher
 
         _cts = new CancellationTokenSource();
         _ = Task.Run(() => StatsLoopAsync(_cts.Token));
+        _ = Task.Run(() => MoveFlushLoopAsync(_cts.Token));
 
         RegisterShutdownHandlers();
 
@@ -131,6 +132,19 @@ public sealed class Launcher
         if (Interlocked.Exchange(ref _shutdownRequested, 1) != 0) return;
         Log.Info($"收到关闭信号（{source}），开始关闭…");
         try { _cts?.Cancel(); } catch { }
+    }
+
+    /// <summary>每 50ms 把各会话的最新移动目标合并成一条 RPC。</summary>
+    private async Task MoveFlushLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Task.Delay(50, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+
+            try { _gateway?.FlushPendingMoves(); }
+            catch (Exception ex) { Log.Warn($"[move] flush failed: {ex.Message}"); }
+        }
     }
 
     private async Task StatsLoopAsync(CancellationToken ct)
@@ -172,7 +186,7 @@ public sealed class Launcher
                      $"completed={ThreadPool.CompletedWorkItemCount} min={pw}/{pio} " +
                      $"gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} " +
                      $"gcPauseMs={GC.GetTotalPauseDuration().TotalMilliseconds:F0} heapMB={GC.GetTotalMemory(false) >> 20}");
-            Log.Info($"[stats] sessions={_gateway.Sessions.Count} 推送[{_pushServer.Stats}]");
+            Log.Info($"[stats] sessions={_gateway.Sessions.Count} 推送[{_pushServer.Stats}] moveIn={_gateway.MoveIn} moveOut={_gateway.MoveOut}");
             Log.Info($"[stats] {Metrics.Snapshot()}");
         }
     }
