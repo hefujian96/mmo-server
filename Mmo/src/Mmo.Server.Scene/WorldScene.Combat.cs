@@ -345,10 +345,10 @@ public sealed partial class WorldScene
         m.MoveTargetX = nx;
         m.MoveTargetZ = nz;
 
-        var before = SnapshotObservers(m.Node);
+        FillObservers(m.Node, _obsBefore);
         bool crossed = _grid.Move(m.Node, nx, nz);
 
-        if (crossed) NotifyEntityCrossCell(m.Node, before, BuildView(m.Node));
+        if (crossed) NotifyEntityCrossCell(m.Node, _obsBefore, BuildView(m.Node));
 
         anyMoved = true;
     }
@@ -356,14 +356,14 @@ public sealed partial class WorldScene
     /// <summary>怪物/掉落物跨格时，只做"别人看它"的差分。</summary>
     private void NotifyEntityCrossCell(AoiNode node, HashSet<long> before, EntityView view)
     {
-        var after = SnapshotObservers(node);
+        FillObservers(node, _obsAfter);
 
         var leave = new ResEntityLeave { WorldId = node.WorldId };
         foreach (var pid in before)
-            if (!after.Contains(pid))
+            if (!_obsAfter.Contains(pid))
                 _downlink.Send(pid, Msg.ResEntityLeave, leave);
 
-        foreach (var pid in after)
+        foreach (var pid in _obsAfter)
             if (!before.Contains(pid))
                 _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
     }
@@ -406,13 +406,13 @@ public sealed partial class WorldScene
         for (int i = 0; i < _dropExpired.Count; i++)
         {
             var d = _dropExpired[i];
-            var before = SnapshotObservers(d.Node);
+            FillObservers(d.Node, _obsBefore);
             _grid.Remove(d.Node);
             _nodeIndex.Remove(d.WorldId);
             _drops.Remove(d.WorldId);
 
             var leave = new ResEntityLeave { WorldId = d.WorldId };
-            foreach (var pid in before) _downlink.Send(pid, Msg.ResEntityLeave, leave);
+            foreach (var pid in _obsBefore) _downlink.Send(pid, Msg.ResEntityLeave, leave);
         }
     }
 
@@ -446,7 +446,8 @@ public sealed partial class WorldScene
 
         // 通知能看到掉落点的玩家
         var view = BuildView(node);
-        foreach (var pid in SnapshotObservers(node))
+        FillObservers(node, _obsAfter);
+        foreach (var pid in _obsAfter)
             _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
     }
 
@@ -615,13 +616,13 @@ public sealed partial class WorldScene
         }
 
         // 从场景移除
-        var before = SnapshotObservers(d.Node);
+        FillObservers(d.Node, _obsBefore);
         _grid.Remove(d.Node);
         _nodeIndex.Remove(d.WorldId);
         _drops.Remove(d.WorldId);
 
         var leave = new ResEntityLeave { WorldId = d.WorldId };
-        foreach (var pid in before) _downlink.Send(pid, Msg.ResEntityLeave, leave);
+        foreach (var pid in _obsBefore) _downlink.Send(pid, Msg.ResEntityLeave, leave);
 
         // 生成物品实例并通知 Base
         if (d.InstanceId <= 0) d.InstanceId = ItemIdGen.Next();
@@ -792,12 +793,12 @@ public sealed partial class WorldScene
         m.RespawnAtMs = NowMs + (tpl != null ? GetRespawnSec(m) * 1000L : 30_000);
 
         // 从 AOI 移除（尸体不占格子）
-        var before = SnapshotObservers(m.Node);
+        FillObservers(m.Node, _obsBefore);
         _grid.Remove(m.Node);
         _nodeIndex.Remove(m.WorldId);
 
         var death = new ResDeath { WorldId = m.WorldId, KillerWorldId = killerWorldId };
-        foreach (var pid in before) _downlink.Send(pid, Msg.ResDeath, death);
+        foreach (var pid in _obsBefore) _downlink.Send(pid, Msg.ResDeath, death);
 
         // 经验 + 掉落给最后一击的玩家
         var killer = FindPlayerByWorldId(killerWorldId);
@@ -837,7 +838,8 @@ public sealed partial class WorldScene
 
         // 通知周围玩家
         var view = BuildView(node);
-        foreach (var pid in SnapshotObservers(node))
+        FillObservers(node, _obsAfter);
+        foreach (var pid in _obsAfter)
             _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
 
         Log.Debug($"[{Name}] monster respawn world={m.WorldId}");

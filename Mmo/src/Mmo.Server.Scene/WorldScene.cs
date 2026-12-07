@@ -234,11 +234,11 @@ public sealed partial class WorldScene : SceneActor
 
         // 2) 给视野内的其他玩家：新实体进来了
         var enterView = BuildView(node);
-        var observers = SnapshotObservers(node);
-        foreach (var pid in observers)
+        FillObservers(node, _obsAfter);
+        foreach (var pid in _obsAfter)
             _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
 
-        Log.Info($"[{Name}] enter player={p.PlayerId} world={p.WorldId} pos=({p.X:F1},{p.Z:F1}) observers={observers.Count} selfView={view.Count} total={_players.Count}");
+        Log.Info($"[{Name}] enter player={p.PlayerId} world={p.WorldId} pos=({p.X:F1},{p.Z:F1}) observers={_obsAfter.Count} selfView={view.Count} total={_players.Count}");
 
         payload.Tcs?.TrySetResult(new EnterSceneResult
         {
@@ -289,7 +289,8 @@ public sealed partial class WorldScene : SceneActor
         if (notify)
         {
             var leave = new ResEntityLeave { WorldId = p.WorldId };
-            foreach (var pid in SnapshotObservers(p.Node))
+            FillObservers(p.Node, _obsAfter);
+            foreach (var pid in _obsAfter)
                 _downlink.Send(pid, Msg.ResEntityLeave, leave);
         }
 
@@ -401,12 +402,12 @@ public sealed partial class WorldScene : SceneActor
 
         if (distSq <= step * step)
         {
-            var before = SnapshotObservers(p.Node);
+            FillObservers(p.Node, _obsBefore);
             bool crossed = _grid.Move(p.Node, p.TargetX, p.TargetZ);
             p.Moving = false;
             p.Dir = MathF.Atan2(dx, dz);
 
-            if (crossed) OnCellChanged(p, before);
+            if (crossed) OnCellChanged(p, _obsBefore);
 
             // 到达后给本人一次权威坐标校正
             _downlink.Send(p.PlayerId, Msg.ResSyncStatus, new ResSyncStatus
@@ -425,7 +426,8 @@ public sealed partial class WorldScene : SceneActor
         float nz = p.Z + dz * inv * step;
         p.Dir = MathF.Atan2(dx, dz);
 
-        var before2 = SnapshotObservers(p.Node);
+        var before2 = _obsBefore;
+        FillObservers(p.Node, before2);
         bool crossed2 = _grid.Move(p.Node, nx, nz);
         if (crossed2) OnCellChanged(p, before2);
     }
@@ -435,42 +437,44 @@ public sealed partial class WorldScene : SceneActor
         Metrics.AoiCross();
 
         // ---------- A. 我的视野变化 ----------
-        var newViewIds = new List<long>();
         _grid.Query9(p.Node, _nodeBuf);
-        foreach (var n in _nodeBuf)
-            if (n.WorldId != p.WorldId) newViewIds.Add(n.WorldId);
-
-        var newViewSet = new HashSet<long>(newViewIds);
+        _viewScratch.Clear();
+        for (int i = 0; i < _nodeBuf.Count; i++)
+        {
+            var n = _nodeBuf[i];
+            if (n.WorldId != p.WorldId) _viewScratch.Add(n.WorldId);
+        }
 
         _idBuf.Clear();
         foreach (var wid in p.ViewSet)
-            if (!newViewSet.Contains(wid)) _idBuf.Add(wid);
+            if (!_viewScratch.Contains(wid)) _idBuf.Add(wid);
 
         if (_idBuf.Count > 0)
             _downlink.Send(p.PlayerId, Msg.ResLeaveAOI, new ResLeaveAOI { WorldIds = _idBuf.ToArray() });
 
-        for (int i = 0; i < newViewIds.Count; i++)
+        for (int i = 0; i < _nodeBuf.Count; i++)
         {
-            long wid = newViewIds[i];
+            var n = _nodeBuf[i];
+            long wid = n.WorldId;
+            if (wid == p.WorldId) continue;
             if (p.ViewSet.Contains(wid)) continue;
 
-            if (!_nodeIndex.TryGetValue(wid, out var node)) continue;
-            _downlink.Send(p.PlayerId, Msg.ResEntityEnter, new ResEntityEnter { Entity = BuildView(node) });
+            _downlink.Send(p.PlayerId, Msg.ResEntityEnter, new ResEntityEnter { Entity = BuildView(n) });
         }
 
         p.ViewSet.Clear();
-        foreach (var wid in newViewIds) p.ViewSet.Add(wid);
+        foreach (var wid in _viewScratch) p.ViewSet.Add(wid);
 
         // ---------- B. 别人看我的变化 ----------
-        var afterObservers = SnapshotObservers(p.Node);
+        FillObservers(p.Node, _obsAfter);
         var leaveView = new ResEntityLeave { WorldId = p.WorldId };
         var enterView = BuildView(p.Node);
 
         foreach (var pid in beforeObservers)
-            if (!afterObservers.Contains(pid))
+            if (!_obsAfter.Contains(pid))
                 _downlink.Send(pid, Msg.ResEntityLeave, leaveView);
 
-        foreach (var pid in afterObservers)
+        foreach (var pid in _obsAfter)
             if (!beforeObservers.Contains(pid))
                 _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
     }
@@ -490,38 +494,32 @@ public sealed partial class WorldScene : SceneActor
             });
 
             // 其他玩家：写进他们的 outbox，由 100ms 聚合包统一发
-            var recipients = ToList(SnapshotObservers(p.Node));
-            for (int i = 0; i < recipients.Count; i++)
-                _downlink.StageMove(recipients[i], p.WorldId, p.X, p.Z, p.Dir);
+            FillObservers(p.Node, _obsAfter);
+            foreach (var pid in _obsAfter)
+                _downlink.StageMove(pid, p.WorldId, p.X, p.Z, p.Dir);
         }
     }
 
     // ---------------------------------------------------------------- 工具
 
-    /// <summary>能看到某个 node 的玩家（3×3 格内，排除自己）。</summary>
-    private HashSet<long> SnapshotObservers(AoiNode node)
+    /// <summary>把能看到某个 node 的玩家写进复用集合（3×3 格，排除自己）。</summary>
+    private void FillObservers(AoiNode node, HashSet<long> into)
     {
-        var set = new HashSet<long>();
+        into.Clear();
         _grid.Query9(node, _nodeBuf0);
         for (int i = 0; i < _nodeBuf0.Count; i++)
         {
             var n = _nodeBuf0[i];
             if (n.Kind != EntityKind.Player) continue;
             if (n.WorldId == node.WorldId) continue;
-            set.Add(((PlayerEntity)n.Entity).PlayerId);
+            into.Add(((PlayerEntity)n.Entity).PlayerId);
         }
-        return set;
     }
 
     private readonly List<AoiNode> _nodeBuf0 = new();
-    private readonly List<long> _pidBuf = new();
-
-    private List<long> ToList(HashSet<long> set)
-    {
-        _pidBuf.Clear();
-        foreach (var v in set) _pidBuf.Add(v);
-        return _pidBuf;
-    }
+    private readonly HashSet<long> _obsBefore = new();
+    private readonly HashSet<long> _obsAfter = new();
+    private readonly HashSet<long> _viewScratch = new();
 
     /// <summary>按节点类型构建 AOI 视图。</summary>
     private EntityView BuildView(AoiNode n)
