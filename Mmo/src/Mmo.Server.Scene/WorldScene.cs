@@ -568,6 +568,14 @@ public sealed partial class WorldScene : SceneActor
             sb.Append($"| obsCheck={checks} obsMismatch={mismatch} ");
             sb.Append($"players={_players.Count} moving={moving} obsAvg={obsAvg} viewAvg={viewAvg} ");
             sb.Append($"nodes={_grid.NodeCount} drops={_drops.Count} monsters={_monsterList.Count}");
+
+            // LOD 效果：这一窗口一共跳过了多少次"中/远距离"的位置/状态更新
+            long mid = Interlocked.Read(ref _lodMidSkipped);
+            long far = Interlocked.Read(ref _lodFarSkipped);
+            sb.Append($" lodSkip={mid - _prevLodMid}/{far - _prevLodFar}");
+            _prevLodMid = mid;
+            _prevLodFar = far;
+
             return sb.ToString();
         }
     }
@@ -670,6 +678,42 @@ public sealed partial class WorldScene : SceneActor
     /// </summary>
     private static bool WillCrossCell(AoiNode node, float nx, float nz)
         => AoiGrid.ToCell(nx) != node.CellX || AoiGrid.ToCell(nz) != node.CellZ;
+
+    // ================================================================
+    //  Phase 3：按距离分级更新（网络层 LOD）
+    //
+    //  密度扫描结论：成本 ∝ 移动人数 × 视野内实体数，20Hz 上限约"视野内 180~200 人"。
+    //  但视野是 72×72 的方框，角落的实体在屏幕上只有几个像素，没必要 10Hz 跟新。
+    //  近处 10Hz、中距 5Hz、远处 2Hz —— 等价于把高密度场景的"有效 V"砍半。
+    //
+    //  安全性：状态包发的是**绝对坐标**，跳过的帧不累积误差，下一包自愈。
+    //  关键事件（伤害/死亡/施法）不受影响，它们有自己 20~30m 的裁剪半径。
+    // ================================================================
+
+    private const float LodNearSq = 24f * 24f;
+    private const float LodMidSq = 48f * 48f;
+
+    private enum LodTier : byte { Near = 0, Mid = 1, Far = 2 }
+
+    private long _lodMidSkipped, _lodFarSkipped;
+    private long _prevLodMid, _prevLodFar;
+
+    private static LodTier TierOf(AoiNode viewer, AoiNode entity)
+    {
+        float dx = viewer.X - entity.X;
+        float dz = viewer.Z - entity.Z;
+        float d2 = dx * dx + dz * dz;
+
+        if (d2 <= LodNearSq) return LodTier.Near;
+        return d2 <= LodMidSq ? LodTier.Mid : LodTier.Far;
+    }
+
+    /// <summary>这一帧要不要更新。<paramref name="phase"/> 打散相位，避免远处实体挤在同一帧发包。</summary>
+    private static bool IsDue(LodTier tier, long frame, int phase)
+    {
+        if (tier == LodTier.Near) return true;
+        return (frame + phase) % (tier == LodTier.Mid ? 2 : 5) == 0;
+    }
 
     private void OnCellChanged(PlayerEntity p, HashSet<long> beforeObservers)
     {
@@ -787,8 +831,21 @@ public sealed partial class WorldScene : SceneActor
 
             // 其他玩家：写进他们的 outbox，由 100ms 聚合包统一发。
             // 观察者集合是跨格时增量维护的（PlayerEntity.Observers），这里不再做 3×3 查询。
+            // Phase 3：按距离分档，远处实体降频。
             foreach (var pid in p.Observers)
+            {
+                if (!_players.TryGetValue(pid, out var viewer)) continue;
+
+                var tier = TierOf(viewer.Node, p.Node);
+                if (!IsDue(tier, Frame, (int)(pid & 7)))
+                {
+                    if (tier == LodTier.Mid) _lodMidSkipped++;
+                    else _lodFarSkipped++;
+                    continue;
+                }
+
                 _downlink.StageMove(pid, p.WorldId, p.X, p.Z, p.Dir);
+            }
         }
     }
 

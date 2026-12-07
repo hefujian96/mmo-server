@@ -1226,7 +1226,19 @@ public sealed partial class WorldScene
             {
                 var n = _nodeBuf0[k];
                 if (n.Kind != EntityKind.Player) continue;
-                _broadcastIds.Add(((PlayerEntity)n.Entity).PlayerId);
+
+                long pid = ((PlayerEntity)n.Entity).PlayerId;
+
+                // Phase 3：怪物状态也按距离分档（近 5Hz / 中 2.5Hz / 远 1Hz）
+                var tier = TierOf(n, node);
+                if (!IsDue(tier, Frame, (int)(pid & 7)))
+                {
+                    if (tier == LodTier.Mid) _lodMidSkipped++;
+                    else _lodFarSkipped++;
+                    continue;
+                }
+
+                _broadcastIds.Add(pid);
             }
 
             if (_broadcastIds.Count == 0) continue;
