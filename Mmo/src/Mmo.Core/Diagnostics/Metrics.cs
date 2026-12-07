@@ -46,6 +46,12 @@ public static class Metrics
     public static long AllocFlusherThread;
     public static long AllocSenderThread;
 
+    // ---------------- 进图顺序保证 ----------------
+    /// <summary>因"进图中"被暂存的场景下行帧数（保证 ResEnterScene 先到）。</summary>
+    public static long EnterBuffered;
+
+    public static void EnterBufferedInc() => Interlocked.Increment(ref EnterBuffered);
+
     // ---------------- 场景邮箱 ----------------
     /// <summary>场景邮箱满导致的消息丢弃数（见 SceneActor.InboxCapacity）。</summary>
     public static long InboxDropped;
@@ -132,7 +138,7 @@ public static class Metrics
         sb.Append($"drop={FramesDropped} decErr={DecodeError} rate={RateLimited} ");
         sb.Append($"auth={AuthOk}/{AuthFail} kick={Kicked} ");
         sb.Append($"moveRej={MoveRejected} aoiCross={AoiCellChanged} bcast={BroadcastFrames} ");
-        sb.Append($"inboxDrop={Interlocked.Read(ref InboxDropped)} ");
+        sb.Append($"inboxDrop={Interlocked.Read(ref InboxDropped)} enterBuf={Interlocked.Read(ref EnterBuffered)} ");
         sb.Append($"sceneErr={SceneException}/{SceneMessageError} ");
         sb.Append($"save={StoreSave}/{StoreFail} ");
         sb.Append($"frame avg={avg:F2}ms fps={fps:F1} max={max:F2}ms");

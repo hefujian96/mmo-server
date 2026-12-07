@@ -340,13 +340,56 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
+        // ① 进图中重复请求：直接拒绝。
+        //    否则两次 EnterScene 并发，场景侧会"删了又建"，WorldId 抖动 + 观察者看到闪现。
+        lock (session.EnterGate)
+        {
+            if (session.Entering)
+            {
+                Log.Warn($"[gateway] 进图中重复 ReqEnterScene，已拒绝 player={session.PlayerId}");
+                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.InvalidState });
+                return;
+            }
+
+            // ② 从这里开始，场景推回来的下行帧（AOI 首帧等）先缓存在会话里，
+            //    等 ResEnterScene 入队之后再按序刷出 —— 保证客户端先知道自己的 WorldId。
+            session.Entering = true;
+        }
+
+        bool entered = false;
+
         try
         {
-            var snapshot = await _base.GetSpatialAsync(session.PlayerId, req.MapId).ConfigureAwait(false);
-            if (snapshot == null)
+            bool reenter = session.State == SessionState.InScene;
+
+            // ③ 换图：当前部署是单场景单地图，跨图路由没实现，显式拒绝而不是悄悄换 WorldId
+            if (reenter && session.MapId > 0 && req.MapId > 0 && session.MapId != req.MapId)
             {
-                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.PlayerNotFound });
+                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.InvalidState });
+                Log.Warn($"[gateway] 不支持跨图进图（当前 {session.MapId}，请求 {req.MapId}）player={session.PlayerId}");
                 return;
+            }
+
+            // ④ 重复进图（幂等）不能重新拉 Base 快照：
+            //    GetSpatial 会把 Base 缓存里的 HP/MP **回满**，重复进图就成了免费回血。
+            //    这里只带 PlayerId/MapId，场景侧走"已存在 → 保持原样"的分支。
+            SpatialSnapshot snapshot;
+            if (reenter)
+            {
+                snapshot = new SpatialSnapshot
+                {
+                    PlayerId = session.PlayerId,
+                    MapId = req.MapId > 0 ? req.MapId : session.MapId,
+                };
+            }
+            else
+            {
+                snapshot = await _base.GetSpatialAsync(session.PlayerId, req.MapId).ConfigureAwait(false);
+                if (snapshot == null)
+                {
+                    Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.PlayerNotFound });
+                    return;
+                }
             }
 
             var r = await _scene.EnterSceneAsync(snapshot).ConfigureAwait(false);
@@ -357,6 +400,7 @@ public sealed partial class GatewayService : IClientDownlink
             }
 
             _sessions.MarkInScene(session, r.SceneId, r.WorldId);
+            session.MapId = req.MapId > 0 ? req.MapId : snapshot.MapId;
 
             Send(session, Msg.ResEnterScene, new ResEnterScene
             {
@@ -367,20 +411,66 @@ public sealed partial class GatewayService : IClientDownlink
                 Z = r.Z,
             });
 
-            Send(session, Msg.ResPlayerVitals, new ResPlayerVitals
+            // 重进时 snapshot 是空的，不能用它覆盖客户端血蓝（会显示满血但场景里不是）
+            if (!reenter)
             {
-                Hp = snapshot.Hp,
-                MaxHp = snapshot.MaxHp,
-                Mp = snapshot.Mp,
-                MaxMp = snapshot.MaxMp,
-            });
+                Send(session, Msg.ResPlayerVitals, new ResPlayerVitals
+                {
+                    Hp = snapshot.Hp,
+                    MaxHp = snapshot.MaxHp,
+                    Mp = snapshot.Mp,
+                    MaxMp = snapshot.MaxMp,
+                });
+            }
 
-            Log.Info($"[gateway] enter scene ok player={session.PlayerId} scene={r.SceneId} world={r.WorldId}");
+            entered = true;
+
+            if (reenter)
+                Log.Info($"[gateway] re-enter(幂等) player={session.PlayerId} scene={r.SceneId} world={r.WorldId}");
+            else
+                Log.Info($"[gateway] enter scene ok player={session.PlayerId} scene={r.SceneId} world={r.WorldId}");
         }
         catch (Exception ex)
         {
             Log.Error("[gateway] enter scene failed", ex);
             Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.SystemErr });
+        }
+        finally
+        {
+            // ④ 进图结束：失败就丢弃缓冲；成功则把 AOI 等帧按到达顺序刷出去
+            FlushEnterBuffer(session, entered);
+        }
+    }
+
+    /// <summary>
+    /// 进图缓冲的收尾。**必须在 ResEnterScene 已经入队之后调用**，
+    /// 这样才能保证客户端先收到 ResEnterScene、再收到任何 SceneDownlink 推送。
+    /// </summary>
+    private static void FlushEnterBuffer(Session session, bool deliver)
+    {
+        lock (session.EnterGate)
+        {
+            session.Entering = false;
+
+            int n = session.EnterBuffer.Count;
+            if (n == 0) return;
+
+            if (deliver)
+            {
+                while (session.EnterBuffer.Count > 0)
+                {
+                    var (msgId, frame) = session.EnterBuffer.Dequeue();
+                    try { SendFrame(session, msgId, frame); }
+                    catch { /* 连接已断，丢弃即可 */ }
+                }
+            }
+
+            session.EnterBuffer.Clear();
+            session.EnterBufferBytes = 0;
+
+            long dropped = Interlocked.Exchange(ref session.EnterBufferDropped, 0);
+            if (dropped > 0)
+                Log.Warn($"[gateway] 进图缓冲超上限，丢弃 {dropped} 帧 player={session.PlayerId}");
         }
     }
     // ---------------------------------------------------------------- 战斗
@@ -512,7 +602,27 @@ public sealed partial class GatewayService : IClientDownlink
 
         if (bodyLen > 0) Buffer.BlockCopy(body, 0, frame, FrameHeader.Size, bodyLen);
 
-        SendFrame(session, msgId, frame);
+        // 进图期间先缓存：否则 AOI 首帧（数据面 7002）可能抢在 ResEnterScene（控制面）之前到达客户端，
+        // 客户端会先收到一堆实体、后知道自己的 WorldId。
+        lock (session.EnterGate)
+        {
+            if (session.Entering)
+            {
+                session.EnterBuffer.Enqueue((msgId, frame));
+                session.EnterBufferBytes += frame.Length;
+                Metrics.EnterBufferedInc();
+
+                while (session.EnterBufferBytes > Session.EnterBufferLimit && session.EnterBuffer.Count > 1)
+                {
+                    var (_, dropped) = session.EnterBuffer.Dequeue();
+                    session.EnterBufferBytes -= dropped.Length;
+                    Interlocked.Increment(ref session.EnterBufferDropped);
+                }
+                return;
+            }
+
+            SendFrame(session, msgId, frame);
+        }
     }
     /// <summary>
     /// 高频状态/表现包：**允许丢**（丢了下一次同步会补上）。

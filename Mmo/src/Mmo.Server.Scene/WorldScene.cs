@@ -191,8 +191,22 @@ public sealed partial class WorldScene : SceneActor
 
         if (_players.TryGetValue(snap.PlayerId, out var existing))
         {
-            // 重复进场景：先移除旧的，避免出现两个实体
-            RemoveInternal(existing, LeaveReason.Transfer, notify: true);
+            // 同场景重复进图 = 幂等：**不删不建、WorldId 不变**。
+            // 旧实现是 RemoveInternal + 重建，导致：
+            //   ① WorldId 变化 → 旧 WorldId 的在途消息变成"未知实体"；
+            //   ② 观察者收到一次 Leave + 一次 Enter（同一个人"闪一下"）；
+            //   ③ 客户端超时重试会把已经站着的角色重建一遍。
+            // 这里只给本人重发一次视野快照（客户端按 WorldId 幂等追加），然后直接返回原 WorldId。
+            ResendEnterSnapshot(existing);
+            payload.Tcs?.TrySetResult(new EnterSceneResult
+            {
+                Code = ErrorCode.Ok,
+                WorldId = existing.WorldId,
+                SceneId = Id,
+                X = existing.X,
+                Z = existing.Z,
+            });
+            return;
         }
 
         var node = new AoiNode
@@ -270,6 +284,27 @@ public sealed partial class WorldScene : SceneActor
             X = p.X,
             Z = p.Z,
         });
+    }
+
+    /// <summary>
+    /// 重进图时给本人重发一次视野快照。不改 WorldId / ViewSet / 观察者集合——
+    /// 客户端按 WorldId 幂等追加，收到重复实体不会重复创建。
+    /// </summary>
+    private void ResendEnterSnapshot(PlayerEntity p)
+    {
+        var view = new List<EntityView>();
+
+        _grid.Query9(p.Node, _nodeBuf);
+        for (int i = 0; i < _nodeBuf.Count; i++)
+        {
+            var n = _nodeBuf[i];
+            if (n.WorldId == p.WorldId) continue;
+            view.Add(BuildView(n));
+        }
+
+        _downlink.Send(p.PlayerId, Msg.ResEnterAOI, new ResEnterAOI { Entities = view.ToArray() });
+
+        Log.Info($"[{Name}] enter 重复(幂等) player={p.PlayerId} world={p.WorldId} view={view.Count}");
     }
 
     // ---------------------------------------------------------------- 移动

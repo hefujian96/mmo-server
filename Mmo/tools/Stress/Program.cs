@@ -34,6 +34,11 @@ internal static class Program
     private static readonly ConcurrentBag<long> EnterLatencyMs = new();
 
     private static long _connOk, _connFail, _loginFail;
+
+    // 幂等进图自测：进图成功后故意再发一次 ReqEnterScene，断言 WorldId 不变
+    private static readonly bool DupEnter = Environment.GetEnvironmentVariable("MMO_STRESS_DUP_ENTER") == "1";
+    private static long _dupEnterOk, _dupEnterFail;
+    private static long _enterOrderViolations;
     private static long _recvFrames, _sendFrames, _errors;
 
     /// <summary>至少看到过一只怪的客户端数（验证"两边都能看见怪"）。</summary>
@@ -193,6 +198,9 @@ internal static class Program
         Console.WriteLine($"  连接成功        {ok}");
         Console.WriteLine($"  连接失败        {Interlocked.Read(ref _connFail)}");
         Console.WriteLine($"  登录失败        {Interlocked.Read(ref _loginFail)}");
+        if (DupEnter)
+            Console.WriteLine($"  幂等进图        ok={Interlocked.Read(ref _dupEnterOk)} fail={Interlocked.Read(ref _dupEnterFail)}");
+        Console.WriteLine($"  进图乱序        {Interlocked.Read(ref _enterOrderViolations)}");
         Console.WriteLine();
         Console.WriteLine($"  登录 p50        {Pct(login, 0.50):F0} ms");
         Console.WriteLine($"  登录 p99        {Pct(login, 0.99):F0} ms");
@@ -429,6 +437,36 @@ internal static class Program
                 if (enterMsg.Code != 0) Interlocked.Increment(ref _errors);
 
                 await Task.Delay(100, _cts.Token).ConfigureAwait(false);
+
+                // 4.5) 幂等进图自测（可选）：再发一次 ReqEnterScene，WorldId 必须不变
+                if (DupEnter && enterMsg.Code == 0)
+                {
+                    await Task.Delay(300, _cts.Token).ConfigureAwait(false);
+
+                    long firstWorld = _worldId;
+                    _enterTcs = new TaskCompletionSource<ResEnterScene>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    await SendAsync(Msg.ReqEnterScene, new ReqEnterScene { MapId = 1 }).ConfigureAwait(false);
+
+                    var dupDone = await Task.WhenAny(_enterTcs.Task, Task.Delay(5000, _cts.Token)).ConfigureAwait(false);
+                    if (dupDone == _enterTcs.Task)
+                    {
+                        var m2 = await _enterTcs.Task.ConfigureAwait(false);
+                        if (m2.Code == 0 && m2.WorldId == firstWorld && firstWorld != 0)
+                        {
+                            Interlocked.Increment(ref _dupEnterOk);
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref _dupEnterFail);
+                            Console.Error.WriteLine($"[dup-enter] worldId {firstWorld} -> {m2.WorldId} code={m2.Code}");
+                        }
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref _dupEnterFail);
+                        Console.Error.WriteLine("[dup-enter] 第二次进图超时");
+                    }
+                }
 
                 // 5) 行为循环
                 if (_fighter) await FighterLoopAsync().ConfigureAwait(false);
@@ -768,6 +806,9 @@ internal static class Program
 
                 case ResEnterAOI m3:
                 {
+                    // 顺序断言：ResEnterScene 必须先于第一条 ResEnterAOI（否则客户端不知道自己的 WorldId）
+                    if (_worldId == 0) Interlocked.Increment(ref _enterOrderViolations);
+
                     bool anyMonster = false;
                     long nowAoi = Environment.TickCount64;
 

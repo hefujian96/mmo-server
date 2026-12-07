@@ -99,6 +99,27 @@ public sealed class Session
     public int SceneId = -1;
     public long WorldId;
 
+    /// <summary>当前所在地图（进图成功后记录，用于识别"同图重复进图"）。</summary>
+    public int MapId = -1;
+
+    /// <summary>
+    /// 正在进图。用于保证 **ResEnterScene 一定先于任何 SceneDownlink 推送**到达客户端，
+    /// 同时作为"进图中重复进图"的闸门。
+    /// </summary>
+    public bool Entering;
+
+    /// <summary>进图缓冲的互斥（Entering + EnterBuffer 一体）。</summary>
+    public readonly object EnterGate = new();
+
+    /// <summary>进图期间暂存的下行帧（按到达顺序），ResEnterScene 入队后再刷出。</summary>
+    public readonly Queue<(uint msgId, byte[] frame)> EnterBuffer = new();
+
+    public int EnterBufferBytes;
+    public long EnterBufferDropped;
+
+    /// <summary>进图缓冲硬上限：AOI 首帧高密度下约 40KB，留一倍余量。</summary>
+    public const int EnterBufferLimit = 64 * 1024;
+
     public long LastRecvMs;
 
     /// <summary>上次统计时看到的丢弃帧数（背压判据）。</summary>
@@ -190,6 +211,7 @@ public sealed class SessionManager
         session.SceneId = sceneId;
         session.WorldId = worldId;
     }
+
 
     public void Remove(Session session)
     {
