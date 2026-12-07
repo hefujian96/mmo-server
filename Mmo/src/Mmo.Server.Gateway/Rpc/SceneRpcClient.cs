@@ -19,7 +19,7 @@ namespace Mmo.Server.Gateway.Rpc;
 public sealed class SceneRpcClient : ISceneService
 {
     private const int TimeoutMs = 3000;
-    private const int EnterTimeoutMs = 5000;
+    private const int EnterTimeoutMs = 6500;   // 比场景侧 5000ms 多 1.5s，避免网关先超时
 
     private static RpcClient Client => RpcClient.For("scene");
 
@@ -100,6 +100,10 @@ public sealed class SceneRpcClient : ISceneService
     /// <summary>背压反馈：告诉场景该玩家的下行拥塞等级。</summary>
     public void SetCongestion(long playerId, byte level)
         => Fire(RpcMethod.SetCongestion, new RpcCongestionReq { PlayerId = playerId, Level = level }, playerId);
+
+    /// <summary>存活心跳：场景据此刷新 TTL，防止网关崩溃后留下幽灵。</summary>
+    public void Touch(long playerId)
+        => Fire(RpcMethod.SceneTouch, new RpcAck(), playerId);
 
     /// <summary>在线数由场景上报；网关本地不维护（避免两边不一致）。</summary>
     public int OnlinePlayers => -1;

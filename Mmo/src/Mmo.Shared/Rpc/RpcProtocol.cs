@@ -104,6 +104,9 @@ public enum RpcMethod : int
     /// <summary>网关 → 场景：下行拥塞反馈（背压）。</summary>
     SetCongestion = 2008,
 
+    /// <summary>网关 → 场景：玩家存活心跳（防幽灵，TTL 兜底）。</summary>
+    SceneTouch = 2009,
+
     /// <summary>Base → Data：写一批变更。</summary>
     DataWriteBatch = 3001,
 
@@ -310,11 +313,14 @@ public sealed class RpcServer : IDisposable
 
     private async Task<RpcEnvelope> HandleAsync(RpcEnvelope req)
     {
-        // 幂等：同一个 OpId 直接返回上次结果
-        if (!string.IsNullOrEmpty(req.OpId))
+        // 幂等：key 必须包含 Method——同一个 OpId 用在不同方法上不能互相命中。
+        // （曾经只按 OpId 缓存，导致 SavePosition 的结果把 Offline 吞掉。）
+        string opKey = string.IsNullOrEmpty(req.OpId) ? null : req.Method + "|" + req.OpId;
+
+        if (opKey != null)
         {
             RpcEnvelope cached = null;
-            lock (_opLock) { _opCache.TryGetValue(req.OpId, out cached); }
+            lock (_opLock) { _opCache.TryGetValue(opKey, out cached); }
 
             if (cached != null)
             {
@@ -348,12 +354,12 @@ public sealed class RpcServer : IDisposable
             return new RpcEnvelope { Code = 404, Error = $"method {req.Method} not found" };
         }
 
-        if (!string.IsNullOrEmpty(req.OpId))
+        if (opKey != null)
         {
             lock (_opLock)
             {
-            _opCache[req.OpId] = new RpcEnvelope { Code = resp.Code, Payload = resp.Payload };
-            _opOrder.Enqueue(req.OpId);
+            _opCache[opKey] = new RpcEnvelope { Code = resp.Code, Payload = resp.Payload };
+            _opOrder.Enqueue(opKey);
 
             // 只保留最近 1 万个幂等键
             while (_opOrder.Count > 10000)

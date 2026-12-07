@@ -19,6 +19,9 @@ public sealed class PlayerEntity : ICombatEntity
     /// <summary>重生代数：每次复活 +1，用于让旧定时器失效。</summary>
     public int Generation = 1;
 
+    /// <summary>最后一次收到该玩家 RPC/心跳的时间（TickCount64），用于幽灵 TTL。</summary>
+    public long LastSeenMs;
+
     // ---------------- 空间 ----------------
     public AoiNode Node;
     public float TargetX;

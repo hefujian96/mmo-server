@@ -142,11 +142,19 @@ public sealed class Launcher
 
             _gwRegistry?.ReportLoad(_gateway.Sessions.Count);
 
-            // 背压反馈：统计窗口内该玩家有没有因为发不出去而丢包。
-            // 只在等级变化时通知场景，避免每 10 秒对每个在线玩家发一次 RPC。
+            // 背压反馈 + 存活心跳
+            long wall = Environment.TickCount64;
+
             foreach (var s in _gateway.Sessions.All)
             {
                 if (s.PlayerId == 0 || s.Conn == null) continue;
+
+                // 每 30s 给场景发一次 Touch，场景据此刷新 TTL；网关崩溃时自然停止
+                if (wall - s.LastSceneTouchMs >= Mmo.Shared.Common.MmoConst.SceneTouchIntervalMs)
+                {
+                    s.LastSceneTouchMs = wall;
+                    try { _sceneService?.Touch(s.PlayerId); } catch { }
+                }
 
                 long now = s.Conn.DroppedFrames;
                 bool congested = now > s.LastDroppedFrames;

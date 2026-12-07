@@ -63,6 +63,7 @@ public enum LeaveReason : byte
     Disconnect = 0,
     Transfer = 1,
     Logout = 2,
+    Timeout = 3,
 }
 
 /// <summary>网关会话状态机。</summary>
@@ -108,4 +109,13 @@ public static class MmoConst
 
     /// <summary>每连接每秒包数上限。</summary>
     public const int PacketsPerSecond = 60;
+
+    /// <summary>场景内玩家超过这么久没有任何 RPC/心跳，判定为幽灵（网关崩溃兜底）。</summary>
+    public const int PlayerTimeoutMs = 90_000;
+
+    /// <summary>幽灵扫描间隔（1/20 帧率 → 1 秒）。</summary>
+    public const int PlayerTimeoutScanEveryNTick = 20;
+
+    /// <summary>网关给场景发送"玩家还活着"的间隔。</summary>
+    public const int SceneTouchIntervalMs = 30_000;
 }

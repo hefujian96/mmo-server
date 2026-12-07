@@ -90,6 +90,9 @@ public interface ISceneService
     /// <summary>设置当前目标（只影响服务端 AI 判定）。</summary>
     void SetTarget(long playerId, long targetWorldId);
 
+    /// <summary>玩家存活心跳：网关定期调用，场景据此刷新 TTL，防止网关崩溃后留下幽灵。</summary>
+    void Touch(long playerId);
+
     /// <summary>
     /// 背压反馈：网关告诉场景"这个玩家的下行通道堵了"。
     /// <para>level 0 = 正常；1 = 降频（丢弃部分高频状态包）。</para>

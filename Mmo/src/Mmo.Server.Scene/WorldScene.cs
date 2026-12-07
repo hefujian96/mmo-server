@@ -28,6 +28,9 @@ public static class SceneMsgKind
 
     /// <summary>启动完成：让场景在 looper 线程上做初始化（刷怪）。</summary>
     public const int Startup = 100;
+
+    /// <summary>玩家存活心跳（网关定期投递）。</summary>
+    public const int Touch = 101;
 }
 
 public sealed class EnterPayload
@@ -108,6 +111,8 @@ public sealed partial class WorldScene : SceneActor
 
     protected override void Handle(in SceneMessage msg)
     {
+        TouchPlayer(msg.PlayerId);
+
         switch (msg.Kind)
         {
             case SceneMsgKind.PlayerEnter:
@@ -152,6 +157,9 @@ public sealed partial class WorldScene : SceneActor
 
             case SceneMsgKind.Startup:
                 SpawnFromConfig();
+                break;
+
+            case SceneMsgKind.Touch:
                 break;
 
             case SceneMsgKind.SetTarget:
@@ -203,6 +211,7 @@ public sealed partial class WorldScene : SceneActor
             Combat = CombatState.Idle,
             Auras = new AuraContainer(Config),
             ExpNext = DamagePipeline.ExpToNext(snap.Level),
+            LastSeenMs = Environment.TickCount64,
         };
         p.RecalcStats();
         node.Entity = p;
@@ -288,6 +297,7 @@ public sealed partial class WorldScene : SceneActor
         _nodeIndex.Remove(p.WorldId);
         _players.Remove(p.PlayerId);
         _downlink.ClearPlayer(p.PlayerId);
+        _downlink.ClearRoute(p.PlayerId);
         p.ViewSet.Clear();
         p.Auras?.Clear();
 
@@ -301,6 +311,10 @@ public sealed partial class WorldScene : SceneActor
     public override void Tick(long nowMs)
     {
         Frame++;
+
+        // 0) 幽灵清理：网关崩溃后没人再 Touch，超过 TTL 就移除
+        if (Frame % MmoConst.PlayerTimeoutScanEveryNTick == 0)
+            SweepTimeouts();
 
         // 1) 定时器（读条结束等）
         _timers.Collect(Frame, _dueBuf);
@@ -333,6 +347,36 @@ public sealed partial class WorldScene : SceneActor
     }
 
     private readonly TimerHeap _timers = new();
+    private readonly List<PlayerEntity> _timeoutBuf = new();
+
+    /// <summary>刷新玩家存活时间（任何来自该玩家的 RPC 都算）。</summary>
+    private void TouchPlayer(long playerId)
+    {
+        if (playerId == 0) return;
+        if (_players.TryGetValue(playerId, out var p))
+            p.LastSeenMs = Environment.TickCount64;
+    }
+
+    /// <summary>每分钟扫描一次；超过 TTL 的玩家按幽灵移除，并清掉回推路由。</summary>
+    private void SweepTimeouts()
+    {
+        if (_players.Count == 0) return;
+
+        long now = Environment.TickCount64;
+        _timeoutBuf.Clear();
+        foreach (var p in _players.Values)
+        {
+            if (now - p.LastSeenMs > MmoConst.PlayerTimeoutMs)
+                _timeoutBuf.Add(p);
+        }
+
+        for (int i = 0; i < _timeoutBuf.Count; i++)
+        {
+            var p = _timeoutBuf[i];
+            Log.Warn($"[{Name}] player {p.PlayerId} timeout {now - p.LastSeenMs}ms，按幽灵移除");
+            RemoveInternal(p, LeaveReason.Timeout, notify: true);
+        }
+    }
 
     private void HandleTimer(PlayerEntity p, in TimerEntry t)
     {

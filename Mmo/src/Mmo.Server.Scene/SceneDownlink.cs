@@ -313,6 +313,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>玩家离开场景：丢弃他的 outbox。</summary>
     public void ClearPlayer(long playerId) => _outbox.Remove(playerId);
 
+    /// <summary>清除回推路由（玩家离开/超时）。</summary>
+    public void ClearRoute(long playerId) => _routes.TryRemove(playerId, out _);
+
     private EntityState MarkDirty(long playerId, long worldId)
     {
         if (!_outbox.TryGetValue(playerId, out var box))

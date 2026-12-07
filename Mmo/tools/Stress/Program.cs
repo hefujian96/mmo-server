@@ -41,6 +41,8 @@ internal static class Program
 
     /// <summary>收到的怪物状态包总数（场景 5Hz 推送，最直接的"推送到达"证据）。</summary>
     private static long _monsterStateFrames;
+    private static long _entityStateFrames;
+    private static long _entityStateEntries;
 
     private static async Task<int> Main(string[] args)
     {
@@ -200,6 +202,7 @@ internal static class Program
         Console.WriteLine($"  发包速率        {send / Math.Max(1, seconds)} /s");
         Console.WriteLine($"  看到怪的客户端  {Interlocked.Read(ref _monsterClients)} / {ok}");
         Console.WriteLine($"  怪物状态包      {Interlocked.Read(ref _monsterStateFrames)}");
+        Console.WriteLine($"  聚合状态包      {Interlocked.Read(ref _entityStateFrames)}（实体 {Interlocked.Read(ref _entityStateEntries)}）");
         Console.WriteLine($"  错误            {Interlocked.Read(ref _errors)}");
         Console.WriteLine("==========================================");
 
@@ -209,7 +212,9 @@ internal static class Program
                           $"loginP99={Pct(login, 0.99):F0} enterP99={Pct(enter, 0.99):F0} " +
                           $"recv={recv} send={send} " +
                           $"monsterClients={Interlocked.Read(ref _monsterClients)} " +
-                          $"monsterState={Interlocked.Read(ref _monsterStateFrames)}");
+                          $"monsterState={Interlocked.Read(ref _monsterStateFrames)} " +
+                          $"statePkts={Interlocked.Read(ref _entityStateFrames)} " +
+                          $"stateEnts={Interlocked.Read(ref _entityStateEntries)}");
     }
 
     // =================================================================
@@ -240,6 +245,8 @@ internal static class Program
         private readonly Random _rng;
 
         private TaskCompletionSource<ResPlayerList> _listTcs;
+        private TaskCompletionSource<ResSelectPlayer> _selectTcs;
+        private TaskCompletionSource<ResEnterScene> _enterTcs;
 
         private readonly string _prefix;
 
@@ -308,12 +315,25 @@ internal static class Program
 
                 await SendAsync(Msg.ReqSelectPlayer, new ReqSelectPlayer { PlayerId = list.Players[0].PlayerId })
                     .ConfigureAwait(false);
-                await Task.Delay(150, _cts.Token).ConfigureAwait(false);
 
-                // 4) 进图
+                _selectTcs = new TaskCompletionSource<ResSelectPlayer>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var selectDone = await Task.WhenAny(_selectTcs.Task, Task.Delay(5000, _cts.Token)).ConfigureAwait(false);
+                if (selectDone != _selectTcs.Task) { Interlocked.Increment(ref _loginFail); return; }
+                await _selectTcs.Task.ConfigureAwait(false);
+
+                // 4) 进图：真实测量 = 发出 ReqEnterScene → 收到 ResEnterScene
+                _enterTcs = new TaskCompletionSource<ResEnterScene>(TaskCreationOptions.RunContinuationsAsynchronously);
+                sw.Restart();
                 await SendAsync(Msg.ReqEnterScene, new ReqEnterScene { MapId = 1 }).ConfigureAwait(false);
-                await Task.Delay(400, _cts.Token).ConfigureAwait(false);
+
+                var enterDone = await Task.WhenAny(_enterTcs.Task, Task.Delay(5000, _cts.Token)).ConfigureAwait(false);
+                if (enterDone != _enterTcs.Task) { Interlocked.Increment(ref _loginFail); return; }
+
+                var enterMsg = await _enterTcs.Task.ConfigureAwait(false);
                 EnterLatencyMs.Add(sw.ElapsedMilliseconds);
+                if (enterMsg.Code != 0) Interlocked.Increment(ref _errors);
+
+                await Task.Delay(100, _cts.Token).ConfigureAwait(false);
 
                 // 5) 行为循环
                 await BehaviorLoopAsync().ConfigureAwait(false);
@@ -438,11 +458,16 @@ internal static class Program
             if (header.MsgId == Msg.ResMonsterState)
                 Interlocked.Increment(ref _monsterStateFrames);
 
+            if (header.MsgId == Msg.ResEntityStates)
+                Interlocked.Increment(ref _entityStateFrames);
+
             // 压测不解析所有消息，只解析少量必要状态
             if (header.MsgId != Msg.ResEntityEnter
                 && header.MsgId != Msg.ResEnterAOI
                 && header.MsgId != Msg.ResEnterScene
                 && header.MsgId != Msg.ResPlayerList
+                && header.MsgId != Msg.ResSelectPlayer
+                && header.MsgId != Msg.ResEntityStates
                 && header.MsgId != Msg.ResSyncStatus)
                 return;
 
@@ -454,8 +479,17 @@ internal static class Program
             {
                 case ResPlayerList m: _listTcs?.TrySetResult(m); break;
 
+                case ResSelectPlayer m:
+                    _selectTcs?.TrySetResult(m);
+                    break;
+
                 case ResEnterScene m:
+                    _enterTcs?.TrySetResult(m);
                     _worldId = m.WorldId; _x = m.X; _z = m.Z;
+                    break;
+
+                case ResEntityStates m:
+                    Interlocked.Add(ref _entityStateEntries, m.States?.Length ?? 0);
                     break;
 
                 case ResSyncStatus m:

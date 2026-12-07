@@ -104,6 +104,9 @@ public sealed class Session
     /// <summary>上次统计时看到的丢弃帧数（背压判据）。</summary>
     public long LastDroppedFrames;
 
+    /// <summary>上次给场景发存活心跳的时间（TickCount64）。</summary>
+    public long LastSceneTouchMs;
+
     /// <summary>当前拥塞等级：0 正常，1 降频。只在变化时通知场景。</summary>
     public byte CongestionLevel;
 

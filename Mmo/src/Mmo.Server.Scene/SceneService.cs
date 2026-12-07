@@ -29,7 +29,7 @@ public sealed class SceneService : ISceneService
     /// </summary>
     public Action<long, string, int> OnRoute { get; set; }
 
-    public Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0)
+    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0)
     {
         // 先登记回推路由，再进场景 —— 顺序反了的话，
         // 进场景瞬间产生的 AOI 首帧会被发到错误（或默认）的网关。
@@ -44,7 +44,19 @@ public sealed class SceneService : ISceneService
             snapshot.PlayerId,
             new EnterPayload { Snapshot = snapshot, Tcs = tcs }));
 
-        return WithTimeout(tcs.Task, EnterTimeoutMs, new EnterSceneResult { Code = ErrorCode.Timeout });
+        var result = await WithTimeout(tcs.Task, EnterTimeoutMs, new EnterSceneResult { Code = ErrorCode.Timeout })
+                           .ConfigureAwait(false);
+
+        // 超时后场景可能仍会处理 PlayerEnter（排在队列里），必须补一条 Leave 把它清掉，
+        // 否则客户端进图失败但服务端留下幽灵实体。
+        if (result.Code == ErrorCode.Timeout)
+        {
+            OnRoute?.Invoke(snapshot.PlayerId, null, 0);
+            _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, snapshot.PlayerId, LeaveReason.Timeout));
+            Log.Warn($"[scene] enter timeout after {EnterTimeoutMs}ms，已投递清理 player={snapshot.PlayerId}");
+        }
+
+        return result;
     }
 
     public void LeaveScene(long playerId, LeaveReason reason)
@@ -73,6 +85,9 @@ public sealed class SceneService : ISceneService
     public void SetTarget(long playerId, long targetWorldId)
         => _scene.Post(new SceneMessage(SceneMsgKind.SetTarget, playerId,
             new TargetPayload { TargetWorldId = targetWorldId }));
+
+    public void Touch(long playerId)
+        => _scene.Post(new SceneMessage(SceneMsgKind.Touch, playerId));
 
     /// <summary>
     /// 背压回调：由宿主注入，指向 <c>SceneDownlink.SetCongestion</c>。

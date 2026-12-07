@@ -89,11 +89,14 @@ internal static class Program
         _scene.OnPlayerLeft = (pid, mapId, x, z) =>
             _ = System.Threading.Tasks.Task.Run(async () =>
             {
-                string op = RpcCodec.MakeOpId(pid, 0, Trace.Next());
+                // 两次调用必须用不同的 OpId：RpcServer 的幂等缓存按 OpId 去重，
+                // 共用同一个 op 会让 Offline 命中 SavePosition 的结果而被吞掉。
                 await RpcClient.For("base").CallAsync(RpcMethod.SavePosition,
-                    new RpcSavePosReq { MapId = mapId, X = x, Z = z }, 2000, true, op).ConfigureAwait(false);
+                    new RpcSavePosReq { MapId = mapId, X = x, Z = z }, 2000, true,
+                    RpcCodec.MakeOpId(pid, 0, Trace.Next())).ConfigureAwait(false);
                 await RpcClient.For("base").CallAsync(RpcMethod.Offline,
-                    new RpcOfflineReq { PlayerId = pid }, 2000, true, op).ConfigureAwait(false);
+                    new RpcOfflineReq { PlayerId = pid }, 2000, true,
+                    RpcCodec.MakeOpId(pid, 0, Trace.Next())).ConfigureAwait(false);
             });
 
         _scheduler = new SceneScheduler(2, MmoConst.TickRate);
@@ -242,6 +245,14 @@ internal static class Program
         {
             var req = RpcCodec.Deserialize<RpcCongestionReq>(env.Payload);
             _sceneService.SetCongestion(req.PlayerId, (byte)req.Level);
+            return Ok(new RpcAck());
+        });
+
+        // 存活心跳：网关每 30 秒发一次，场景刷新 TTL，防止网关崩溃后留下幽灵
+        _rpc.Register(RpcMethod.SceneTouch, env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            _sceneService.Touch(pid);
             return Ok(new RpcAck());
         });
     }
