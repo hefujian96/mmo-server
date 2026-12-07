@@ -494,6 +494,17 @@ public sealed partial class WorldScene : SceneActor
             long checks = Interlocked.Read(ref _obsChecks);
             long mismatch = Interlocked.Read(ref _obsMismatch);
 
+            // 诊断"越跑越慢"：这些量如果随时间涨，就是泄漏/累积
+            int moving = 0, obsSum = 0, viewSum = 0;
+            foreach (var pl in _players.Values)
+            {
+                if (pl.Moving) moving++;
+                obsSum += pl.Observers.Count;
+                viewSum += pl.ViewSet.Count;
+            }
+            int obsAvg = _players.Count > 0 ? obsSum / _players.Count : 0;
+            int viewAvg = _players.Count > 0 ? viewSum / _players.Count : 0;
+
             for (int i = 0; i < _secTicks.Length; i++) _secPrev[i] = _secTicks[i];
             _secPrevFrame = Frame;
 
@@ -525,7 +536,9 @@ public sealed partial class WorldScene : SceneActor
             sb.Append($"cpu={cpuMs:F2}ms gc={gcMs:F0}ms | ");
             sb.Append($"move={move:F2} combat={combat:F2} bcast={bcast:F2} down={down:F2} ");
             sb.Append($"timers={timers:F2} sweep={sweep:F2} obs={obs:F2} other={other:F2} ");
-            sb.Append($"| obsCheck={checks} obsMismatch={mismatch}");
+            sb.Append($"| obsCheck={checks} obsMismatch={mismatch} ");
+            sb.Append($"players={_players.Count} moving={moving} obsAvg={obsAvg} viewAvg={viewAvg} ");
+            sb.Append($"nodes={_grid.NodeCount} drops={_drops.Count} monsters={_monsterList.Count}");
             return sb.ToString();
         }
     }

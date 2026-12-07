@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
+using Mmo.Core.Collections;
 using Mmo.Core.Diagnostics;
 using Mmo.Shared.Common;
 using Mmo.Shared.Contracts;
@@ -727,18 +728,20 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             var box = kv.Value;
             if (box.Dirty.Count == 0) continue;
 
-            var states = new EntityState[box.Dirty.Count];
-            for (int i = 0; i < states.Length; i++) states[i] = box.Dirty[i];
+            // 复用每个玩家的缓冲数组，不再每包 new EntityState[]
+            int count = box.Dirty.Count;
+            var states = box.EnsureBuffer(count);
+            for (int i = 0; i < count; i++) states[i] = box.Dirty[i];
 
             // 手写编码（protobuf-net 在这个包上约 30µs，手写 3~5µs）。
             // 状态包是下行编码的大头：1800 人时占场景帧 28%。
-            var body = StatePacketWriter.Encode(states, serverTick, ref _stateSizeBuf);
+            var body = StatePacketWriter.Encode(states, count, serverTick, ref _stateSizeBuf);
             SendEncoded(kv.Key, Msg.ResEntityStates, body);
 
             Interlocked.Increment(ref _statePackets);
-            Interlocked.Add(ref _stateEntities, states.Length);
-            if (states.Length > Interlocked.Read(ref _stateEntsMax))
-                Interlocked.Exchange(ref _stateEntsMax, states.Length);
+            Interlocked.Add(ref _stateEntities, count);
+            if (count > Interlocked.Read(ref _stateEntsMax))
+                Interlocked.Exchange(ref _stateEntsMax, count);
 
             for (int i = 0; i < box.Dirty.Count; i++) box.Dirty[i].Flags = 0;
             box.Dirty.Clear();
@@ -822,10 +825,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private void TrimOutbox(PlayerOutbox box)
     {
         _pruneBuf.Clear();
-        foreach (var kv in box.States)
+        for (int s = 0; s < box.States.SlotCount; s++)
         {
             if (box.States.Count - _pruneBuf.Count <= MaxOutboxStates) break;
-            if (kv.Value.Flags == 0) _pruneBuf.Add(kv.Key);
+            if (!box.States.TryGetSlot(s, out long key, out var st)) continue;
+            if (st.Flags == 0) _pruneBuf.Add(key);
         }
 
         for (int i = 0; i < _pruneBuf.Count; i++)
@@ -845,10 +849,10 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             if (box.States.Count == 0) continue;
 
             _pruneBuf.Clear();
-            foreach (var kv in box.States)
+            for (int s = 0; s < box.States.SlotCount; s++)
             {
-                if (kv.Value.Flags == 0 && kv.Value.LastTouchedMs < cutoff)
-                    _pruneBuf.Add(kv.Key);
+                if (!box.States.TryGetSlot(s, out long key, out var st)) continue;
+                if (st.Flags == 0 && st.LastTouchedMs < cutoff) _pruneBuf.Add(key);
             }
 
             for (int i = 0; i < _pruneBuf.Count; i++)
@@ -868,8 +872,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         if (!box.States.TryGetValue(worldId, out var st))
         {
+            // 注意：WorldId 必须为正（0 是哈希表的空槽标记），场景的 WorldId 从 1000001 起
             st = new EntityState { WorldId = worldId };
-            box.States[worldId] = st;
+            box.States.Set(worldId, st);
             if (box.States.Count > MaxOutboxStates) TrimOutbox(box);
         }
 
@@ -880,11 +885,33 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     private sealed class PlayerOutbox
     {
-        /// <summary>WorldId → 状态对象（跨周期复用，避免每帧 new）。</summary>
-        public readonly Dictionary<long, EntityState> States = new();
+        /// <summary>
+        /// WorldId → 状态对象（跨周期复用，避免每帧 new）。
+        /// <para>
+        /// 用扁平开放寻址表而不是 Dictionary：每个玩家一张 ~100~300 条的小表，
+        /// 但 StageMove 每秒要查几十万次，Dictionary 的"桶数组+条目数组"两次随机跳转
+        /// 在这个热路径上明显更贵。
+        /// </para>
+        /// </summary>
+        public readonly LongObjectMap<EntityState> States = new(256);
 
         /// <summary>本周期有变化的实体（Flags != 0）。</summary>
         public readonly List<EntityState> Dirty = new();
+
+        /// <summary>状态包编码用的复用数组（按需增长，不再每包 new）。</summary>
+        public EntityState[] Buffer = Array.Empty<EntityState>();
+
+        public EntityState[] EnsureBuffer(int count)
+        {
+            if (Buffer.Length < count)
+            {
+                int cap = Math.Max(16, Buffer.Length);
+                while (cap < count) cap <<= 1;
+                Buffer = new EntityState[cap];
+            }
+            return Buffer;
+        }
+
     }
 
     /// <summary>

@@ -46,6 +46,7 @@ internal static class Program
         TestBackpack();
         TestPlayerDataAssets();
         TestStatePacketWriter();
+        TestLongObjectMap();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
@@ -120,6 +121,67 @@ internal static class Program
 
         Check("空状态包可解码", emptyMsg != null);
         Check("空状态包 States 为空", emptyMsg?.States == null || emptyMsg.States.Length == 0);
+    }
+
+    // ---------------------------------------------------------------- 扁平哈希表
+
+    /// <summary>
+    /// LongObjectMap 是 AOI outbox 的热路径结构（每秒几十万次查找），
+    /// 增删/rehash/墓碑复用/遍历计数都必须正确。
+    /// </summary>
+    private static void TestLongObjectMap()
+    {
+        Console.WriteLine("[LongObjectMap]");
+
+        var map = new Mmo.Core.Collections.LongObjectMap<string>(16);
+        for (long i = 1; i <= 1000; i++) map.Set(i * 7 + 1, "v" + i);
+
+        CheckEq("插入 1000 后数量", 1000, map.Count);
+
+        bool allFound = true;
+        for (long i = 1; i <= 1000; i++)
+        {
+            if (!map.TryGetValue(i * 7 + 1, out var v) || v != "v" + i) { allFound = false; break; }
+        }
+        Check("全部能查到", allFound);
+        Check("不存在的键返回 false", !map.TryGetValue(999_999, out _));
+
+        // 删一半再插回：验证墓碑复用与 rehash 后不丢条目
+        for (long i = 1; i <= 500; i++) map.Remove(i * 7 + 1);
+        CheckEq("删除后数量", 500, map.Count);
+
+        for (long i = 1; i <= 500; i++) map.Set(i * 7 + 1, "w" + i);
+        CheckEq("重新插入后数量", 1000, map.Count);
+
+        bool reinsertOk = true;
+        for (long i = 1; i <= 500; i++)
+        {
+            if (!map.TryGetValue(i * 7 + 1, out var v) || v != "w" + i) { reinsertOk = false; break; }
+        }
+        Check("删除后重插的值正确", reinsertOk);
+
+        int seen = 0;
+        for (int i = 0; i < map.SlotCount; i++)
+            if (map.TryGetSlot(i, out _, out _)) seen++;
+        CheckEq("遍历计数一致", 1000, seen);
+
+        var m2 = new Mmo.Core.Collections.LongObjectMap<string>(4);
+        CheckEq("GetOrAdd 新建", "a", m2.GetOrAdd(5, () => "a"));
+        CheckEq("GetOrAdd 复用", "a", m2.GetOrAdd(5, () => "b"));
+
+        // 墓碑压力：AOI 里"进入视野→离开视野"就是这种 churn。
+        // 负载因子必须把墓碑算进去，否则探测链会退化成长链表（线上表现为越跑越慢）。
+        var churn = new Mmo.Core.Collections.LongObjectMap<string>(16);
+        for (int round = 0; round < 50; round++)
+        {
+            for (long i = 1; i <= 200; i++) churn.Set(i, "r" + round);
+            for (long i = 1; i <= 200; i++) churn.Remove(i);
+        }
+        churn.Set(42, "x");
+
+        Check("墓碑 churn 后仍可查", churn.TryGetValue(42, out var xv) && xv == "x");
+        CheckEq("墓碑 churn 后数量", 1, churn.Count);
+        Check("墓碑 churn 后容量没有爆炸", churn.Capacity <= 1024);
     }
 
     // ---------------------------------------------------------------- 断言

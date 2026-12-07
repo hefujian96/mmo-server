@@ -250,6 +250,13 @@ internal static class Program
         private long _worldId;
         private float _x, _z;
 
+        /// <summary>出生点：非战斗 Bot 只在这附近游荡，避免全服向原点收敛导致密度持续上升。</summary>
+        private float _homeX, _homeZ;
+        private bool _hasHome;
+
+        /// <summary>游荡半径（米）。测试要"稳定密度"，不能越跑越挤。</summary>
+        private const float HomeRadius = 40f;
+
         // 战斗单位（怪）的实时位置：worldId → 坐标。
         // 只用于"打谁、往哪走"，所以允许过期，靠 SeenMs 淘汰。
         private sealed class MonsterSpot
@@ -416,8 +423,9 @@ internal static class Program
                         int moves = Environment.GetEnvironmentVariable("MMO_STRESS_FAST_MOVE") == "1" ? 10 : 1;
                         for (int i = 0; i < moves && !_cts.IsCancellationRequested; i++)
                         {
-                            float tx = (float)(_rng.NextDouble() * 160 - 80);
-                            float tz = (float)(_rng.NextDouble() * 160 - 80);
+                            // 在出生点附近游荡：全服都往原点跑会让密度单调上升，时长一长就不是同一负载了
+                            float tx = PickWanderX();
+                            float tz = PickWanderZ();
                             await SendAsync(Msg.ReqMoveTo, new ReqMoveTo { X = tx, Z = tz }).ConfigureAwait(false);
                             if (moves > 1) await Task.Delay(20, _cts.Token).ConfigureAwait(false);
                         }
@@ -473,8 +481,8 @@ internal static class Program
                     if (target == 0)
                     {
                         // 视野里没怪：往营地密集区走，换个地方找
-                        float wx = (float)(_rng.NextDouble() * 260 - 130);
-                        float wz = (float)(_rng.NextDouble() * 260 - 130);
+                        float wx = PickWanderX();
+                        float wz = PickWanderZ();
                         await SendAsync(Msg.ReqMoveTo, new ReqMoveTo { X = wx, Z = wz }).ConfigureAwait(false);
                         await Task.Delay(1000 + _rng.Next(600), _cts.Token).ConfigureAwait(false);
                         continue;
@@ -509,6 +517,17 @@ internal static class Program
                 catch { await Task.Delay(500, _cts.Token).ConfigureAwait(false); }
             }
         }
+
+        /// <summary>游荡目标：出生点 ± HomeRadius（没有出生点时退化为原点附近）。</summary>
+        private float PickWanderX()
+            => _hasHome
+                ? _homeX + (float)(_rng.NextDouble() * HomeRadius * 2 - HomeRadius)
+                : (float)(_rng.NextDouble() * HomeRadius * 2 - HomeRadius);
+
+        private float PickWanderZ()
+            => _hasHome
+                ? _homeZ + (float)(_rng.NextDouble() * HomeRadius * 2 - HomeRadius)
+                : (float)(_rng.NextDouble() * HomeRadius * 2 - HomeRadius);
 
         /// <summary>找半径内最近的活怪；同时顺手淘汰 10 秒没更新过的目标（多半已经死了）。</summary>
         private long PickNearestMonster(float radius, out float tx, out float tz)
@@ -651,6 +670,7 @@ internal static class Program
                 case ResEnterScene m:
                     _enterTcs?.TrySetResult(m);
                     _worldId = m.WorldId; _x = m.X; _z = m.Z;
+                    _homeX = m.X; _homeZ = m.Z; _hasHome = true;
                     break;
 
                 case ResEntityStates m:

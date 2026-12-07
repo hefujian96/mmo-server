@@ -37,14 +37,21 @@ public static class StatePacketWriter
     /// 编码一个状态包。<paramref name="sizeBuf"/> 是复用的临时数组（场景线程独占）。
     /// </summary>
     public static byte[] Encode(EntityState[] states, uint serverTick, ref int[] sizeBuf)
-    {
-        if (states == null) states = Array.Empty<EntityState>();
+        => Encode(states, states?.Length ?? 0, serverTick, ref sizeBuf);
 
-        if (sizeBuf == null || sizeBuf.Length < states.Length)
-            sizeBuf = new int[Math.Max(16, states.Length)];
+    /// <summary>
+    /// 编码前 <paramref name="count"/> 个元素（数组可以比 count 大，用于复用缓冲）。
+    /// </summary>
+    public static byte[] Encode(EntityState[] states, int count, uint serverTick, ref int[] sizeBuf)
+    {
+        if (states == null) { count = 0; }
+        else if (count > states.Length) count = states.Length;
+
+        if (sizeBuf == null || sizeBuf.Length < count)
+            sizeBuf = new int[Math.Max(16, count)];
 
         int bodyLen = 0;
-        for (int i = 0; i < states.Length; i++)
+        for (int i = 0; i < count; i++)
         {
             int len = EntitySize(states[i]);
             sizeBuf[i] = len;
@@ -55,7 +62,7 @@ public static class StatePacketWriter
         var dst = new byte[bodyLen];
         int pos = 0;
 
-        for (int i = 0; i < states.Length; i++)
+        for (int i = 0; i < count; i++)
         {
             dst[pos++] = TagStates;
             pos = WriteVarint(dst, pos, (ulong)sizeBuf[i]);
