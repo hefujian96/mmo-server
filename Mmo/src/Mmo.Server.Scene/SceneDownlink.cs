@@ -67,8 +67,18 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>单轮总条数预算（与字节预算互相兜底）。</summary>
     private const int RoundItemCap = MaxBatch * SenderShards;
 
-    /// <summary>单个玩家 outbox 的硬上限，防止极端视野churn 导致内存无界。</summary>
-    private const int MaxOutboxStates = 256;
+    /// <summary>
+    /// 单个玩家 outbox 的硬上限，防止极端视野 churn 导致内存无界。
+    /// <para>
+    /// 这是**兜底**，不是常态：正常情况下实体离开视野时由 ForgetState 即时删除。
+    /// 实测教训：上限设 256 时，视野 282 的密集场景会每插一条就全表扫描一次 TrimOutbox，
+    /// 直接变成 O(n²)，fps 从 16.6 掉到 5.7。所以这里放宽上限 + 用滞回批量裁剪。
+    /// </para>
+    /// </summary>
+    private const int MaxOutboxStates = 512;
+
+    /// <summary>超过上限多少才触发一次裁剪（滞回）。避免"每插入一条都扫全表"。</summary>
+    private const int OutboxTrimSlack = 64;
 
     /// <summary>状态包手写编码用的临时长度数组（场景线程独占，复用）。</summary>
     private int[] _stateSizeBuf = Array.Empty<int>();
@@ -875,7 +885,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             // 注意：WorldId 必须为正（0 是哈希表的空槽标记），场景的 WorldId 从 1000001 起
             st = new EntityState { WorldId = worldId };
             box.States.Set(worldId, st);
-            if (box.States.Count > MaxOutboxStates) TrimOutbox(box);
+
+            // 滞回：超上限 + slack 才裁一次（一次裁到上限），避免密集场景下 O(n²)
+            if (box.States.Count > MaxOutboxStates + OutboxTrimSlack) TrimOutbox(box);
         }
 
         if (st.Flags == 0) box.Dirty.Add(st);   // 每周期只入 dirty 一次

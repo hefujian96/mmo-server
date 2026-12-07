@@ -400,6 +400,9 @@ public sealed partial class WorldScene : SceneActor
 
         // 6) 观察者集合一致性自检（每 2 秒抽样 1/64 玩家，用 Query9 复算真值）
         if (Frame % 40 == 0) CheckObservers();
+
+        // 7) 密度统计（每秒一次，供日志线程读）
+        if (Frame % 20 == 0) UpdateDensityStats();
         MarkSection(8, ref tMark);
 
         _secTicks[0] += Stopwatch.GetTimestamp() - tFrame;
@@ -415,6 +418,11 @@ public sealed partial class WorldScene : SceneActor
     private int _obsCheckRound;
     private long _obsMismatch;
     private long _obsChecks;
+
+    // 密度统计（场景线程每秒刷新，日志线程只读）
+    private int _statMoving;
+    private int _statObsAvg;
+    private int _statViewAvg;
     private long _secPrevFrame;
     private long _secPrevProfileTicks = Stopwatch.GetTimestamp();
     private double _secPrevCpuMs;
@@ -427,6 +435,31 @@ public sealed partial class WorldScene : SceneActor
         long now = Stopwatch.GetTimestamp();
         _secTicks[index] += now - mark;
         mark = now;
+    }
+
+    /// <summary>每秒刷新一次密度统计（moving / 平均观察者 / 平均视野），日志线程只读字段。</summary>
+    private void UpdateDensityStats()
+    {
+        int n = _players.Count;
+        if (n == 0)
+        {
+            _statMoving = 0;
+            _statObsAvg = 0;
+            _statViewAvg = 0;
+            return;
+        }
+
+        int moving = 0, obs = 0, view = 0;
+        foreach (var p in _players.Values)
+        {
+            if (p.Moving) moving++;
+            obs += p.Observers.Count;
+            view += p.ViewSet.Count;
+        }
+
+        _statMoving = moving;
+        _statObsAvg = obs / n;
+        _statViewAvg = view / n;
     }
 
     /// <summary>
@@ -494,16 +527,12 @@ public sealed partial class WorldScene : SceneActor
             long checks = Interlocked.Read(ref _obsChecks);
             long mismatch = Interlocked.Read(ref _obsMismatch);
 
-            // 诊断"越跑越慢"：这些量如果随时间涨，就是泄漏/累积
-            int moving = 0, obsSum = 0, viewSum = 0;
-            foreach (var pl in _players.Values)
-            {
-                if (pl.Moving) moving++;
-                obsSum += pl.Observers.Count;
-                viewSum += pl.ViewSet.Count;
-            }
-            int obsAvg = _players.Count > 0 ? obsSum / _players.Count : 0;
-            int viewAvg = _players.Count > 0 ? viewSum / _players.Count : 0;
+            // 诊断"越跑越慢"：密度统计由场景线程每秒刷新到字段里。
+            // 注意：这里绝对不能直接遍历 _players —— 本方法跑在日志线程上，
+            // 遍历时玩家进出会抛 "Collection was modified"，会把日志任务直接打死。
+            int moving = _statMoving;
+            int obsAvg = _statObsAvg;
+            int viewAvg = _statViewAvg;
 
             for (int i = 0; i < _secTicks.Length; i++) _secPrev[i] = _secTicks[i];
             _secPrevFrame = Frame;

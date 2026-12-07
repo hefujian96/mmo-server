@@ -118,11 +118,20 @@ internal static class Program
             while (true)
             {
                 await System.Threading.Tasks.Task.Delay(5000).ConfigureAwait(false);
-                Log.Info($"[downlink] {_downlink.Stats}  玩家={_scene.OnlinePlayers} 怪物={_scene.MonsterCount}");
-                foreach (var line in _downlink.ProfileLines(_scene.OnlinePlayers)) Log.Info(line);
-                Log.Info($"[frame] {_scene.FrameProfile()}");
-                Log.Info($"[egress] {baseEgress.Stats}");
-                Log.Info($"[metrics] {Metrics.SceneSnapshot()}| {Metrics.Snapshot()}");
+
+                // 统计循环绝不能因为一次异常就静默退出——否则日志停了会让人误判成"服务挂了"
+                try
+                {
+                    Log.Info($"[downlink] {_downlink.Stats}  玩家={_scene.OnlinePlayers} 怪物={_scene.MonsterCount}");
+                    foreach (var line in _downlink.ProfileLines(_scene.OnlinePlayers)) Log.Info(line);
+                    Log.Info($"[frame] {_scene.FrameProfile()}");
+                    Log.Info($"[egress] {baseEgress.Stats}");
+                    Log.Info($"[metrics] {Metrics.SceneSnapshot()}| {Metrics.Snapshot()}");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"[stats] 统计输出失败：{ex.Message}");
+                }
             }
         });
 

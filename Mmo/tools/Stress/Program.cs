@@ -254,8 +254,52 @@ internal static class Program
         private float _homeX, _homeZ;
         private bool _hasHome;
 
-        /// <summary>游荡半径（米）。测试要"稳定密度"，不能越跑越挤。</summary>
-        private const float HomeRadius = 40f;
+        /// <summary>
+        /// 游荡半径（米）：出生点 ±R。测试要"稳定密度"，不能越跑越挤。
+        /// 由 MMO_STRESS_HOME_RADIUS 控制——这是密度扫描的旋钮（R 越小，视野内实体越多）。
+        /// </summary>
+        private static readonly float HomeRadius = ReadHomeRadius();
+
+        /// <summary>
+        /// 集结点数量（MMO_STRESS_CLUSTER）：把 Bot 分到 N 个固定集结点，制造真实"人群密度"。
+        /// 0 = 各自用出生点当 home（分散铺开）。
+        /// </summary>
+        private static readonly int ClusterCount = ReadEnvInt("MMO_STRESS_CLUSTER", 0);
+
+        private static readonly (float X, float Z)[] RallyPoints = BuildRallyPoints();
+
+        private static (float X, float Z)[] BuildRallyPoints()
+        {
+            int n = ClusterCount;
+            if (n <= 0) return Array.Empty<(float, float)>();
+
+            var arr = new (float, float)[n];
+            for (int i = 0; i < n; i++)
+            {
+                double a = i * Math.PI * 2.0 / n;
+                arr[i] = ((float)(Math.Cos(a) * 120.0), (float)(Math.Sin(a) * 120.0));
+            }
+            return arr;
+        }
+
+        private static int ReadEnvInt(string name, int fallback)
+        {
+            var env = Environment.GetEnvironmentVariable(name);
+            if (!string.IsNullOrEmpty(env) && int.TryParse(env, out int v) && v >= 0) return v;
+            return fallback;
+        }
+
+        private static float ReadHomeRadius()
+        {
+            var env = Environment.GetEnvironmentVariable("MMO_STRESS_HOME_RADIUS");
+            if (!string.IsNullOrEmpty(env)
+                && float.TryParse(env, System.Globalization.NumberStyles.Float,
+                                  System.Globalization.CultureInfo.InvariantCulture, out float r)
+                && r > 0f)
+                return r;
+
+            return 40f;
+        }
 
         // 战斗单位（怪）的实时位置：worldId → 坐标。
         // 只用于"打谁、往哪走"，所以允许过期，靠 SeenMs 淘汰。
@@ -671,6 +715,14 @@ internal static class Program
                     _enterTcs?.TrySetResult(m);
                     _worldId = m.WorldId; _x = m.X; _z = m.Z;
                     _homeX = m.X; _homeZ = m.Z; _hasHome = true;
+
+                    // 密度扫描：把 Bot 分到固定集结点，让"视野内人数"真正随参数变化
+                    if (RallyPoints.Length > 0)
+                    {
+                        var rp = RallyPoints[_index % RallyPoints.Length];
+                        _homeX = rp.X;
+                        _homeZ = rp.Z;
+                    }
                     break;
 
                 case ResEntityStates m:
