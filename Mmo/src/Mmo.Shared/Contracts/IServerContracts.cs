@@ -76,6 +76,23 @@ public interface ISceneService
     Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0);
     void LeaveScene(long playerId, LeaveReason reason);
     void MoveTo(long playerId, float x, float z);
+
+    // ---- 有序版本（C-lite 接口形状）----
+    //
+    // 契约为"返回时这条消息已经被发出"，调用方按顺序 await 即可保证下游的到达顺序。
+    // 默认实现退化为同步投递（进程内直调场景下没有网络乱序问题）。
+
+    Task MoveToAsync(long playerId, float x, float z) { MoveTo(playerId, x, z); return Task.CompletedTask; }
+
+    /// <summary>施法（有序版本）。</summary>
+    Task CastAsync(long playerId, int skillId, long targetWorldId) { Cast(playerId, skillId, targetWorldId); return Task.CompletedTask; }
+
+    /// <summary>普通攻击（有序版本）。</summary>
+    Task AttackAsync(long playerId, long targetWorldId) { Attack(playerId, targetWorldId); return Task.CompletedTask; }
+
+    /// <summary>拾取（有序版本）。</summary>
+    Task PickupAsync(long playerId, long dropWorldId) { Pickup(playerId, dropWorldId); return Task.CompletedTask; }
+
     // ---- 战斗 ----
 
     /// <summary>释放技能（结果由场景直接回包，不走返回值）。</summary>

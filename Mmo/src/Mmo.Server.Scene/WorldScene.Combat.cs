@@ -545,6 +545,8 @@ public sealed partial class WorldScene
 
             if (CombatSystem.DistSq(p, target) > skill.Range * skill.Range)
             {
+                // 这个计数是"消息乱序"的温度计：施法若先于移动被处理，就会用旧位置判定超距。
+                Interlocked.Increment(ref _castRangeFail);
                 SendCastFail(p, skillId, ErrorCode.OutOfRange);
                 return;
             }

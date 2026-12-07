@@ -657,6 +657,7 @@ public sealed partial class WorldScene : SceneActor
             long mid = Interlocked.Read(ref _lodMidSkipped);
             long far = Interlocked.Read(ref _lodFarSkipped);
             sb.Append($" lodSkip={mid - _prevLodMid}/{far - _prevLodFar}");
+            sb.Append($" castRangeFail={Interlocked.Read(ref _castRangeFail)}");
             _prevLodMid = mid;
             _prevLodFar = far;
 
@@ -781,6 +782,9 @@ public sealed partial class WorldScene : SceneActor
 
     private long _lodMidSkipped, _lodFarSkipped;
     private long _prevLodMid, _prevLodFar;
+
+    /// <summary>施法因"超出距离"被拒的次数（消息乱序的温度计）。</summary>
+    private long _castRangeFail;
 
     private static LodTier TierOf(AoiNode viewer, AoiNode entity)
     {

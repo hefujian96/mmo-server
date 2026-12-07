@@ -134,6 +134,9 @@ public sealed class Session
     public float PendingMoveZ;
     public bool MovePending;
 
+    /// <summary>已经往会话邮箱投递过一次"刷移动"内部消息，避免 50ms 循环重复投递堆积。</summary>
+    public bool MoveFlushPosted;
+
     /// <summary>当前拥塞等级：0 正常，1 半速，2 四分之一速。只在变化时通知场景。</summary>
     public byte CongestionLevel;
 

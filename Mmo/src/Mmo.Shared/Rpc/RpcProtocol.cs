@@ -284,10 +284,36 @@ public sealed class RpcServer : IDisposable
     /// <summary>每条连接一把发送锁：多个 handler 并发完成时要串行写 socket。</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Socket, SemaphoreSlim> _sendGates = new();
 
+    /// <summary>按 playerId 串行派发的有序车道（见 <see cref="Dispatch"/>）。</summary>
+    private readonly Concurrency.OrderedLanes _lanes = new(64);
+
+    /// <summary>有序车道诊断（车道数/投递/执行/失败/拒绝/最大队列）。</summary>
+    public string LaneStats => _lanes.Stats;
+
+    /// <summary>
+    /// 按 key（playerId）有序派发。**同一个玩家的请求严格串行、按到达顺序执行**。
+    /// <para>
+    /// 之前是每个请求一个 <c>Task.Run</c>：字节顺序对了，但 handler 里的
+    /// <c>_scene.Post(...)</c> 顺序由线程池调度决定，于是"移动 → 施法"可能被反过来处理。
+    /// </para>
+    /// <para>
+    /// key 从 <c>OpId</c> 里的 pid 解析；没有 OpId 的请求（如场景下行推送批次）走共享车道，
+    /// 保证批次之间也有序。
+    /// </para>
+    /// </summary>
     private void Dispatch(Socket socket, RpcEnvelope req, CancellationToken ct)
     {
         long queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-        _ = Task.Run(async () =>
+        long key = RpcCodec.PidOf(req.OpId);
+
+        if (_lanes.Post(key, () => ExecuteAsync(socket, req, ct, queuedAt))) return;
+
+        // 车道数超上限（极端情况）：降级为并发执行，至少不丢请求
+        _ = Task.Run(() => ExecuteAsync(socket, req, ct, queuedAt), ct);
+    }
+
+    private async Task ExecuteAsync(Socket socket, RpcEnvelope req, CancellationToken ct, long queuedAt)
+    {
         {
             long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             Interlocked.Increment(ref _dispatchCount);
@@ -308,7 +334,7 @@ public sealed class RpcServer : IDisposable
             catch (ObjectDisposedException) { }
             catch (OperationCanceledException) { }
             catch (Exception ex) { RpcLog.Error($"[rpc] 派发失败 {req.Method}", ex); }
-        }, ct);
+        }
     }
 
     private async Task<RpcEnvelope> HandleAsync(RpcEnvelope req)

@@ -47,6 +47,7 @@ internal static class Program
         TestPlayerDataAssets();
         TestStatePacketWriter();
         TestLongObjectMap();
+        TestOrderedLanes();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
@@ -185,6 +186,102 @@ internal static class Program
     }
 
     // ---------------------------------------------------------------- 断言
+
+    // ---------------------------------------------------------------- 有序车道
+
+    /// <summary>
+    /// 有序车道是"消息定序"的地基：同 key 必须严格 FIFO，不同 key 互不阻塞，
+    /// 单个任务抛异常不能把车道打死。
+    /// </summary>
+    private static void TestOrderedLanes()
+    {
+        Console.WriteLine("[有序车道]");
+
+        // ① 同 key 严格按投递顺序执行
+        {
+            var lanes = new Mmo.Shared.Concurrency.OrderedLanes(maxBatch: 8);
+            const int n = 2000;
+            var seen = new List<int>(n);
+            int remaining = n;
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            for (int i = 0; i < n; i++)
+            {
+                int v = i;
+                lanes.Post(42, () =>
+                {
+                    lock (seen) seen.Add(v);
+                    if (Interlocked.Decrement(ref remaining) == 0) done.TrySetResult(true);
+                    return Task.CompletedTask;
+                });
+            }
+
+            Check("同 key 任务全部执行完", done.Task.Wait(5000));
+
+            bool ordered = seen.Count == n;
+            for (int i = 0; ordered && i < n; i++) ordered = seen[i] == i;
+            Check("同 key 严格按投递顺序执行（2000 条）", ordered, ordered ? null : "出现乱序");
+        }
+
+        // ② 同一个 key 上一个任务没完成，下一个不会开始（串行而非并发）
+        {
+            var lanes = new Mmo.Shared.Concurrency.OrderedLanes(maxBatch: 8);
+            int concurrent = 0, maxConcurrent = 0;
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int remaining = 100;
+
+            for (int i = 0; i < 100; i++)
+            {
+                lanes.Post(7, async () =>
+                {
+                    int now = Interlocked.Increment(ref concurrent);
+                    if (now > maxConcurrent) maxConcurrent = now;
+                    await Task.Delay(1);
+                    Interlocked.Decrement(ref concurrent);
+                    if (Interlocked.Decrement(ref remaining) == 0) done.TrySetResult(true);
+                });
+            }
+
+            Check("同 key 任务全部完成", done.Task.Wait(10000));
+            CheckEq("同 key 最大并发度", 1, maxConcurrent);
+        }
+
+        // ③ 不同 key 可以并行（不互相等待）
+        {
+            var lanes = new Mmo.Shared.Concurrency.OrderedLanes(maxBatch: 8);
+            int concurrent = 0, maxConcurrent = 0;
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int remaining = 64;
+
+            for (int i = 0; i < 64; i++)
+            {
+                long key = i;
+                lanes.Post(key, async () =>
+                {
+                    int now = Interlocked.Increment(ref concurrent);
+                    if (now > maxConcurrent) maxConcurrent = now;
+                    await Task.Delay(20);
+                    Interlocked.Decrement(ref concurrent);
+                    if (Interlocked.Decrement(ref remaining) == 0) done.TrySetResult(true);
+                });
+            }
+
+            Check("跨 key 任务全部完成", done.Task.Wait(10000));
+            Check("跨 key 存在并行执行", Volatile.Read(ref maxConcurrent) > 1,
+                  $"最大并发 {maxConcurrent}");
+        }
+
+        // ④ 单个任务抛异常不能把车道打死
+        {
+            var lanes = new Mmo.Shared.Concurrency.OrderedLanes(maxBatch: 8);
+            var ran = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            lanes.Post(9, () => throw new InvalidOperationException("boom"));
+            lanes.Post(9, () => { ran.TrySetResult(true); return Task.CompletedTask; });
+
+            Check("前一个任务抛异常后，同车道的下一个任务仍会执行", ran.Task.Wait(3000));
+        }
+    }
 
     private static void Check(string name, bool ok, string detail = null)
     {

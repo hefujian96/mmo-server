@@ -94,6 +94,37 @@ public sealed class SceneRpcClient : ISceneService
     public void Pickup(long playerId, long dropWorldId)
         => Fire(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId);
 
+    // ---- 有序版本 ----
+    //
+    // 区别只有一个：**在调用方线程上 await 到消息发出去为止**，不再 Task.Run。
+    // 调用方（网关会话消费者）按队列顺序逐条 await，就得到了"到达顺序 = 会话队列顺序"。
+    // 这不会等待场景的业务处理，只等发送完成（CallAsync 的响应回来时，场景一定已经收下了）。
+
+    public Task MoveToAsync(long playerId, float x, float z)
+        => CallOrdered(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId);
+
+    public Task CastAsync(long playerId, int skillId, long targetWorldId)
+        => CallOrdered(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId);
+
+    public Task AttackAsync(long playerId, long targetWorldId)
+        => CallOrdered(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
+
+    public Task PickupAsync(long playerId, long dropWorldId)
+        => CallOrdered(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId);
+
+    private static async Task CallOrdered(RpcMethod method, IMessage req, long pid)
+    {
+        try
+        {
+            await Client.CallAsync(method, req, TimeoutMs, idempotent: false,
+                opId: RpcCodec.MakeOpId(pid, 0, Trace.Next())).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[scene-rpc] {method} 有序发送异常 pid={pid}: {ex.Message}");
+        }
+    }
+
     public void SetTarget(long playerId, long targetWorldId)
         => Fire(RpcMethod.SetTargetId, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
 

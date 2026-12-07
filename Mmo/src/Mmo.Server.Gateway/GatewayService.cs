@@ -149,22 +149,30 @@ public sealed partial class GatewayService : IClientDownlink
                 HandleMoveTo(session, (ReqMoveTo)msg);
                 return;
 
+            // 内部消息：把该会话待发的移动刷出去。走会话邮箱是为了让"刷移动"和后续命令
+            // 由**同一个消费者**按顺序执行 —— 直接由定时器发 RPC 会绕过顺序。
+            case InternalFlushMove:
+                await FlushPendingMoveAsync(session).ConfigureAwait(false);
+                return;
+
             // ---- 全局服务（统一转发到 RPC）----
             case var _ when GatewayGlobalMap.ContainsKey(msgId):
                 await HandleGlobalAsync(session, msgId, msg).ConfigureAwait(false);
                 return;
 
             // ---- 战斗 ----
+            // 这三个都改成了 await：保证"先刷出待发移动，再发这条命令"，且命令本身
+            // 在会话邮箱里是**单写者**发出的（不再 Task.Run 并发抢锁 → 顺序由调度决定）。
             case var _ when msgId == Msg.ReqCast:
-                HandleCast(session, (ReqCast)msg);
+                await HandleCastAsync(session, (ReqCast)msg).ConfigureAwait(false);
                 return;
 
             case var _ when msgId == Msg.ReqAttack:
-                HandleAttack(session, (ReqAttack)msg);
+                await HandleAttackAsync(session, (ReqAttack)msg).ConfigureAwait(false);
                 return;
 
             case var _ when msgId == Msg.ReqPickup:
-                HandlePickup(session, (ReqPickup)msg);
+                await HandlePickupAsync(session, (ReqPickup)msg).ConfigureAwait(false);
                 return;
 
             default:
@@ -475,7 +483,7 @@ public sealed partial class GatewayService : IClientDownlink
     }
     // ---------------------------------------------------------------- 战斗
 
-    private void HandleCast(Session session, ReqCast req)
+    private async Task HandleCastAsync(Session session, ReqCast req)
     {
         if (session.State != SessionState.InScene)
         {
@@ -483,16 +491,21 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        _scene.Cast(session.PlayerId, req.SkillId, req.TargetWorldId);
+        // 先把"点移动"时攒下的待发移动刷出去，再施法。
+        // 否则移动还在 50ms 合并窗口里，场景会用旧位置做距离校验 → 误判 OutOfRange。
+        await FlushPendingMoveAsync(session).ConfigureAwait(false);
+        await _scene.CastAsync(session.PlayerId, req.SkillId, req.TargetWorldId).ConfigureAwait(false);
     }
 
-    private void HandleAttack(Session session, ReqAttack req)
+    private async Task HandleAttackAsync(Session session, ReqAttack req)
     {
         if (session.State != SessionState.InScene) return;
-        _scene.Attack(session.PlayerId, req.TargetWorldId);
+
+        await FlushPendingMoveAsync(session).ConfigureAwait(false);
+        await _scene.AttackAsync(session.PlayerId, req.TargetWorldId).ConfigureAwait(false);
     }
 
-    private void HandlePickup(Session session, ReqPickup req)
+    private async Task HandlePickupAsync(Session session, ReqPickup req)
     {
         if (session.State != SessionState.InScene)
         {
@@ -500,7 +513,8 @@ public sealed partial class GatewayService : IClientDownlink
             return;
         }
 
-        _scene.Pickup(session.PlayerId, req.DropWorldId);
+        await FlushPendingMoveAsync(session).ConfigureAwait(false);
+        await _scene.PickupAsync(session.PlayerId, req.DropWorldId).ConfigureAwait(false);
     }
 
     // ---------------------------------------------------------------- 收尾
@@ -524,37 +538,67 @@ public sealed partial class GatewayService : IClientDownlink
         Interlocked.Increment(ref _moveIn);
     }
 
-    /// <summary>把各会话待发的移动目标合并成每会话一条 RPC（由 50ms 循环调用）。</summary>
+    /// <summary>
+    /// 内部消息 id：让会话消费者去刷"待发移动"。
+    /// 不经过协议层，永远不会发到客户端（只在这个进程的会话邮箱里流转）。
+    /// </summary>
+    private const uint InternalFlushMove = 0xFFFF_0001;
+
+    /// <summary>
+    /// 把各会话待发的移动目标合并成每会话一条 RPC（由 50ms 循环调用）。
+    /// <para>
+    /// **不再在这里直接发 RPC**：那样会和会话消费者的命令发送并发，
+    /// 两条 RPC 抢同一把发送锁，顺序由线程池决定 → "移动"可能晚于"施法"到达场景。
+    /// 现在只往会话邮箱投一条内部消息，由**同一个消费者**按队列顺序执行。
+    /// </para>
+    /// </summary>
     public int FlushPendingMoves()
     {
-        int sent = 0;
+        int posted = 0;
 
         foreach (var s in _sessions.All)
         {
             if (s.PlayerId == 0 || s.State != SessionState.InScene) continue;
 
-            float x, z;
             lock (s.MoveGate)
             {
-                if (!s.MovePending) continue;
-                s.MovePending = false;
-                x = s.PendingMoveX;
-                z = s.PendingMoveZ;
+                if (!s.MovePending || s.MoveFlushPosted) continue;
+                s.MoveFlushPosted = true;     // 已经投过，等消费者处理完再投
             }
 
-            try
-            {
-                _scene.MoveTo(s.PlayerId, x, z);
-                sent++;
-                Interlocked.Increment(ref _moveOut);
-            }
-            catch (Exception ex)
-            {
-                Log.Error("[gateway] move flush failed", ex);
-            }
+            s.Mailbox.Post(InternalFlushMove, null);
+            TryDrain(s);
+            posted++;
         }
 
-        return sent;
+        return posted;
+    }
+
+    /// <summary>
+    /// 把该会话待发的移动合并成一条 RPC 并**等它完成**。
+    /// 调用点在会话消费者里，所以"移动 → 命令"的发送顺序是确定的。
+    /// </summary>
+    private async Task FlushPendingMoveAsync(Session session)
+    {
+        float x, z;
+        lock (session.MoveGate)
+        {
+            session.MoveFlushPosted = false;
+            if (!session.MovePending) return;
+            session.MovePending = false;
+            x = session.PendingMoveX;
+            z = session.PendingMoveZ;
+        }
+
+        try
+        {
+            await _scene.MoveToAsync(session.PlayerId, x, z).ConfigureAwait(false);
+            Interlocked.Increment(ref _moveOut);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[gateway] 刷移动失败 pid={session.PlayerId}: {ex.Message}");
+        }
     }
 
     // ---------------------------------------------------------------- 下行
