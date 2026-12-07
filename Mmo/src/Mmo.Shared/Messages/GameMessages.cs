@@ -170,6 +170,9 @@ public sealed class EntityState
     [ProtoMember(6)] public byte AiState;
     [ProtoMember(7)] public long TargetWorldId;
     [ProtoMember(8)] public byte Flags;
+
+    /// <summary>上次被 Stage 的时间（TickCount64），仅服务端用于 outbox TTL，不上线。</summary>
+    public long LastTouchedMs;
 }
 
 /// <summary>

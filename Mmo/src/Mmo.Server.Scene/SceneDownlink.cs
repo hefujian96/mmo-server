@@ -39,6 +39,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     private const int MaxBatch = 2000;
 
+    /// <summary>单个玩家 outbox 的硬上限，防止极端视野churn 导致内存无界。</summary>
+    private const int MaxOutboxStates = 256;
+
     /// <summary>
     /// 每个网关的发送分片数（必须是 2 的幂）。
     /// <para>
@@ -65,6 +68,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     /// <summary>玩家 → 待聚合的实体状态（场景线程独占）。</summary>
     private readonly Dictionary<long, PlayerOutbox> _outbox = new();
+    private readonly List<long> _pruneBuf = new();
+    private long _lastPruneMs;
 
     private readonly byte[] _scratch = new byte[64 * 1024];
 
@@ -152,6 +157,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         $"criticalDrop={Interlocked.Read(ref _criticalDropped)} oldestMs={OldestMs()} " +
         $"flushRounds={Interlocked.Read(ref _flushRounds)} " +
         $"statePkts={Interlocked.Read(ref _statePackets)} stateEnts={Interlocked.Read(ref _stateEntities)} " +
+        $"outbox={OutboxEntries()} " +
         $"batches={Interlocked.Read(ref _sentBatches)} items={Interlocked.Read(ref _sentItems)} " +
         $"dropped={Interlocked.Read(ref _dropped)} throttled={Interlocked.Read(ref _throttled)} " +
         $"batchKB={AvgBatchKB():F1}/{Interlocked.Read(ref _batchBytesMax) / 1024.0:F1} " +
@@ -288,6 +294,10 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     {
         if (_outbox.Count == 0) return;
 
+        long now = Environment.TickCount64;
+        if (now - _lastPruneMs >= 5_000)
+            PruneOutbox(now);
+
         foreach (var kv in _outbox)
         {
             var box = kv.Value;
@@ -313,6 +323,66 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>玩家离开场景：丢弃他的 outbox。</summary>
     public void ClearPlayer(long playerId) => _outbox.Remove(playerId);
 
+    /// <summary>
+    /// 实体离开某玩家视野：丢弃该玩家 outbox 里的缓存对象，避免长跑字典随 worldId 增长。
+    /// 若它刚好在本周期 dirty 里，也一并移除，避免发一条"已离开"的状态。
+    /// </summary>
+    public void ForgetState(long playerId, long worldId)
+    {
+        if (!_outbox.TryGetValue(playerId, out var box)) return;
+        if (!box.States.TryGetValue(worldId, out var st)) return;
+
+        box.States.Remove(worldId);
+        if (st.Flags != 0) box.Dirty.Remove(st);
+    }
+
+    private int OutboxEntries()
+    {
+        int n = 0;
+        foreach (var box in _outbox.Values) n += box.States.Count;
+        return n;
+    }
+
+    /// <summary>单个玩家 outbox 超过上限时，优先淘汰不在 dirty 里的最旧条目。</summary>
+    private void TrimOutbox(PlayerOutbox box)
+    {
+        _pruneBuf.Clear();
+        foreach (var kv in box.States)
+        {
+            if (box.States.Count - _pruneBuf.Count <= MaxOutboxStates) break;
+            if (kv.Value.Flags == 0) _pruneBuf.Add(kv.Key);
+        }
+
+        for (int i = 0; i < _pruneBuf.Count; i++)
+            box.States.Remove(_pruneBuf[i]);
+    }
+
+    /// <summary>
+    /// 兜底清理：10 秒没被 Stage 过、且不在本周期 dirty 里的实体，从 outbox 删除。
+    /// <para>正常路径由 ForgetState 在"离开视野"时即时删除；这里防的是漏网的 worldId。</para>
+    /// </summary>
+    private void PruneOutbox(long now)
+    {
+        long cutoff = now - 10_000;
+
+        foreach (var box in _outbox.Values)
+        {
+            if (box.States.Count == 0) continue;
+
+            _pruneBuf.Clear();
+            foreach (var kv in box.States)
+            {
+                if (kv.Value.Flags == 0 && kv.Value.LastTouchedMs < cutoff)
+                    _pruneBuf.Add(kv.Key);
+            }
+
+            for (int i = 0; i < _pruneBuf.Count; i++)
+                box.States.Remove(_pruneBuf[i]);
+        }
+
+        _lastPruneMs = now;
+    }
+
     /// <summary>清除回推路由（玩家离开/超时）。</summary>
     public void ClearRoute(long playerId) => _routes.TryRemove(playerId, out _);
 
@@ -325,9 +395,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         {
             st = new EntityState { WorldId = worldId };
             box.States[worldId] = st;
+            if (box.States.Count > MaxOutboxStates) TrimOutbox(box);
         }
 
         if (st.Flags == 0) box.Dirty.Add(st);   // 每周期只入 dirty 一次
+        st.LastTouchedMs = Environment.TickCount64;
         return st;
     }
 

@@ -361,11 +361,11 @@ public sealed partial class WorldScene
         var leave = new ResEntityLeave { WorldId = node.WorldId };
         foreach (var pid in before)
             if (!_obsAfter.Contains(pid))
-                _downlink.Send(pid, Msg.ResEntityLeave, leave);
+                SendEntityLeave(pid, node.WorldId, leave);
 
         foreach (var pid in _obsAfter)
             if (!before.Contains(pid))
-                _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
+                SendEntityEnter(pid, node.WorldId, view);
     }
 
     private void MonsterAttackPlayer(MonsterEntity m, PlayerEntity target)
@@ -412,7 +412,8 @@ public sealed partial class WorldScene
             _drops.Remove(d.WorldId);
 
             var leave = new ResEntityLeave { WorldId = d.WorldId };
-            foreach (var pid in _obsBefore) _downlink.Send(pid, Msg.ResEntityLeave, leave);
+            foreach (var pid in _obsBefore)
+                SendEntityLeave(pid, d.WorldId, leave);
         }
     }
 
@@ -448,7 +449,7 @@ public sealed partial class WorldScene
         var view = BuildView(node);
         FillObservers(node, _obsAfter);
         foreach (var pid in _obsAfter)
-            _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
+            SendEntityEnter(pid, node.WorldId, view);
     }
 
     // ================================================================
@@ -622,7 +623,8 @@ public sealed partial class WorldScene
         _drops.Remove(d.WorldId);
 
         var leave = new ResEntityLeave { WorldId = d.WorldId };
-        foreach (var pid in _obsBefore) _downlink.Send(pid, Msg.ResEntityLeave, leave);
+        foreach (var pid in _obsBefore)
+            SendEntityLeave(pid, d.WorldId, leave);
 
         // 生成物品实例并通知 Base
         if (d.InstanceId <= 0) d.InstanceId = ItemIdGen.Next();
@@ -798,7 +800,8 @@ public sealed partial class WorldScene
         _nodeIndex.Remove(m.WorldId);
 
         var death = new ResDeath { WorldId = m.WorldId, KillerWorldId = killerWorldId };
-        foreach (var pid in _obsBefore) _downlink.Send(pid, Msg.ResDeath, death);
+        foreach (var pid in _obsBefore)
+            SendEntityDeath(pid, m.WorldId, death);   // 尸体不再发状态
 
         // 经验 + 掉落给最后一击的玩家
         var killer = FindPlayerByWorldId(killerWorldId);
@@ -840,7 +843,7 @@ public sealed partial class WorldScene
         var view = BuildView(node);
         FillObservers(node, _obsAfter);
         foreach (var pid in _obsAfter)
-            _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
+            SendEntityEnter(pid, node.WorldId, view);
 
         Log.Debug($"[{Name}] monster respawn world={m.WorldId}");
     }

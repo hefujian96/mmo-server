@@ -236,7 +236,7 @@ public sealed partial class WorldScene : SceneActor
         var enterView = BuildView(node);
         FillObservers(node, _obsAfter);
         foreach (var pid in _obsAfter)
-            _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
+            SendEntityEnter(pid, node.WorldId, enterView);
 
         Log.Info($"[{Name}] enter player={p.PlayerId} world={p.WorldId} pos=({p.X:F1},{p.Z:F1}) observers={_obsAfter.Count} selfView={view.Count} total={_players.Count}");
 
@@ -291,7 +291,7 @@ public sealed partial class WorldScene : SceneActor
             var leave = new ResEntityLeave { WorldId = p.WorldId };
             FillObservers(p.Node, _obsAfter);
             foreach (var pid in _obsAfter)
-                _downlink.Send(pid, Msg.ResEntityLeave, leave);
+                SendEntityLeave(pid, p.WorldId, leave);
         }
 
         _grid.Remove(p.Node);
@@ -450,7 +450,13 @@ public sealed partial class WorldScene : SceneActor
             if (!_viewScratch.Contains(wid)) _idBuf.Add(wid);
 
         if (_idBuf.Count > 0)
+        {
             _downlink.Send(p.PlayerId, Msg.ResLeaveAOI, new ResLeaveAOI { WorldIds = _idBuf.ToArray() });
+
+            // 这些实体已离开我的视野：从我的 outbox 里删掉，避免字典随 worldId 增长
+            for (int i = 0; i < _idBuf.Count; i++)
+                _downlink.ForgetState(p.PlayerId, _idBuf[i]);
+        }
 
         for (int i = 0; i < _nodeBuf.Count; i++)
         {
@@ -472,11 +478,11 @@ public sealed partial class WorldScene : SceneActor
 
         foreach (var pid in beforeObservers)
             if (!_obsAfter.Contains(pid))
-                _downlink.Send(pid, Msg.ResEntityLeave, leaveView);
+                SendEntityLeave(pid, p.WorldId, leaveView);
 
         foreach (var pid in _obsAfter)
             if (!beforeObservers.Contains(pid))
-                _downlink.Send(pid, Msg.ResEntityEnter, new ResEntityEnter { Entity = enterView });
+                SendEntityEnter(pid, p.WorldId, enterView);
     }
 
     private void BroadcastPositions()
@@ -501,6 +507,29 @@ public sealed partial class WorldScene : SceneActor
     }
 
     // ---------------------------------------------------------------- 工具
+
+    /// <summary>给某个玩家发"实体进入视野"，并同步他的 ViewSet。</summary>
+    private void SendEntityEnter(long playerId, long worldId, EntityView view)
+    {
+        if (_players.TryGetValue(playerId, out var p)) p.ViewSet.Add(worldId);
+        _downlink.Send(playerId, Msg.ResEntityEnter, new ResEntityEnter { Entity = view });
+    }
+
+    /// <summary>给某个玩家发"实体离开视野"，清 ViewSet + outbox。</summary>
+    private void SendEntityLeave(long playerId, long worldId, ResEntityLeave msg = null)
+    {
+        if (_players.TryGetValue(playerId, out var p)) p.ViewSet.Remove(worldId);
+        _downlink.Send(playerId, Msg.ResEntityLeave, msg ?? new ResEntityLeave { WorldId = worldId });
+        _downlink.ForgetState(playerId, worldId);
+    }
+
+    /// <summary>实体死亡：它不再属于任何人的视野，但不发 ResEntityLeave。</summary>
+    private void SendEntityDeath(long playerId, long worldId, ResDeath msg)
+    {
+        if (_players.TryGetValue(playerId, out var p)) p.ViewSet.Remove(worldId);
+        _downlink.Send(playerId, Msg.ResDeath, msg);
+        _downlink.ForgetState(playerId, worldId);
+    }
 
     /// <summary>把能看到某个 node 的玩家写进复用集合（3×3 格，排除自己）。</summary>
     private void FillObservers(AoiNode node, HashSet<long> into)
