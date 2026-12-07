@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using Mmo.Core.Actor;
 using Mmo.Core.Timing;
 using Mmo.Game.Combat;
 using Mmo.Game.Items;
@@ -38,6 +39,7 @@ internal static class Program
         TestItemId();
         TestCombatRules();
         TestCongestionPolicy();
+        TestSceneScheduler();
         TestDamagePipeline();
         TestAuraSystem();
         TestThreatTable();
@@ -454,6 +456,32 @@ internal static class Program
 
         // 经验曲线单调
         Check("经验曲线递增", DamagePipeline.ExpToNext(2) > DamagePipeline.ExpToNext(1));
+    }
+
+    private static void TestSceneScheduler()
+    {
+        var empty = new SceneScheduler(2, 20);
+        empty.Start();
+        CheckEq("无场景不建 looper 线程", 0, empty.ActiveLooperCount);
+        empty.Dispose();
+
+        var sched = new SceneScheduler(2, 20);
+        sched.Attach(new DummyScene(1));
+        sched.Start();
+        CheckEq("一个场景只启动一个 looper", 1, sched.ActiveLooperCount);
+        sched.Dispose();
+    }
+
+    private sealed class DummyScene : SceneActor
+    {
+        public DummyScene(int id)
+        {
+            Id = id;
+            Name = "dummy";
+        }
+
+        public override void Tick(long nowMs) { }
+        protected override void Handle(in SceneMessage msg) { }
     }
 
     private static void TestAuraSystem()

@@ -103,6 +103,7 @@ internal static class Program
         _scheduler = new SceneScheduler(2, MmoConst.TickRate);
         _scheduler.Attach(_scene);
         _scheduler.Start();
+        Log.Info($"[sched] {_scheduler.Describe()} active={_scheduler.ActiveLooperCount}/{_scheduler.LooperCount}");
         _scene.Startup();
 
         _rpc = new RpcServer("scene", port);

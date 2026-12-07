@@ -21,11 +21,13 @@ public sealed class SceneScheduler : IDisposable
         public readonly List<SceneActor> Scenes = new();
         public long NextFrameMs;
         public volatile bool Running = true;
+        public volatile bool Started;
     }
 
     private readonly Looper[] _loopers;
     private readonly int _frameMs;
     private volatile bool _disposed;
+    private volatile bool _started;
 
     public SceneScheduler(int looperCount, int targetFps)
     {
@@ -54,17 +56,53 @@ public sealed class SceneScheduler : IDisposable
 
     public int LooperCount => _loopers.Length;
 
-    /// <summary>挂载场景：放到当前场景数最少的 looper。</summary>
+    /// <summary>实际启动的 looper 数（没有场景的 looper 不建线程）。</summary>
+    public int ActiveLooperCount
+    {
+        get
+        {
+            int n = 0;
+            for (int i = 0; i < _loopers.Length; i++)
+                if (_loopers[i].Started) n++;
+            return n;
+        }
+    }
+
+    /// <summary>挂载场景：放到当前场景数最少的 looper。调度器已启动时按需拉起该 looper。</summary>
     public void Attach(SceneActor scene)
     {
-        var target = _loopers.OrderBy(l => l.Scenes.Count).First();
-        lock (target.Scenes) target.Scenes.Add(scene);
+        Looper target;
+        lock (_loopers)
+        {
+            target = _loopers.OrderBy(l => l.Scenes.Count).First();
+            lock (target.Scenes) target.Scenes.Add(scene);
+        }
+
         Diagnostics.Log.Info($"[sched] scene {scene.Id}({scene.Name}) → {target.Thread.Name}");
+
+        if (_started) StartLooper(target);
     }
 
     public void Start()
     {
-        foreach (var l in _loopers) l.Thread.Start();
+        _started = true;
+
+        foreach (var l in _loopers)
+        {
+            bool hasScene;
+            lock (l.Scenes) hasScene = l.Scenes.Count > 0;
+            if (hasScene) StartLooper(l);
+        }
+    }
+
+    private void StartLooper(Looper looper)
+    {
+        lock (looper.Scenes)
+        {
+            if (looper.Started) return;
+            looper.Started = true;
+            looper.Thread.Start();
+        }
     }
 
     private void RunLoop(Looper looper)
@@ -88,11 +126,21 @@ public sealed class SceneScheduler : IDisposable
                 continue;
             }
 
+            // 没有场景：整帧休眠，不空转、不自旋
+            if (snapshot.Length == 0)
+            {
+                Thread.Sleep(_frameMs);
+                looper.NextFrameMs = Timing.FrameClock.NowMs + _frameMs;
+                continue;
+            }
+
             long frameStart = Timing.FrameClock.NowMs;
+            int openScenes = 0;
 
             foreach (var scene in snapshot)
             {
                 if (scene.Closed) continue;
+                openScenes++;
 
                 long t0 = Timing.FrameClock.NowMs;
                 try
@@ -108,6 +156,14 @@ public sealed class SceneScheduler : IDisposable
                 }
 
                 Diagnostics.Metrics.FrameCost(scene.Id, Timing.FrameClock.NowMs - t0);
+            }
+
+            // 所有场景都已关闭：同样整帧休眠
+            if (openScenes == 0)
+            {
+                Thread.Sleep(_frameMs);
+                looper.NextFrameMs = Timing.FrameClock.NowMs + _frameMs;
+                continue;
             }
 
             Diagnostics.Metrics.LooperFrame(looper.Thread.Name, Timing.FrameClock.NowMs - frameStart);
@@ -137,13 +193,16 @@ public sealed class SceneScheduler : IDisposable
         foreach (var l in _loopers)
         {
             l.Running = false;
-            try { l.Thread.Join(2000); } catch { }
+            if (l.Started)
+            {
+                try { l.Thread.Join(2000); } catch { }
+            }
         }
     }
 
-    /// <summary>当前各 looper 上的场景数，用于诊断。</summary
+    /// <summary>当前各 looper 上的场景数，用于诊断。</summary>
     public string Describe()
-        => string.Join("  ", _loopers.Select(l => $"{l.Thread.Name}={l.Scenes.Count}"));
+        => string.Join("  ", _loopers.Select(l => $"{l.Thread.Name}={(l.Started ? l.Scenes.Count : -1)}"));
 
     /// <summary>返回所有已关闭场景数量（诊断用）。</summary>
     public int CountClosed()
