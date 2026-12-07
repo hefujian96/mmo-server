@@ -264,6 +264,13 @@ internal static class Program
 
         /// <summary>true = 战斗型 Bot（长期贴怪输出），由 MMO_STRESS_COMBAT 控制比例。</summary>
         private readonly bool _fighter;
+
+        /// <summary>
+        /// 是否解析状态包（只有战斗型 Bot 需要它来更新怪物位置）。
+        /// 非战斗型 Bot 只等登录三件套，其余消息一律不解析——否则 1800 个 Bot 光解码就吃掉半个机器。
+        /// </summary>
+        private readonly bool _decodeStates;
+
         private long _lastCastMs;
         private long _castingUntilMs;
         private long _lastPruneMs;
@@ -291,6 +298,9 @@ internal static class Program
                 combatPct = Math.Clamp(pct, 0, 100);
 
             _fighter = combatPct > 0 && (index * 37) % 100 < combatPct;
+
+            // LIGHT=1：连战斗型 Bot 也不解析状态包（只用进视野时的位置，会略钝，但省 CPU）
+            _decodeStates = _fighter && Environment.GetEnvironmentVariable("MMO_STRESS_LIGHT") != "1";
 
             _ = Task.Run(RunAsync);
         }
@@ -591,6 +601,28 @@ internal static class Program
             catch { }
         }
 
+        /// <summary>
+        /// 只解析决策需要的消息。所有 Bot 都要登录三件套；战斗型额外要怪物/自己位置与战斗事件。
+        /// 非战斗型 Bot 连状态包都不解析——1800 个 Bot 光解码 1.4M 实体/秒就会明显抢服务器 CPU。
+        /// </summary>
+        private bool ShouldDecode(uint msgId)
+        {
+            if (msgId == Msg.ResEnterScene || msgId == Msg.ResPlayerList || msgId == Msg.ResSelectPlayer)
+                return true;
+
+            if (!_fighter) return false;
+
+            if (msgId == Msg.ResEntityStates) return _decodeStates;
+
+            return msgId == Msg.ResEntityEnter
+                || msgId == Msg.ResEnterAOI
+                || msgId == Msg.ResEntityLeave
+                || msgId == Msg.ResSyncStatus
+                || msgId == Msg.ResMoveTo
+                || msgId == Msg.ResDeath
+                || msgId == Msg.ResCombatBatch;
+        }
+
         private void OnFrame(in FrameHeader header, ReadOnlySpan<byte> payload)
         {
             Interlocked.Increment(ref _recvFrames);
@@ -602,19 +634,7 @@ internal static class Program
             if (header.MsgId == Msg.ResEntityStates)
                 Interlocked.Increment(ref _entityStateFrames);
 
-            // 压测不解析所有消息，只解析"战斗 Bot 决策需要的"这几类
-            if (header.MsgId != Msg.ResEntityEnter
-                && header.MsgId != Msg.ResEnterAOI
-                && header.MsgId != Msg.ResEntityLeave
-                && header.MsgId != Msg.ResEnterScene
-                && header.MsgId != Msg.ResPlayerList
-                && header.MsgId != Msg.ResSelectPlayer
-                && header.MsgId != Msg.ResEntityStates
-                && header.MsgId != Msg.ResSyncStatus
-                && header.MsgId != Msg.ResMoveTo
-                && header.MsgId != Msg.ResDeath
-                && header.MsgId != Msg.ResCombatBatch)
-                return;
+            if (!ShouldDecode(header.MsgId)) return;
 
             IMessage msg;
             try { msg = Codec.Decode(in header, payload); }

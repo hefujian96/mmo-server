@@ -69,7 +69,17 @@ public sealed class PlayerEntity : ICombatEntity
     public long TargetWorldId;
 
     // ---------------- AOI ----------------
+    /// <summary>我能看见的实体（WorldId）。</summary>
     public readonly HashSet<long> ViewSet = new();
+
+    /// <summary>
+    /// 能看见我的玩家（PlayerId）。是 <see cref="ViewSet"/> 的逆向索引。
+    /// <para>
+    /// 有了它，位置广播就不用每帧对每个移动玩家再做一次 3×3 AOI 查询——
+    /// 集合只在**跨格**时增量维护。约束：`B ∈ A.Observers ⇔ A ∈ B.ViewSet`。
+    /// </para>
+    /// </summary>
+    public readonly HashSet<long> Observers = new();
 
     // ================================================================
     //  ICombatEntity
