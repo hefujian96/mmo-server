@@ -27,6 +27,7 @@ internal static class Program
 
         TestFrameHeader();
         TestCodecRoundtrip();
+        TestSnapshotInterpolator();
         TestPushBatchBudget();
         TestPushQueuePolicy();
         TestTimerHeap();
@@ -614,6 +615,46 @@ internal static class Program
         long v = pd.Version;
         pd.Touch();
         Check("Touch 推进版本", pd.Version == v + 1);
+    }
+
+    private static void TestSnapshotInterpolator()
+    {
+        var it = new SnapshotInterpolator { InterpDelayMs = 100 };
+        Check("插值器空缓冲返回 false", !it.TrySample(1000, out _, out _, out _, out _));
+
+        it.Push(1000, 1, 0, 0, 0);
+        it.Push(1100, 2, 10, 0, 0);
+
+        Check("插值器 t=0 取第一帧",
+            it.TrySample(1100, out float x0, out _, out _, out _) && MathF.Abs(x0) < 0.01f, $"x={x0}");
+
+        Check("插值器中点",
+            it.TrySample(1150, out float x1, out _, out _, out bool ex1)
+            && MathF.Abs(x1 - 5f) < 0.01f && !ex1, $"x={x1} ex={ex1}");
+
+        Check("插值器外推 100ms",
+            it.TrySample(1300, out float x2, out _, out _, out bool ex2)
+            && MathF.Abs(x2 - 20f) < 0.01f && ex2, $"x={x2} ex={ex2}");
+
+        Check("插值器外推上限 200ms",
+            it.TrySample(1500, out float x3, out _, out _, out bool ex3)
+            && MathF.Abs(x3 - 30f) < 0.01f && ex3, $"x={x3} ex={ex3}");
+
+        var rot = new SnapshotInterpolator { InterpDelayMs = 0 };
+        rot.Push(0, 1, 0, 0, 3.10f);
+        rot.Push(100, 2, 0, 0, -3.10f);
+        Check("插值器角度跨界",
+            rot.TrySample(50, out _, out _, out float d, out _)
+            && MathF.Abs(MathF.Abs(d) - MathF.PI) < 0.02f, $"dir={d}");
+
+        var mono = new SnapshotInterpolator { InterpDelayMs = 0 };
+        mono.Push(100, 1, 0, 0, 0);
+        mono.Push(100, 2, 10, 0, 0);
+        CheckEq("插值器时间戳单调", 101L, mono.LastRecvMs);
+
+        var many = new SnapshotInterpolator();
+        for (int i = 0; i < 20; i++) many.Push(i * 100, (uint)i, i, 0, 0);
+        Check("插值器快照数量有上限", many.Count <= 8, $"count={many.Count}");
     }
 
     private static void TestCombatRules()

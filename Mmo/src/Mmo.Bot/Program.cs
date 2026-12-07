@@ -4,10 +4,12 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Mmo.Game.World;
 using Mmo.Shared.Common;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
@@ -31,6 +33,11 @@ internal static class Program
 
     /// <summary>视野内的实体（由收到包更新，主循环读）。</summary>
     private static readonly ConcurrentDictionary<long, EntitySnapshot> World = new();
+
+    /// <summary>无头插值验证：每个实体一个插值器（仅 MMO_BOT_INTERP=1 时启用）。</summary>
+    private static readonly ConcurrentDictionary<long, SnapshotInterpolator> Interp = new();
+    private static readonly ConcurrentDictionary<long, long> InterpReset = new();
+    private static bool _interpEnabled;
 
     private static long _selfWorldId;
     private static float _selfX, _selfZ;
@@ -80,8 +87,9 @@ internal static class Program
         int seconds = args.Length > 3 ? int.Parse(args[3]) : 20;
         int radius = args.Length > 4 ? int.Parse(args[4]) : 120;
         string mode = args.Length > 5 ? args[5] : "wander";
+        _interpEnabled = Environment.GetEnvironmentVariable("MMO_BOT_INTERP") == "1";
 
-        Console.WriteLine($"[bot] 模式={mode} 登录 http://127.0.0.1:{httpPort} name={name}");
+        Console.WriteLine($"[bot] 模式={mode} 登录 http://127.0.0.1:{httpPort} name={name} interp={_interpEnabled}");
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 
@@ -162,6 +170,9 @@ internal static class Program
         });
 
         Console.WriteLine($"[bot] 已进场景，开始{(mode == "combat" ? "自动战斗" : "走动")}");
+
+        if (_interpEnabled)
+            _ = Task.Run(() => InterpLoopAsync(cts.Token));
 
         if (mode == "combat")
             await CombatLoopAsync(stream, playerId, intervalMs, radius, cts.Token).ConfigureAwait(false);
@@ -407,18 +418,38 @@ internal static class Program
                     e.Z = st.Zcm / 100f;
                     if ((st.Flags & (byte)EntityStateFlags.Hp) != 0) e.Hp = st.Hp;
                     if (st.WorldId == _selfWorldId) { _selfX = e.X; _selfZ = e.Z; }
+
+                    if (_interpEnabled)
+                    {
+                        long now = Environment.TickCount64;
+                        var interp = Interp.GetOrAdd(st.WorldId, _ => new SnapshotInterpolator());
+                        interp.Push(now, m.ServerTick, e.X, e.Z, st.Dir / 100f);
+                    }
                 }
                 break;
             }
 
             case ResEntityEnter m:
                 Stats.EntityEnter++;
-                if (m.Entity != null) Upsert(m.Entity);
+                if (m.Entity != null)
+                {
+                    Upsert(m.Entity);
+                    if (_interpEnabled)
+                    {
+                        Interp.TryRemove(m.Entity.WorldId, out _);
+                        InterpReset[m.Entity.WorldId] = Environment.TickCount64;   // 重新累积，避免跨视野插值
+                    }
+                }
                 break;
 
             case ResEntityLeave m:
                 Stats.EntityLeave++;
                 World.TryRemove(m.WorldId, out _);
+                if (_interpEnabled)
+                {
+                    Interp.TryRemove(m.WorldId, out _);
+                    InterpReset[m.WorldId] = Environment.TickCount64;
+                }
                 break;
 
             case ResEnterAOI m:
@@ -568,6 +599,96 @@ internal static class Program
             Num = v.Num,
             Name = v.Name,
         };
+    }
+
+    /// <summary>无头插值验证：60Hz 采样，统计跳变/外推，可选输出 CSV。</summary>
+    private static async Task InterpLoopAsync(CancellationToken ct)
+    {
+        var last = new Dictionary<long, (float X, float Z, long Frame)>();
+        long frames = 0, samples = 0, extrap = 0, jumps = 0;
+        float maxJump = 0f;
+        long maxJumpId = 0;
+        long csvId = 0;
+        long csvLastWriteFrame = 0;
+
+        StreamWriter csv = null;
+        string csvPath = Environment.GetEnvironmentVariable("MMO_INTERP_CSV");
+        if (!string.IsNullOrEmpty(csvPath))
+        {
+            try
+            {
+                csv = new StreamWriter(csvPath, false, new UTF8Encoding(false));
+                csv.WriteLine("tMs,worldId,rawX,rawZ,interpX,interpZ,extrap");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[interp] CSV 打开失败: {ex.Message}");
+                csv = null;
+            }
+        }
+
+        long start = Environment.TickCount64;
+        long nextLog = start + 5000;
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(16, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+
+                long now = Environment.TickCount64;
+                frames++;
+
+                foreach (var kv in Interp)
+                {
+                    // 只统计"最近仍在更新"的实体；静止实体没有状态包，不代表插值抖动
+                    if (now - kv.Value.LastRecvMs > 300) continue;
+
+                    // 刚重新进入视野的实体：前 500ms 不参与跳变统计
+                    if (InterpReset.TryGetValue(kv.Key, out long resetAt))
+                    {
+                        if (now - resetAt < 500) continue;
+                        InterpReset.TryRemove(kv.Key, out _);
+                    }
+
+                    if (!kv.Value.TrySample(now, out float x, out float z, out _, out bool ex)) continue;
+                    samples++;
+                    if (ex) extrap++;
+
+                    if (last.TryGetValue(kv.Key, out var prev) && prev.Frame == frames - 1)
+                    {
+                        float dx = x - prev.X, dz = z - prev.Z;
+                        float d = MathF.Sqrt(dx * dx + dz * dz);
+                        if (d > maxJump) { maxJump = d; maxJumpId = kv.Key; }
+                        if (d > 1.0f) jumps++;
+                    }
+                    last[kv.Key] = (x, z, frames);
+
+                    if (csv != null && (kv.Key == csvId || csvId == 0))
+                    {
+                        csvId = kv.Key;
+                        csvLastWriteFrame = frames;
+                        if (World.TryGetValue(kv.Key, out var raw))
+                            csv.WriteLine($"{now - start},{kv.Key},{raw.X:F3},{raw.Z:F3},{x:F3},{z:F3},{(ex ? 1 : 0)}");
+                    }
+                }
+
+                // CSV 跟随一个活跃实体；它离开视野/静止后换一个
+                if (csv != null && csvId != 0 && frames - csvLastWriteFrame > 30) csvId = 0;
+
+                if (now >= nextLog)
+                {
+                    Console.WriteLine($"[interp] frames={frames} entities={Interp.Count} samples={samples} " +
+                                      $"maxJump={maxJump:F2}m(id={maxJumpId}) jumps={jumps} extrap={extrap}");
+                    nextLog = now + 5000;
+                }
+            }
+        }
+        finally
+        {
+            csv?.Dispose();
+        }
     }
 
     private static void PrintStats(string mode)
