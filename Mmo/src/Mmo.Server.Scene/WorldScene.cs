@@ -708,11 +708,16 @@ public sealed partial class WorldScene : SceneActor
         return d2 <= LodMidSq ? LodTier.Mid : LodTier.Far;
     }
 
-    /// <summary>这一帧要不要更新。<paramref name="phase"/> 打散相位，避免远处实体挤在同一帧发包。</summary>
-    private static bool IsDue(LodTier tier, long frame, int phase)
+    /// <summary>
+    /// 这一帧要不要更新。<paramref name="seq"/> 必须是"广播序号"（每次广播 +1），
+    /// **不能传 Frame**：位置广播只在偶数帧发生（`Frame % 2 == 0`），
+    /// 用 Frame 做"每 2 帧一次"的取模会让 phase 为奇数的观察者永远不命中（玩家在别人屏幕上冻结）。
+    /// <paramref name="phase"/> 打散相位，避免远处实体挤在同一帧发包。
+    /// </summary>
+    private static bool IsDue(LodTier tier, long seq, int phase)
     {
         if (tier == LodTier.Near) return true;
-        return (frame + phase) % (tier == LodTier.Mid ? 2 : 5) == 0;
+        return (seq + phase) % (tier == LodTier.Mid ? 2 : 5) == 0;
     }
 
     private void OnCellChanged(PlayerEntity p, HashSet<long> beforeObservers)
@@ -817,6 +822,9 @@ public sealed partial class WorldScene : SceneActor
 
     private void BroadcastPositions()
     {
+        // 广播序号：每广播一次 +1（用于 LOD 分频，不能用 Frame —— 见 IsDue 注释）
+        long seq = Frame >> 1;
+
         foreach (var p in _players.Values)
         {
             if (!p.Moving) continue;
@@ -837,7 +845,7 @@ public sealed partial class WorldScene : SceneActor
                 if (!_players.TryGetValue(pid, out var viewer)) continue;
 
                 var tier = TierOf(viewer.Node, p.Node);
-                if (!IsDue(tier, Frame, (int)(pid & 7)))
+                if (!IsDue(tier, seq, (int)(pid & 7)))
                 {
                     if (tier == LodTier.Mid) _lodMidSkipped++;
                     else _lodFarSkipped++;

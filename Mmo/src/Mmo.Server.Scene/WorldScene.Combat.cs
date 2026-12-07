@@ -1211,6 +1211,9 @@ public sealed partial class WorldScene
     {
         if (_monsterList.Count == 0) return;
 
+        // 广播序号（每 4 tick 一次），LOD 分频要用它而不是 Frame（见 IsDue 注释）
+        long seq = Frame >> 2;
+
         for (int i = 0; i < _monsterList.Count; i++)
         {
             var m = _monsterList[i];
@@ -1231,7 +1234,7 @@ public sealed partial class WorldScene
 
                 // Phase 3：怪物状态也按距离分档（近 5Hz / 中 2.5Hz / 远 1Hz）
                 var tier = TierOf(n, node);
-                if (!IsDue(tier, Frame, (int)(pid & 7)))
+                if (!IsDue(tier, seq, (int)(pid & 7)))
                 {
                     if (tier == LodTier.Mid) _lodMidSkipped++;
                     else _lodFarSkipped++;

@@ -83,6 +83,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>状态包手写编码用的临时长度数组（场景线程独占，复用）。</summary>
     private int[] _stateSizeBuf = Array.Empty<int>();
 
+    /// <summary>outbox 条目总数快照（场景线程写，日志线程读）。</summary>
+    private int _statOutboxEntries;
+
     /// <summary>
     /// 每个网关的发送分片数（必须是 2 的幂）。
     /// <para>
@@ -287,7 +290,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         $"roundAvgUs={RoundAvgUs():F0} roundMaxMs={TicksToMs(Interlocked.Read(ref _roundMaxTicks)):F1} " +
         $"slowRounds={Interlocked.Read(ref _slowRounds)} wakeups={Interlocked.Read(ref _wakeups)} " +
         $"sleepAvgMs={SleepAvgMs():F1} workAvgMs={WorkAvgMs():F2} " +
-        $"outbox={OutboxEntries()} " +
+        $"outbox={_statOutboxEntries} " +
         $"batches={Interlocked.Read(ref _sentBatches)} items={Interlocked.Read(ref _sentItems)} " +
         $"dropped={Interlocked.Read(ref _dropped)} throttled={Interlocked.Read(ref _throttled)} " +
         $"batchKB={AvgBatchKB():F1}/{Interlocked.Read(ref _batchBytesMax) / 1024.0:F1} " +
@@ -727,7 +730,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// </summary>
     public void FlushStates(uint serverTick)
     {
-        if (_outbox.Count == 0) return;
+        if (_outbox.Count == 0)
+        {
+            _statOutboxEntries = 0;
+            return;
+        }
 
         long now = Environment.TickCount64;
         if (now - _lastPruneMs >= 5_000)
@@ -756,6 +763,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             for (int i = 0; i < box.Dirty.Count; i++) box.Dirty[i].Flags = 0;
             box.Dirty.Clear();
         }
+
+        // 快照给日志线程用（统计只读，不能在日志线程遍历 _outbox）
+        _statOutboxEntries = OutboxEntries();
     }
 
     // ================================================================
@@ -824,6 +834,10 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         if (st.Flags != 0) box.Dirty.Remove(st);
     }
 
+    /// <summary>
+    /// outbox 条目总数。**只能在场景线程调用**（会遍历 `_outbox`）。
+    /// 日志线程读的是 <see cref="_statOutboxEntries"/>（<see cref="FlushStates"/> 每 100ms 刷新）。
+    /// </summary>
     private int OutboxEntries()
     {
         int n = 0;
