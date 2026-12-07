@@ -73,21 +73,22 @@ internal static class Program
         // 回推路由落点：网关 → SceneService.EnterSceneAsync(带地址) → SceneDownlink（按地址发）
         _sceneService.OnRoute = _downlink.SetRoute;
 
-        // 场景 → Base：经验 / 拾取 / 位置
+        // 场景 → Base：经验 / 拾取 / 位置。
+        // 统一走有界队列 + 固定 worker，避免每个事件一个 Task.Run 打爆线程池。
+        var baseEgress = new BaseEgress(workerCount: 4, capacity: 8192);
+
         _scene.OnPlayerGainExp = (pid, exp, level, levelUp) =>
-            _ = System.Threading.Tasks.Task.Run(() =>
-                RpcClient.For("base").CallAsync(RpcMethod.GainExp,
-                    new RpcGainExpReq { Exp = exp, Level = level },
-                    2000, true, RpcCodec.MakeOpId(pid, 0, Trace.Next())));
+            baseEgress.Post(() => RpcClient.For("base").CallAsync(RpcMethod.GainExp,
+                new RpcGainExpReq { Exp = exp, Level = level },
+                2000, true, RpcCodec.MakeOpId(pid, 0, Trace.Next())));
 
         _scene.OnPlayerGainItem = (pid, tid, num, instId) =>
-            _ = System.Threading.Tasks.Task.Run(() =>
-                RpcClient.For("base").CallAsync(RpcMethod.AddItem,
-                    new RpcAddItemReq { Tid = tid, Num = num, InstanceId = instId, Reason = "monster_drop" },
-                    2000, true, RpcCodec.MakeOpId(pid, 0, Trace.Next())));
+            baseEgress.Post(() => RpcClient.For("base").CallAsync(RpcMethod.AddItem,
+                new RpcAddItemReq { Tid = tid, Num = num, InstanceId = instId, Reason = "monster_drop" },
+                2000, true, RpcCodec.MakeOpId(pid, 0, Trace.Next())));
 
         _scene.OnPlayerLeft = (pid, mapId, x, z) =>
-            _ = System.Threading.Tasks.Task.Run(async () =>
+            baseEgress.Post(async () =>
             {
                 // 两次调用必须用不同的 OpId：RpcServer 的幂等缓存按 OpId 去重，
                 // 共用同一个 op 会让 Offline 命中 SavePosition 的结果而被吞掉。
@@ -117,6 +118,7 @@ internal static class Program
             {
                 await System.Threading.Tasks.Task.Delay(5000).ConfigureAwait(false);
                 Log.Info($"[downlink] {_downlink.Stats}  玩家={_scene.OnlinePlayers} 怪物={_scene.MonsterCount}");
+                Log.Info($"[egress] {baseEgress.Stats}");
             }
         });
 

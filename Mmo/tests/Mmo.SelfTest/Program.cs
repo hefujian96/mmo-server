@@ -477,6 +477,10 @@ internal static class Program
 
         var ch1 = c.Apply(def, 100, 0);
         CheckEq("首次施加 1 层", 1, ch1.Stacks);
+        Check("Apply 标记 Dirty", c.Dirty);
+        c.ClearDirty();
+        Check("ClearDirty 生效", !c.Dirty);
+
         var ch2 = c.Apply(def, 100, 0);
         CheckEq("再次施加 2 层", 2, ch2.Stacks);
         c.Apply(def, 100, 0);
@@ -488,6 +492,13 @@ internal static class Program
         c.Update(20_000, expired, null);
         CheckEq("到期后移除", 0, c.Count);
         Check("到期产生通知", expired.Count > 0);
+        Check("到期标记 Dirty", c.Dirty);
+
+        // 一次遍历同时拿到控制状态
+        c.ClearDirty();
+        c.Apply(cfg.Auras[2], 100, 0);   // 眩晕
+        c.GetControlState(out bool stunned, out bool silenced);
+        Check("一次扫描识别眩晕", stunned && !silenced);
     }
 
     private static void TestThreatTable()

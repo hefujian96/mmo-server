@@ -149,7 +149,7 @@ public sealed partial class WorldScene
                 });
             }
 
-            CombatSystem.RefreshState(p);
+            if (p.Auras.Dirty) CombatSystem.RefreshState(p);
         }
 
         for (int i = 0; i < _monsterList.Count; i++)
@@ -159,7 +159,7 @@ public sealed partial class WorldScene
 
             _auraExpired.Clear();
             m.Auras.Update(nowMs, _auraExpired, OnAuraTick);
-            CombatSystem.RefreshState(m);
+            if (m.Auras.Dirty) CombatSystem.RefreshState(m);
         }
     }
 
@@ -170,7 +170,7 @@ public sealed partial class WorldScene
         if (effect == null) return;
 
         var owner = FindEntity(aura.CasterWorldId);
-        var victim = FindEntityByAuraOwner(aura, def);
+        var victim = aura.Owner;   // Apply 时写入，O(1)，不再全场景反查
         if (victim == null) return;
 
         _events.Clear();
@@ -185,29 +185,6 @@ public sealed partial class WorldScene
 
         BroadcastEvents(_events);
         CheckDeaths(_events);
-    }
-
-    /// <summary>因为 Aura 回调只给了 def/aura，需要知道挂在谁身上。</summary>
-    private ICombatEntity FindEntityByAuraOwner(Aura aura, AuraDef def)
-    {
-        // Aura 对象本身不带宿主引用，这里用"谁的容器里有这个对象"反查。
-        // 数量少（单体 Buff），线性扫描可接受。
-        foreach (var p in _players.Values)
-            if (ContainsAura(p.Auras, aura)) return p;
-
-        for (int i = 0; i < _monsterList.Count; i++)
-            if (ContainsAura(_monsterList[i].Auras, aura)) return _monsterList[i];
-
-        return null;
-    }
-
-    private static bool ContainsAura(AuraContainer c, Aura aura)
-    {
-        if (c == null) return false;
-        var all = c.All;
-        for (int i = 0; i < all.Count; i++)
-            if (ReferenceEquals(all[i], aura)) return true;
-        return false;
     }
 
     // ---------------------------------------------------------------- 怪物 AI

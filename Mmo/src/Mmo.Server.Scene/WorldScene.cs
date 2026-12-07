@@ -213,6 +213,7 @@ public sealed partial class WorldScene : SceneActor
             ExpNext = DamagePipeline.ExpToNext(snap.Level),
             LastSeenMs = Environment.TickCount64,
         };
+        p.Auras.Owner = p;
         p.RecalcStats();
         node.Entity = p;
 

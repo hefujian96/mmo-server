@@ -19,6 +19,9 @@ public sealed class Aura
     public long ExpireMs;
     public long NextTickMs;
 
+    /// <summary>宿主（PlayerEntity / MonsterEntity）。由 AuraContainer 在 Apply 时写入，DoT 结算直接用它。</summary>
+    public ICombatEntity Owner;
+
     /// <summary>叠加模式为 Independent 时，同 DefId 允许多个实例。</summary>
     public int SlotIndex;
 }
@@ -32,6 +35,14 @@ public sealed class AuraContainer
     private readonly CombatConfig _cfg;
 
     public AuraContainer(CombatConfig cfg) => _cfg = cfg;
+
+    /// <summary>宿主，创建容器后由实体设置。</summary>
+    public ICombatEntity Owner { get; set; }
+
+    /// <summary>自上次 RefreshState 后是否有 Buff 变化（用于跳过每帧重复扫描）。</summary>
+    public bool Dirty { get; private set; }
+
+    public void ClearDirty() => Dirty = false;
 
     public IReadOnlyList<Aura> All => _list;
     public int Count => _list.Count;
@@ -63,6 +74,7 @@ public sealed class AuraContainer
     {
         if (def == null) return default;
 
+        Dirty = true;
         float dur = durationOverride > 0f ? durationOverride : def.Duration;
         long expire = nowMs + (long)(dur * 1000f);
 
@@ -91,6 +103,7 @@ public sealed class AuraContainer
             CasterWorldId = casterWorldId,
             Stacks = 1,
             ExpireMs = expire,
+            Owner = this.Owner,
             NextTickMs = def.TickEffectId > 0 && def.TickInterval > 0f
                 ? nowMs + (long)(def.TickInterval * 1000f)
                 : long.MaxValue,
@@ -107,6 +120,7 @@ public sealed class AuraContainer
         {
             if (_list[i].DefId != auraId) continue;
             _list.RemoveAt(i);
+            Dirty = true;
             return new AuraChange(auraId, 0, 0, true, 0);
         }
         return default;
@@ -132,12 +146,17 @@ public sealed class AuraContainer
             if (a.ExpireMs <= nowMs)
             {
                 _list.RemoveAt(i);
+                Dirty = true;
                 expired?.Add(new AuraChange(a.DefId, 0, 0, true, 0));
             }
         }
     }
 
-    public void Clear() => _list.Clear();
+    public void Clear()
+    {
+        _list.Clear();
+        Dirty = true;
+    }
 
     // ---------------- 属性聚合 ----------------
 
@@ -174,16 +193,29 @@ public sealed class AuraContainer
         return m < -0.9f ? -0.9f : m;
     }
 
+    /// <summary>一次遍历同时得到眩晕/沉默，避免 RefreshState 对同一列表扫两遍。</summary>
+    public void GetControlState(out bool stunned, out bool silenced)
+    {
+        stunned = false;
+        silenced = false;
+
+        for (int i = 0; i < _list.Count; i++)
+        {
+            var d = _cfg?.Aura(_list[i].DefId);
+            if (d == null) continue;
+
+            if (d.IsStun) stunned = true;
+            if (d.IsSilence) silenced = true;
+            if (stunned && silenced) return;
+        }
+    }
+
     public bool IsStunned
     {
         get
         {
-            for (int i = 0; i < _list.Count; i++)
-            {
-                var d = _cfg?.Aura(_list[i].DefId);
-                if (d != null && d.IsStun) return true;
-            }
-            return false;
+            GetControlState(out bool stunned, out _);
+            return stunned;
         }
     }
 
@@ -191,12 +223,8 @@ public sealed class AuraContainer
     {
         get
         {
-            for (int i = 0; i < _list.Count; i++)
-            {
-                var d = _cfg?.Aura(_list[i].DefId);
-                if (d != null && d.IsSilence) return true;
-            }
-            return false;
+            GetControlState(out _, out bool silenced);
+            return silenced;
         }
     }
 }

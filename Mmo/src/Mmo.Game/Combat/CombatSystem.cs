@@ -194,6 +194,9 @@ public static class CombatSystem
     {
         if (e == null) return;
 
+        // 消费脏标记：下一次没有 Buff 变化时，场景可跳过这次刷新
+        e.Auras?.ClearDirty();
+
         if (e.Hp <= 0)
         {
             e.Combat = CombatState.Dead;
@@ -202,8 +205,9 @@ public static class CombatSystem
 
         if (e.Combat == CombatState.Dead) return;   // 等待复活流程
 
-        if (e.Auras.IsStunned) e.Combat = CombatState.Stunned;
-        else if (e.Auras.IsSilenced) e.Combat = CombatState.Silenced;
+        e.Auras.GetControlState(out bool stunned, out bool silenced);
+        if (stunned) e.Combat = CombatState.Stunned;
+        else if (silenced) e.Combat = CombatState.Silenced;
         else if (e.Combat is CombatState.Stunned or CombatState.Silenced) e.Combat = CombatState.Idle;
     }
 }

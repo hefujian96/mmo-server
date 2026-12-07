@@ -81,7 +81,7 @@ public sealed class MonsterEntity : ICombatEntity
         Template = tpl;
         MaxHp = tpl.MaxHp;
         Hp = hp;
-        Auras = new AuraContainer(CombatConfig.Current);
+        Auras = new AuraContainer(CombatConfig.Current) { Owner = this };
         Combat = CombatState.Idle;
         Ai = AiState.Idle;
     }
