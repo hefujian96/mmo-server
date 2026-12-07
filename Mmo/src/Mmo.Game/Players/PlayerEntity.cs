@@ -29,6 +29,8 @@ public sealed class PlayerEntity : ICombatEntity
     public bool Moving;
     public float BaseSpeed = 12f;
     public float Dir;
+    public float SpawnX;
+    public float SpawnZ;
 
     // ---------------- 属性 ----------------
     public int Level { get; set; } = 1;

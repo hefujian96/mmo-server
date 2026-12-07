@@ -31,4 +31,8 @@ public static class CombatRules
     public static bool CanBeAttacked(CombatState s) => s != CombatState.Dead;
 
     public static bool IsAlive(CombatState s) => s != CombatState.Dead;
+
+    /// <summary>Buff 只给同阵营，Debuff 只给敌对阵营。</summary>
+    public static bool CanApplyAura(int casterFaction, int targetFaction, bool isDebuff)
+        => isDebuff ? targetFaction != casterFaction : targetFaction == casterFaction;
 }

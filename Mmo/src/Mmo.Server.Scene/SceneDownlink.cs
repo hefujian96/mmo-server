@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Mmo.Core.Diagnostics;
+using Mmo.Shared.Common;
 using Mmo.Shared.Contracts;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
@@ -73,8 +74,14 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     private readonly byte[] _scratch = new byte[64 * 1024];
 
-    /// <summary>被网关标记为"下行拥塞"的玩家。</summary>
-    private readonly ConcurrentDictionary<long, byte> _congested = new();
+    /// <summary>被网关标记为"下行拥塞"的玩家：level 1 = 半速，level 2 = 四分之一速。</summary>
+    private sealed class CongestionState
+    {
+        public int Tick;
+        public byte Level;
+    }
+
+    private readonly ConcurrentDictionary<long, CongestionState> _congested = new();
 
     /// <summary>
     /// 玩家 → 他所在网关的回推地址。
@@ -88,7 +95,6 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>host:port → 发送分片。空 key 表示按服务名（单网关/兼容路径）。</summary>
     private readonly ConcurrentDictionary<string, EndpointSender[]> _senders = new();
 
-    private int _tick;
     private long _throttled;
 
     private Thread _flusher;
@@ -438,21 +444,28 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     /// <summary>
     /// 背压：网关通过 RPC 告知某个玩家下行拥塞。
-    /// <para>level 0 恢复；level ≥ 1 时对**可丢消息**降频（隔一次发一次），关键消息照发。</para>
+    /// <para>level 0 恢复；level 1 每 2 个可丢包发 1 个；level 2 每 4 个发 1 个。关键消息照发。</para>
     /// </summary>
     public void SetCongestion(long playerId, byte level)
     {
-        if (level == 0) _congested.TryRemove(playerId, out _);
-        else _congested[playerId] = level;
+        if (level > 2) level = 2;
+
+        if (level == 0)
+        {
+            _congested.TryRemove(playerId, out _);
+            return;
+        }
+
+        var st = _congested.GetOrAdd(playerId, _ => new CongestionState());
+        Volatile.Write(ref st.Level, level);
     }
 
     private bool ShouldSend(long playerId, uint msgId)
     {
         if (Msg.IsDiscardableDownlink(msgId) == false) return true;   // 关键消息永远发
-        if (!_congested.ContainsKey(playerId)) return true;           // 不拥塞，正常发
+        if (!_congested.TryGetValue(playerId, out var st)) return true; // 不拥塞，正常发
 
-        // 拥塞：状态包隔一次发一次
-        return (Interlocked.Increment(ref _tick) & 1) == 0;
+        return CongestionPolicy.ShouldSend(Volatile.Read(ref st.Level), ref st.Tick);
     }
 
     private byte[] EncodeBody(uint msgId, IMessage msg)

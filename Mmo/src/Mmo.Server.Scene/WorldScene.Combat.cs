@@ -686,11 +686,17 @@ public sealed partial class WorldScene
                     if (targets != null)
                     {
                         for (int k = 0; k < targets.Count; k++)
-                            CombatSystem.ApplyAura(caster, targets[k], effect, Config, NowMs, _events);
+                        {
+                            var t = targets[k];
+                            if (CanApplyAura(caster, t, effect.AuraId))
+                                CombatSystem.ApplyAura(caster, t, effect, Config, NowMs, _events);
+                        }
                     }
                     else
                     {
-                        CombatSystem.ApplyAura(caster, mainTarget ?? caster, effect, Config, NowMs, _events);
+                        var t = mainTarget ?? caster;
+                        if (CanApplyAura(caster, t, effect.AuraId))
+                            CombatSystem.ApplyAura(caster, t, effect, Config, NowMs, _events);
                     }
                     break;
                 }
@@ -700,10 +706,11 @@ public sealed partial class WorldScene
                     break;
 
                 case EffectType.Teleport:
-                    if (mainTarget is PlayerEntity tp)
+                    if (caster is PlayerEntity tp && effect.Value != 0f)
                     {
-                        tp.TargetX = tp.X + effect.Value;
-                        tp.Moving = true;
+                        float nx = tp.X + MathF.Sin(tp.Dir) * effect.Value;
+                        float nz = tp.Z + MathF.Cos(tp.Dir) * effect.Value;
+                        TeleportPlayer(tp, nx, nz);
                     }
                     break;
 
@@ -717,6 +724,42 @@ public sealed partial class WorldScene
     }
 
     private readonly List<ICombatEntity> _aoeResult = new();
+
+    /// <summary>Buff 只给同阵营，Debuff 只给敌对阵营（Self 施法时同阵营允许）。</summary>
+    private bool CanApplyAura(ICombatEntity caster, ICombatEntity target, int auraId)
+    {
+        if (target == null) return false;
+        var def = Config?.Aura(auraId);
+        if (def == null) return false;
+
+        return CombatRules.CanApplyAura(caster.Faction, target.Faction, def.IsDebuff);
+    }
+
+    /// <summary>瞬移（技能/传送）：立即改坐标，不走移动插值。</summary>
+    private void TeleportPlayer(PlayerEntity p, float x, float z)
+    {
+        FillObservers(p.Node, _obsBefore);
+
+        p.TargetX = x;
+        p.TargetZ = z;
+        p.Moving = false;
+        bool crossed = _grid.Move(p.Node, x, z);
+
+        _downlink.Send(p.PlayerId, Msg.ResSyncStatus, new ResSyncStatus
+        {
+            WorldId = p.WorldId,
+            X = p.X,
+            Z = p.Z,
+            Dir = p.Dir,
+            Status = (byte)CharacterStatus.Idle,
+        });
+
+        FillObservers(p.Node, _obsAfter);
+        foreach (var pid in _obsAfter)
+            _downlink.StageMove(pid, p.WorldId, p.X, p.Z, p.Dir);
+
+        if (crossed) OnCellChanged(p, _obsBefore);
+    }
 
     private List<ICombatEntity> CollectAoETargets(ICombatEntity caster, ICombatEntity center, float radius, int maxTargets)
     {
@@ -811,7 +854,14 @@ public sealed partial class WorldScene
         m.RespawnAtMs = 0;
         m.ResetHp();
 
-        float angle = _rng.NextFloat() * MathF.PI * 2f;
+        // 回到出生点，而不是死在哪儿就在哪儿复活
+        m.Node.X = m.SpawnX;
+        m.Node.Z = m.SpawnZ;
+        m.MoveTargetX = m.SpawnX;
+        m.MoveTargetZ = m.SpawnZ;
+        m.Moving = false;
+        m.Dir = _rng.NextFloat() * MathF.PI * 2f;
+
         var node = m.Node;
         _grid.Insert(node);
         _nodeIndex[m.WorldId] = node;
@@ -822,26 +872,76 @@ public sealed partial class WorldScene
         foreach (var pid in _obsAfter)
             SendEntityEnter(pid, node.WorldId, view);
 
-        Log.Debug($"[{Name}] monster respawn world={m.WorldId}");
+        Log.Debug($"[{Name}] monster respawn world={m.WorldId} pos=({m.SpawnX:F1},{m.SpawnZ:F1})");
     }
 
     private void OnPlayerDied(PlayerEntity p, long killerWorldId)
     {
+        // 注意：ApplyDamage 在抛出 Death 事件前已经把 Combat 置为 Dead，
+        // 这里不能用 Combat == Dead 做幂等判断，否则正常死亡会被直接跳过。
+        if (p.Hp > 0) return;
+
+        p.Hp = 0;
+        p.Mp = 0;
         p.Combat = CombatState.Dead;
         p.Moving = false;
         p.Auras?.Clear();
 
         var death = new ResDeath { WorldId = p.WorldId, KillerWorldId = killerWorldId };
         SendToAll(p, Msg.ResDeath, death);
+        _downlink.Send(p.PlayerId, Msg.ResPlayerVitals, new ResPlayerVitals
+        {
+            Hp = 0, MaxHp = p.MaxHp, Mp = 0, MaxMp = p.MaxMp,
+        });
 
         Log.Info($"[{Name}] player died player={p.PlayerId} killer={killerWorldId}");
 
-        // 5 秒后原地满血复活
-        _timers.Schedule(Frame, MmoConst.TickRate * 5, p.PlayerId, p.Generation, TimerKind.Custom, (int)TimerKind.Custom);
+        // 5 秒后回出生点复活；Generation 让旧的读条/复活定时器失效
         p.Generation++;
+        _timers.Schedule(Frame, MmoConst.TickRate * 5, p.PlayerId, p.Generation,
+                         TimerKind.Respawn, 0);
+    }
+
+    /// <summary>玩家复活：回出生点、满血满蓝，并同步给本人。</summary>
+    private void RespawnPlayer(PlayerEntity p)
+    {
+        if (p.Combat != CombatState.Dead) return;
+
+        FillObservers(p.Node, _obsBefore);
+
+        p.Combat = CombatState.Idle;
         p.Hp = p.MaxHp;
         p.Mp = p.MaxMp;
-        p.Combat = CombatState.Idle;
+        p.Moving = false;
+        p.Cast = default;
+        p.TargetX = p.SpawnX;
+        p.TargetZ = p.SpawnZ;
+        p.Dir = 0f;
+
+        bool crossed = _grid.Move(p.Node, p.SpawnX, p.SpawnZ);
+
+        _downlink.Send(p.PlayerId, Msg.ResPlayerVitals, new ResPlayerVitals
+        {
+            Hp = p.Hp, MaxHp = p.MaxHp, Mp = p.Mp, MaxMp = p.MaxMp,
+        });
+        _downlink.Send(p.PlayerId, Msg.ResSyncStatus, new ResSyncStatus
+        {
+            WorldId = p.WorldId,
+            X = p.X,
+            Z = p.Z,
+            Dir = p.Dir,
+            Status = (byte)CharacterStatus.Idle,
+        });
+
+        // 复活点可能离死亡点很远：给观察者补一帧最新位置
+        FillObservers(p.Node, _obsAfter);
+        foreach (var pid in _obsAfter)
+            _downlink.StageMove(pid, p.WorldId, p.X, p.Z, p.Dir);
+
+        if (crossed) OnCellChanged(p, _obsBefore);
+
+        CombatSystem.RefreshState(p);
+        Log.Info($"[{Name}] player respawn player={p.PlayerId} pos=({p.X:F1},{p.Z:F1})");
     }
 
     private void GrantExp(PlayerEntity p, int exp)

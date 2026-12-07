@@ -212,6 +212,8 @@ public sealed partial class WorldScene : SceneActor
             Auras = new AuraContainer(Config),
             ExpNext = DamagePipeline.ExpToNext(snap.Level),
             LastSeenMs = Environment.TickCount64,
+            SpawnX = snap.X,
+            SpawnZ = snap.Z,
         };
         p.Auras.Owner = p;
         p.RecalcStats();
@@ -390,6 +392,10 @@ public sealed partial class WorldScene : SceneActor
 
             case TimerKind.CastEnd:
                 CompleteCast(p, (int)t.Payload);
+                break;
+
+            case TimerKind.Respawn:
+                RespawnPlayer(p);
                 break;
         }
     }

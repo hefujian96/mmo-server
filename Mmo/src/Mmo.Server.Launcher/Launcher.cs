@@ -97,6 +97,7 @@ public sealed class Launcher
 
         _cts = new CancellationTokenSource();
         _ = Task.Run(() => StatsLoopAsync(_cts.Token));
+        _ = Task.Run(() => FeedbackLoopAsync(_cts.Token));
         _ = Task.Run(() => MoveFlushLoopAsync(_cts.Token));
 
         RegisterShutdownHandlers();
@@ -147,16 +148,17 @@ public sealed class Launcher
         }
     }
 
-    private async Task StatsLoopAsync(CancellationToken ct)
+    /// <summary>
+    /// 每 2 秒做一次下行拥塞反馈：
+    /// 窗口内丢帧 → 升一级（最高 2）；连续 3 个窗口无丢帧 → 降一级。
+    /// </summary>
+    private async Task FeedbackLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
-            try { await Task.Delay(10_000, ct).ConfigureAwait(false); }
+            try { await Task.Delay(2_000, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
 
-            _gwRegistry?.ReportLoad(_gateway.Sessions.Count);
-
-            // 背压反馈 + 存活心跳
             long wall = Environment.TickCount64;
 
             foreach (var s in _gateway.Sessions.All)
@@ -170,16 +172,45 @@ public sealed class Launcher
                     try { _sceneService?.Touch(s.PlayerId); } catch { }
                 }
 
-                long now = s.Conn.DroppedFrames;
-                bool congested = now > s.LastDroppedFrames;
-                s.LastDroppedFrames = now;
+                long drops = s.Conn.DroppedFrames;
+                long delta = drops - s.LastDroppedFrames;
+                s.LastDroppedFrames = drops;
 
-                byte level = congested ? (byte)1 : (byte)0;
+                byte level = s.CongestionLevel;
+
+                if (delta > 0)
+                {
+                    // 丢得越多，升得越快
+                    int step = delta > 256 ? 2 : 1;
+                    level = (byte)Math.Min(2, level + step);
+                    s.CleanWindows = 0;
+                }
+                else if (level > 0)
+                {
+                    s.CleanWindows++;
+                    if (s.CleanWindows >= 3)
+                    {
+                        level--;
+                        s.CleanWindows = 0;
+                    }
+                }
+
                 if (level == s.CongestionLevel) continue;
 
                 s.CongestionLevel = level;
                 try { _sceneService?.SetCongestion(s.PlayerId, level); } catch { }
             }
+        }
+    }
+
+    private async Task StatsLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Task.Delay(10_000, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+
+            _gwRegistry?.ReportLoad(_gateway.Sessions.Count);
 
             ThreadPool.GetMinThreads(out int pw, out int pio);
             Log.Info($"[pool] threads={ThreadPool.ThreadCount} pending={ThreadPool.PendingWorkItemCount} " +

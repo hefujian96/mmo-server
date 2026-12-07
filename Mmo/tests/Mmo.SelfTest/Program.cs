@@ -37,6 +37,7 @@ internal static class Program
         TestSpawnScatter();
         TestItemId();
         TestCombatRules();
+        TestCongestionPolicy();
         TestDamagePipeline();
         TestAuraSystem();
         TestThreatTable();
@@ -678,5 +679,25 @@ internal static class Program
         Check("沉默仍可移动", CombatRules.CanMove(CombatState.Silenced));
         Check("死亡不可施法", !CombatRules.CanCast(CombatState.Dead));
         Check("死亡不可被攻击", !CombatRules.CanBeAttacked(CombatState.Dead));
+
+        // AoE 上 Buff 的阵营过滤
+        Check("Debuff 可给敌人", CombatRules.CanApplyAura(0, 1, isDebuff: true));
+        Check("Debuff 不给友军", !CombatRules.CanApplyAura(0, 0, isDebuff: true));
+        Check("Buff 可给友军", CombatRules.CanApplyAura(0, 0, isDebuff: false));
+        Check("Buff 不给敌人", !CombatRules.CanApplyAura(0, 1, isDebuff: false));
+    }
+
+    private static void TestCongestionPolicy()
+    {
+        int tick = 0, sent = 0;
+        for (int i = 0; i < 10; i++)
+            if (CongestionPolicy.ShouldSend(1, ref tick)) sent++;
+        CheckEq("拥塞 level1 发送 50%", 5, sent);
+
+        tick = 0;
+        sent = 0;
+        for (int i = 0; i < 8; i++)
+            if (CongestionPolicy.ShouldSend(2, ref tick)) sent++;
+        CheckEq("拥塞 level2 发送 25%", 2, sent);
     }
 }

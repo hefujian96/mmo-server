@@ -113,8 +113,11 @@ public sealed class Session
     public float PendingMoveZ;
     public bool MovePending;
 
-    /// <summary>当前拥塞等级：0 正常，1 降频。只在变化时通知场景。</summary>
+    /// <summary>当前拥塞等级：0 正常，1 半速，2 四分之一速。只在变化时通知场景。</summary>
     public byte CongestionLevel;
+
+    /// <summary>连续多少个 2s 窗口没有丢帧（用于降级恢复）。</summary>
+    public int CleanWindows;
 
     public readonly TokenBucket Limiter =
         new(MmoConst.PacketsPerSecond, MmoConst.PacketsPerSecond);
