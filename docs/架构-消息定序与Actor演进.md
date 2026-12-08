@@ -362,3 +362,46 @@ if (IsParallelLane(msgId)) { session.ServiceLane.Post(() => HandleGlobalAsync(..
 ```
 
 `ServiceLane` = 有界队列 + 单消费者（B 道内部仍串行）。
+
+---
+
+## 10. 全局服务的单线程 actor 化（**已实施 2026-12-08**）
+
+### 10.1 为什么是这三个服务
+
+| 服务 | 状态 | 原模型 | 新模型 |
+|---|---|---|---|
+| **Chat**（频道） | 全服共享的内存 list | 全局 `_lock` | **单线程 actor**（无锁） |
+| **Center**（公会/好友/排行） | 全服共享的内存字典 | 全局 `_lock` + 锁内 DB 写 | **单线程 actor**（无锁）+ handler 线程落库 |
+| **Trade**（拍卖/邮件） | 全服共享的内存表 | 全局 `_lock` + 锁内 DB 写 + 锁内调 Base | **单线程 actor** + 落库在 actor 外 + 调 Base 在 actor 外 |
+
+判据：**状态全服共享、操作纯内存、QPS 低**。网关/Base/Data/Login 是 I/O 密集型，保持异步模型不变。
+
+### 10.2 实现
+
+- 基元：`Mmo/src/Mmo.Server.Global/SingleThreadActor.cs`
+  - 专用线程 + `BlockingCollection<Action>`；
+  - `RunAsync(fn)` 投递并返回 `Task<T>`（handler await 它，不阻塞线程池）；
+  - `Post(fn)` 单向投递（旁观/非关键）。
+- handler 改成异步：`GlobalRpc.HandleAsync<T>`（`Mmo/GlobalShared.cs`）。
+
+### 10.3 两条硬规则
+
+1. **actor 里禁止 I/O**（DB/Redis/调 Base）。一次 200ms 的 DB 抖动会把整个 actor 停 200ms，比加锁更糟。
+2. **涉及资产的写必须"回包前落库"**：
+   - 模式：actor 内只改内存并收集 `List<Action>`；回到 handler 线程同步执行这些落库动作，再回包。
+   - 不能用异步写回：拍卖/邮件崩在"已回包、未落库"的窗口里会丢记录甚至丢物品。
+
+### 10.4 结果
+
+| 项 | 结果 |
+|---|---|
+| `SelfTest` | 172/172 |
+| `GlobalTest`（公会/排行/邮件/拍卖 端到端） | **37/37** |
+| 锁 | Chat/Center/Trade 的 `_lock` 全部删除 |
+| 顺序 | 拍卖"先到先得"、聊天频道顺序由 actor 线程天然保证 |
+
+### 10.5 遗留
+
+- `GlobalDb` 仍是同步 DB 调用（在 handler 线程上执行）；要彻底异步化需要把 RPC handler 与落库解耦成"两阶段 + 幂等重放"；
+- `UpdateRank` 的 Redis 写仍在 handler 线程（可丢的展示数据，暂不处理）。

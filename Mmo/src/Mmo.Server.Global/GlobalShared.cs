@@ -22,6 +22,33 @@ public sealed class Guild
     public long LeaderPid;
     public readonly List<GuildMember> Members = new();
     public string Notice = "";
+
+    /// <summary>深拷贝快照（异步持久化时用，避免与 actor 的后续修改竞争）。</summary>
+    public Guild Clone()
+    {
+        var g = new Guild
+        {
+            Id = Id,
+            Name = Name,
+            Level = Level,
+            LeaderPid = LeaderPid,
+            Notice = Notice,
+        };
+
+        foreach (var m in Members)
+        {
+            g.Members.Add(new GuildMember
+            {
+                PlayerId = m.PlayerId,
+                Name = m.Name,
+                Position = m.Position,
+                Contribution = m.Contribution,
+            });
+        }
+
+        return g;
+    }
+
 }
 
 public sealed class GuildMember
@@ -42,6 +69,13 @@ public sealed class Auction
     public long Price;
     public byte Status;        // 0 在售 1 已售 2 下架 3 过期
     public long ExpireAt;
+
+    /// <summary>快照（异步持久化用，避免与 actor 的后续修改竞争）。</summary>
+    public Auction Clone() => new()
+    {
+        Id = Id, SellerPid = SellerPid, InstanceId = InstanceId, Tid = Tid,
+        Num = Num, Price = Price, Status = Status, ExpireAt = ExpireAt,
+    };
 }
 
 public sealed class Mail
@@ -58,6 +92,14 @@ public sealed class Mail
     public byte Status;        // 0 未读 1 已读 2 已领
     public long CreatedAt;
     public long ExpireAt;
+
+    /// <summary>快照（异步持久化用）。</summary>
+    public Mail Clone() => new()
+    {
+        Id = Id, ToPid = ToPid, FromPid = FromPid, Title = Title, Content = Content,
+        Coin = Coin, ItemTid = ItemTid, ItemNum = ItemNum, InstanceId = InstanceId,
+        Status = Status, CreatedAt = CreatedAt, ExpireAt = ExpireAt,
+    };
 }
 
 public sealed class ChatLineRec
@@ -95,6 +137,26 @@ public static class GlobalRpc
         using var ms = new MemoryStream();
         Serializer.Serialize(ms, msg);
         return ms.ToArray();
+    }
+
+    /// <summary>异步版本：handler 内部会投递到单线程 actor 并 await 结果。</summary>
+    public static async System.Threading.Tasks.Task<RpcEnvelope> HandleAsync<T>(
+        RpcEnvelope env, Func<long, T, System.Threading.Tasks.Task<IMessage>> handler)
+        where T : class, IMessage, new()
+    {
+        long pid = PidOf(env);
+        var req = Deserialize<T>(env.Payload);
+
+        try
+        {
+            var resp = await handler(pid, req).ConfigureAwait(false);
+            return new RpcEnvelope { Code = 0, Payload = Serialize(resp) };
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[global] handler failed (async)", ex);
+            return new RpcEnvelope { Code = 500, Error = ex.Message };
+        }
     }
 
     /// <summary>标准包装：解析请求 → 执行 → 包成 RpcEnvelope。</summary>
