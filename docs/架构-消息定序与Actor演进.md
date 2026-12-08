@@ -294,3 +294,71 @@ C-full 的难点不在技术，而在**业务模型**：
 | `Mmo/src/Mmo.Server.Gateway/Rpc/SceneRpcClient.cs` | 有序版 RPC 调用 |
 | `Mmo/src/Mmo.Shared/Contracts/IServerContracts.cs` | `MoveToAsync` 等有序接口 |
 | `Mmo/tests/Mmo.SelfTest/Program.cs` | `TestOrderedLanes` |
+
+---
+
+## 9. 待办：消息分级（分车道）——**已决策暂不实施（2026-12-08）**
+
+### 9.1 决策
+
+当前所有客户端上行消息**仍严格单队列串行**（现有会话邮箱，候选方案中的"A 道"）。
+分车道方案**只记录、不实施**；等做到聊天/背包/拍卖/公会等对应功能时，再按当时的实际延迟数据决定。
+
+原因：
+- 现有规模下每个玩家的跨服务 RPC RTT 很小（同机 0.1~1ms），队头阻塞的绝对代价低；
+- 分车道会引入"跨车道依赖"这个新风险类别（选角未完成就收到背包请求、装备属性未同步就攻击），
+  在没有真实延迟痛点前不值得付出这个复杂度；
+- 保序是我们刚修复过的回归高发区，改动要等到有数据支撑时再做。
+
+### 9.2 分级方案（备忘，实施时直接照做）
+
+**A 道（世界/状态，严格串行）**：`ReqAuth`、`ReqPlayerList`、`ReqSelectPlayer`、`ReqEnterScene`、
+`ReqMoveTo`（仍 50ms 合并）、`ReqAttack`、`ReqCast`、`ReqPickup`。
+
+**B 道（独立业务，自身串行、与 A 并行）**：
+- 聊天：`ReqChatSend`、`ReqChatHistory`
+- 社交：`ReqFriendAdd/Remove/List`、`ReqGuildCreate/Join/Leave/Info`
+- 邮件：`ReqMailList/Send/Claim`
+- 拍卖：`ReqAuctionList/Sell/Buy/Cancel`
+- 物品：`ReqPullBackpack`、`ReqEquip`、`ReqUnequip`、`ReqDestroyItem`
+- 排行/调试：`ReqRankTop`、`ReqDebugGrantItem`
+
+**C 道（无状态，不进队列）**：`ReqHeartbeat`（直接回包）。
+
+**非客户端消息**：`GatewayPush`（场景下行批次）走 RPC 服务端共享车道；`InternalFlushMove` 在 A 道邮箱内。
+
+### 9.3 实施时必须满足的三条硬约束
+
+1. **B 道等"角色已选定"**：入口等待 `InBaseTcs`（聊天等 `InSceneTcs`），否则并发会把"选角未完成"的请求拒掉；
+2. **影响战斗结算的写操作不能放 B**：目前装备只改 Base 数据、场景不感知，可放 B；
+   **一旦场景开始消费装备属性，`ReqEquip/ReqUnequip` 必须移到 A 道**（或加显式屏障）；
+3. **断线清理先停 B 道**：`Kick` 里先拒绝新任务、等在途完成（带超时），再 `LeaveScene`/`MarkOffline`。
+
+### 9.4 重新评估的触发条件
+
+满足任意一条再启动：
+
+| 触发条件 | 说明 |
+|---|---|
+| 移动/施法的 P99 延迟出现"被非场景 RPC 拖住"的证据 | 埋点：按 msgId 统计会话内排队时长 |
+| 跨机部署后网关↔Base/Chat/Trade 的 RTT > 5ms | 队头阻塞开始可感知 |
+| 聊天/拍卖/背包成为高频操作（> 每人 2 次/分钟） | 绝对阻塞时间变大 |
+| 场景开始消费装备/背包属性 | 触发 9.3 第 2 条，必须先做分级 |
+
+### 9.5 实施验收
+
+- "移动→施法" 10 万次 `castRangeFail=0`（不能因分车道回归）；
+- 注入 200ms 的 Chat RPC 延迟时，移动/施法的 P99 不受影响；
+- `[metrics]` 无新丢包；B 道队列深度可见、有界。
+
+### 9.6 代码落点（实施时）
+
+```csharp
+// 单点判定，避免散落在 switch 里
+private static bool IsParallelLane(uint msgId) => ...;
+
+// DispatchAsync 最前面分流
+if (IsParallelLane(msgId)) { session.ServiceLane.Post(() => HandleGlobalAsync(...)); return; }
+```
+
+`ServiceLane` = 有界队列 + 单消费者（B 道内部仍串行）。
