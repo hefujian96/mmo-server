@@ -102,6 +102,16 @@ public sealed class Session
     /// <summary>当前所在地图（进图成功后记录，用于识别"同图重复进图"）。</summary>
     public int MapId = -1;
 
+    /// <summary>该玩家被分配到的场景进程地址（由 Line 服务裁决，进图时写入）。</summary>
+    public string SceneHost;
+    public int ScenePort;
+
+    /// <summary>场景分片键：mapId&lt;&lt;32|lineId。之后所有场景指令都带它。</summary>
+    public long SceneKey;
+
+    /// <summary>当前所在线（同一张地图的第几条线）。</summary>
+    public int LineId = -1;
+
     /// <summary>
     /// 正在进图。用于保证 **ResEnterScene 一定先于任何 SceneDownlink 推送**到达客户端，
     /// 同时作为"进图中重复进图"的闸门。

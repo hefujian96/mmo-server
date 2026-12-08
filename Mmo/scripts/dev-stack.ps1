@@ -14,6 +14,7 @@
 param(
     [switch]$Stop,
     [switch]$Dual,
+    [switch]$MultiScene,
     [string]$Tag = "run",
     [string]$Config = "Debug"
 )
@@ -30,6 +31,7 @@ if ($Stop) {
 $Services = @(
     @{ Name = "data";    Exe = "Mmo.Server.DataHost";   Proj = "Mmo.Server.DataHost";   Port = 7203 },
     @{ Name = "base";    Exe = "Mmo.Server.BaseHost";   Proj = "Mmo.Server.Base";       Port = 7201 },
+    @{ Name = "line";    Exe = "Mmo.Server.LineHost";   Proj = "Mmo.Server.LineHost";   Port = 7207 },
     @{ Name = "scene";   Exe = "Mmo.Server.SceneHost";  Proj = "Mmo.Server.SceneHost";  Port = 7202 },
     @{ Name = "center";  Exe = "Mmo.Server.CenterHost"; Proj = "Mmo.Server.CenterHost"; Port = 7204 },
     @{ Name = "trade";   Exe = "Mmo.Server.TradeHost";  Proj = "Mmo.Server.TradeHost";  Port = 7205 },
@@ -73,8 +75,24 @@ foreach ($s in $Services) {
         continue
     }
 
-    Start-One $s.Name $exe $dir $null | Out-Null
+    if ($s.Name -eq "scene") {
+        Start-One $s.Name $exe $dir @{ MMO_SCENE_LINES = "1:0"; MMO_SCENE_PORT = "7202" } | Out-Null
+    } else {
+        Start-One $s.Name $exe $dir $null | Out-Null
+    }
     Start-Sleep -Milliseconds 600
+}
+
+if ($MultiScene) {
+    $dir = Join-Path $Root ("src\Mmo.Server.SceneHost\bin\" + $Config + "\net8.0")
+    $exe = Join-Path $dir "Mmo.Server.SceneHost.exe"
+    if (Test-Path $exe) {
+        # second line of map 1 on port 7208 -> players get split across two scene processes
+        Start-One "scene-b" $exe $dir @{ MMO_SCENE_LINES = "1:1"; MMO_SCENE_PORT = "7208" } | Out-Null
+        Start-Sleep -Milliseconds 600
+    } else {
+        Write-Host "  [skip] scene-b not built"
+    }
 }
 
 if ($Dual) {
@@ -91,8 +109,9 @@ if ($Dual) {
 
 Start-Sleep -Seconds 4
 
-$ports = @(7201, 7202, 7203, 7204, 7205, 7206, 7001, 7002, 8080)
+$ports = @(7201, 7202, 7203, 7204, 7205, 7206, 7207, 7001, 7002, 8080)
 if ($Dual) { $ports += 7011, 7012 }
+if ($MultiScene) { $ports += 7208 }
 
 Write-Host "port check:"
 foreach ($pt in $ports) {

@@ -9,6 +9,7 @@ using Mmo.Shared.Contracts;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
 using Mmo.Server.Gateway.Net;
+using Mmo.Server.Gateway.Rpc;
 using Mmo.Server.Gateway.Sessions;
 
 namespace Mmo.Server.Gateway;
@@ -28,7 +29,7 @@ public sealed partial class GatewayService : IClientDownlink
     private readonly TcpServer _server;
     private readonly IAuthService _auth;
     private readonly IBaseService _base;
-    private readonly ISceneService _scene;
+    private readonly SceneRouter _scenes;
 
     [ThreadStatic] private static byte[] _scratch;
 
@@ -47,13 +48,13 @@ public sealed partial class GatewayService : IClientDownlink
     public long MoveOut => Interlocked.Read(ref _moveOut);
 
 
-    public GatewayService(int port, IAuthService auth, IBaseService baseSvc, ISceneService scene)
+    public GatewayService(int port, IAuthService auth, IBaseService baseSvc, SceneRouter scenes)
     {
         _registry = MessageRegistry.CreateDefault();
         _codec = new ProtobufNetCodec(_registry);
         _auth = auth;
         _base = baseSvc;
-        _scene = scene;
+        _scenes = scenes;
 
         _server = new TcpServer(port);
         _server.OnAccepted = OnAccepted;
@@ -400,7 +401,18 @@ public sealed partial class GatewayService : IClientDownlink
                 }
             }
 
-            var r = await _scene.EnterSceneAsync(snapshot).ConfigureAwait(false);
+            // 向 Line 服务申请线路：返回该玩家被分配到的场景进程与 SceneKey。
+            // 之后这个玩家的所有场景指令都必须带同一个 SceneKey 发到同一个地址。
+            var assign = await _scenes.AssignAsync(session.PlayerId,
+                                                   req.MapId > 0 ? req.MapId : snapshot.MapId).ConfigureAwait(false);
+            if (assign == null)
+            {
+                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.SystemErr });
+                return;
+            }
+
+            var r = await _scenes.For(assign.Host, assign.Port)
+                                .EnterSceneAsync(snapshot, null, 0, assign.SceneKey).ConfigureAwait(false);
             if (r.Code != ErrorCode.Ok)
             {
                 Send(session, Msg.ResEnterScene, new ResEnterScene { Code = r.Code });
@@ -408,6 +420,10 @@ public sealed partial class GatewayService : IClientDownlink
             }
 
             _sessions.MarkInScene(session, r.SceneId, r.WorldId);
+            session.SceneHost = assign.Host;
+            session.ScenePort = assign.Port;
+            session.SceneKey = assign.SceneKey;
+            session.LineId = assign.LineId;
             session.MapId = req.MapId > 0 ? req.MapId : snapshot.MapId;
 
             Send(session, Msg.ResEnterScene, new ResEnterScene
@@ -494,7 +510,7 @@ public sealed partial class GatewayService : IClientDownlink
         // 先把"点移动"时攒下的待发移动刷出去，再施法。
         // 否则移动还在 50ms 合并窗口里，场景会用旧位置做距离校验 → 误判 OutOfRange。
         await FlushPendingMoveAsync(session).ConfigureAwait(false);
-        await _scene.CastAsync(session.PlayerId, req.SkillId, req.TargetWorldId).ConfigureAwait(false);
+        await _scenes.For(session.SceneHost, session.ScenePort).CastAsync(session.PlayerId, req.SkillId, req.TargetWorldId, session.SceneKey).ConfigureAwait(false);
     }
 
     private async Task HandleAttackAsync(Session session, ReqAttack req)
@@ -502,7 +518,7 @@ public sealed partial class GatewayService : IClientDownlink
         if (session.State != SessionState.InScene) return;
 
         await FlushPendingMoveAsync(session).ConfigureAwait(false);
-        await _scene.AttackAsync(session.PlayerId, req.TargetWorldId).ConfigureAwait(false);
+        await _scenes.For(session.SceneHost, session.ScenePort).AttackAsync(session.PlayerId, req.TargetWorldId, session.SceneKey).ConfigureAwait(false);
     }
 
     private async Task HandlePickupAsync(Session session, ReqPickup req)
@@ -514,7 +530,7 @@ public sealed partial class GatewayService : IClientDownlink
         }
 
         await FlushPendingMoveAsync(session).ConfigureAwait(false);
-        await _scene.PickupAsync(session.PlayerId, req.DropWorldId).ConfigureAwait(false);
+        await _scenes.For(session.SceneHost, session.ScenePort).PickupAsync(session.PlayerId, req.DropWorldId, session.SceneKey).ConfigureAwait(false);
     }
 
     // ---------------------------------------------------------------- 收尾
@@ -592,7 +608,7 @@ public sealed partial class GatewayService : IClientDownlink
 
         try
         {
-            await _scene.MoveToAsync(session.PlayerId, x, z).ConfigureAwait(false);
+            await _scenes.For(session.SceneHost, session.ScenePort).MoveToAsync(session.PlayerId, x, z, session.SceneKey).ConfigureAwait(false);
             Interlocked.Increment(ref _moveOut);
         }
         catch (Exception ex)
@@ -747,7 +763,7 @@ public sealed partial class GatewayService : IClientDownlink
 
         if (s.PlayerId != 0)
         {
-            try { _scene.LeaveScene(s.PlayerId, LeaveReason.Disconnect); } catch { }
+            try { if (s.SceneHost != null) _scenes.For(s.SceneHost, s.ScenePort).LeaveScene(s.PlayerId, LeaveReason.Disconnect, s.SceneKey); } catch { }
             try { _base.MarkOffline(s.PlayerId); } catch { }
         }
 

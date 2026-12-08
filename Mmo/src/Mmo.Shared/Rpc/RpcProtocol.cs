@@ -43,6 +43,9 @@ public sealed class RpcEnvelope : IMessage
 
     /// <summary>true 表示这是响应。</summary>
     [ProtoMember(9)] public bool IsResponse { get; set; }
+
+    /// <summary>场景分片键：<c>mapId &lt;&lt; 32 | lineId</c>。一个场景进程可托管多个场景，用它路由。</summary>
+    [ProtoMember(10)] public long SceneKey { get; set; }
 }
 
 public enum RpcMethod : int
@@ -116,6 +119,16 @@ public enum RpcMethod : int
     // ---- Chat ----
     ChatSend = 601,
     ChatHistory = 602,
+
+    // ---- Line（场景分片/线路由服务）----
+    /// <summary>场景进程注册/续约：SceneKey、MapId、LineId、Host、Port、Capacity。</summary>
+    LineRegister = 7001,
+    /// <summary>网关为进图玩家分配线路：返回 SceneKey 与场景地址。</summary>
+    LineAssign = 7002,
+    /// <summary>场景进程上报负载（当前在线数），供分配时选最空线路。</summary>
+    LineReport = 7003,
+    /// <summary>释放分配（当前无状态，保留用于将来粘性/统计）。</summary>
+    LineRelease = 7004,
 }
 
 /// <summary>

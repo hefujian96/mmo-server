@@ -29,7 +29,7 @@ public sealed class SceneService : ISceneService
     /// </summary>
     public Action<long, string, int> OnRoute { get; set; }
 
-    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0)
+    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0, long sceneKey = 0)
     {
         // 先登记回推路由，再进场景 —— 顺序反了的话，
         // 进场景瞬间产生的 AOI 首帧会被发到错误（或默认）的网关。
@@ -59,34 +59,34 @@ public sealed class SceneService : ISceneService
         return result;
     }
 
-    public void LeaveScene(long playerId, LeaveReason reason)
+    public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0)
     {
         OnRoute?.Invoke(playerId, null, 0);   // 清除回推路由
         _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason));
     }
 
-    public void MoveTo(long playerId, float x, float z)
+    public void MoveTo(long playerId, float x, float z, long sceneKey = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.PlayerMove, playerId, new MovePayload { X = x, Z = z }));
 
     // ---- 战斗 ----
 
-    public void Cast(long playerId, int skillId, long targetWorldId)
+    public void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.CastSkill, playerId,
             new CastPayload { SkillId = skillId, TargetWorldId = targetWorldId }));
 
-    public void Attack(long playerId, long targetWorldId)
+    public void Attack(long playerId, long targetWorldId, long sceneKey = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.MeleeAttack, playerId,
             new TargetPayload { TargetWorldId = targetWorldId }));
 
-    public void Pickup(long playerId, long dropWorldId)
+    public void Pickup(long playerId, long dropWorldId, long sceneKey = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.Pickup, playerId,
             new TargetPayload { TargetWorldId = dropWorldId }));
 
-    public void SetTarget(long playerId, long targetWorldId)
+    public void SetTarget(long playerId, long targetWorldId, long sceneKey = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.SetTarget, playerId,
             new TargetPayload { TargetWorldId = targetWorldId }));
 
-    public void Touch(long playerId)
+    public void Touch(long playerId, long sceneKey = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.Touch, playerId));
 
     /// <summary>
@@ -95,7 +95,7 @@ public sealed class SceneService : ISceneService
     /// </summary>
     public Action<long, byte> OnCongestion { get; set; }
 
-    public void SetCongestion(long playerId, byte level) => OnCongestion?.Invoke(playerId, level);
+    public void SetCongestion(long playerId, byte level, long sceneKey = 0) => OnCongestion?.Invoke(playerId, level);
 
     public int OnlinePlayers => _scene.OnlinePlayers;
 

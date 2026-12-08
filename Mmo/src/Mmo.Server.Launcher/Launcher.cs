@@ -36,7 +36,7 @@ public sealed class Launcher
     private GatewayPushServer _pushServer;
     private Mmo.Shared.Redis.RedisServiceRegistry _gwRegistry;
 
-    private ISceneService _sceneService;
+    private SceneRouter _sceneRouter;
 
     private CancellationTokenSource _cts;
     private System.Runtime.InteropServices.PosixSignalRegistration _sigtermReg;
@@ -79,10 +79,10 @@ public sealed class Launcher
         // 回推地址：场景要把该玩家的推送发回**这台**网关。
         // 单机默认 127.0.0.1；多机部署时用 MMO_ADVERTISE_HOST 指定本机对外 IP。
         string advertiseHost = Environment.GetEnvironmentVariable("MMO_ADVERTISE_HOST") ?? "127.0.0.1";
-        _sceneService = new SceneRpcClient(advertiseHost, _cfg.GatewayRpcPort);
+        _sceneRouter = new SceneRouter(advertiseHost, _cfg.GatewayRpcPort);
 
         // ---- 网关 ----
-        _gateway = new GatewayService(_cfg.GatewayPort, _authService, new BaseRpcClient(), _sceneService);
+        _gateway = new GatewayService(_cfg.GatewayPort, _authService, new BaseRpcClient(), _sceneRouter);
 
         // ---- 场景反向推送入口 ----
         _pushServer = new GatewayPushServer(_cfg.GatewayRpcPort,
@@ -169,7 +169,7 @@ public sealed class Launcher
                 if (wall - s.LastSceneTouchMs >= Mmo.Shared.Common.MmoConst.SceneTouchIntervalMs)
                 {
                     s.LastSceneTouchMs = wall;
-                    try { _sceneService?.Touch(s.PlayerId); } catch { }
+                    try { if (s.SceneHost != null) _sceneRouter.For(s.SceneHost, s.ScenePort).Touch(s.PlayerId, s.SceneKey); } catch { }
                 }
 
                 long drops = s.Conn.DroppedFrames;
@@ -198,7 +198,7 @@ public sealed class Launcher
                 if (level == s.CongestionLevel) continue;
 
                 s.CongestionLevel = level;
-                try { _sceneService?.SetCongestion(s.PlayerId, level); } catch { }
+                try { if (s.SceneHost != null) _sceneRouter.For(s.SceneHost, s.ScenePort).SetCongestion(s.PlayerId, level, s.SceneKey); } catch { }
             }
         }
     }

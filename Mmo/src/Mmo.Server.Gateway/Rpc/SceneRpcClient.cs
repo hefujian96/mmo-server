@@ -10,10 +10,14 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Gateway.Rpc;
 
 /// <summary>
-/// Scene 服务的**远程实现**。
+/// 指向**某一个场景进程**的远程客户端。
+///
 /// <para>
-/// 网关不再持有世界状态：所有空间/战斗操作都转发到场景进程。
-/// 场景要发数据包给客户端时，通过 <see cref="GatewayPushServer"/> 反向推回来。
+/// 和以前的区别：以前是"按服务名 scene 发现一个实例"，多场景时不同网关会连到
+/// 不同进程，同一个玩家的指令会打到没有他实体的场景。
+/// 现在由 <see cref="SceneRouter"/> 按 Line 服务分配的结果，为每个场景地址
+/// 维护一个客户端；每个请求都带 <see cref="RpcEnvelope.SceneKey"/>，
+/// 场景进程据此路由到自己托管的那条线。
 /// </para>
 /// </summary>
 public sealed class SceneRpcClient : ISceneService
@@ -21,19 +25,21 @@ public sealed class SceneRpcClient : ISceneService
     private const int TimeoutMs = 3000;
     private const int EnterTimeoutMs = 6500;   // 比场景侧 5000ms 多 1.5s，避免网关先超时
 
-    private static RpcClient Client => RpcClient.For("scene");
+    private readonly RpcClient _client;
 
     /// <summary>本网关的回推地址：进场景时告诉场景"这个玩家的推送发回我这里"。</summary>
     private readonly string _pushHost;
     private readonly int _pushPort;
 
-    public SceneRpcClient(string pushHost, int pushPort)
+    public SceneRpcClient(string pushHost, int pushPort, string sceneHost, int scenePort)
     {
         _pushHost = pushHost;
         _pushPort = pushPort;
+        _client = RpcClient.ForEndpoint("scene", sceneHost, scenePort);
     }
 
-    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot s, string pushHost = null, int pushPort = 0)
+    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot s, string pushHost = null, int pushPort = 0,
+                                                        long sceneKey = 0)
     {
         var req = new RpcEnterSceneReq
         {
@@ -55,9 +61,9 @@ public sealed class SceneRpcClient : ISceneService
 
         try
         {
-            var resp = await Client.CallAsync(RpcMethod.EnterScene, req, EnterTimeoutMs,
-                idempotent: false, opId: RpcCodec.MakeOpId(s.PlayerId, s.AccountId, Trace.Next()))
-                .ConfigureAwait(false);
+            var resp = await _client.CallAsync(RpcMethod.EnterScene, req, EnterTimeoutMs,
+                idempotent: false, opId: RpcCodec.MakeOpId(s.PlayerId, s.AccountId, Trace.Next()),
+                sceneKey: sceneKey).ConfigureAwait(false);
 
             if (resp.Code != 0)
                 return new EnterSceneResult { Code = resp.Code };
@@ -79,45 +85,44 @@ public sealed class SceneRpcClient : ISceneService
         }
     }
 
-    public void LeaveScene(long playerId, LeaveReason reason)
-        => Fire(RpcMethod.LeaveScene, new RpcLeaveSceneReq { Reason = (byte)reason }, playerId);
+    public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0)
+        => Fire(RpcMethod.LeaveScene, new RpcLeaveSceneReq { Reason = (byte)reason }, playerId, sceneKey);
 
-    public void MoveTo(long playerId, float x, float z)
-        => Fire(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId);
+    public void MoveTo(long playerId, float x, float z, long sceneKey = 0)
+        => Fire(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey);
 
-    public void Cast(long playerId, int skillId, long targetWorldId)
-        => Fire(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId);
+    public void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0)
+        => Fire(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId, sceneKey);
 
-    public void Attack(long playerId, long targetWorldId)
-        => Fire(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
+    public void Attack(long playerId, long targetWorldId, long sceneKey = 0)
+        => Fire(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey);
 
-    public void Pickup(long playerId, long dropWorldId)
-        => Fire(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId);
+    public void Pickup(long playerId, long dropWorldId, long sceneKey = 0)
+        => Fire(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey);
 
     // ---- 有序版本 ----
     //
-    // 区别只有一个：**在调用方线程上 await 到消息发出去为止**，不再 Task.Run。
-    // 调用方（网关会话消费者）按队列顺序逐条 await，就得到了"到达顺序 = 会话队列顺序"。
-    // 这不会等待场景的业务处理，只等发送完成（CallAsync 的响应回来时，场景一定已经收下了）。
+    // 在调用方线程上 await 到消息发出去为止，不再 Task.Run。
+    // 调用方（网关会话消费者）按队列顺序逐条 await，就得到"到达顺序 = 会话队列顺序"。
 
-    public Task MoveToAsync(long playerId, float x, float z)
-        => CallOrdered(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId);
+    public Task MoveToAsync(long playerId, float x, float z, long sceneKey = 0)
+        => CallOrdered(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey);
 
-    public Task CastAsync(long playerId, int skillId, long targetWorldId)
-        => CallOrdered(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId);
+    public Task CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0)
+        => CallOrdered(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId, sceneKey);
 
-    public Task AttackAsync(long playerId, long targetWorldId)
-        => CallOrdered(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
+    public Task AttackAsync(long playerId, long targetWorldId, long sceneKey = 0)
+        => CallOrdered(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey);
 
-    public Task PickupAsync(long playerId, long dropWorldId)
-        => CallOrdered(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId);
+    public Task PickupAsync(long playerId, long dropWorldId, long sceneKey = 0)
+        => CallOrdered(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey);
 
-    private static async Task CallOrdered(RpcMethod method, IMessage req, long pid)
+    private async Task CallOrdered(RpcMethod method, IMessage req, long pid, long sceneKey)
     {
         try
         {
-            await Client.CallAsync(method, req, TimeoutMs, idempotent: false,
-                opId: RpcCodec.MakeOpId(pid, 0, Trace.Next())).ConfigureAwait(false);
+            await _client.CallAsync(method, req, TimeoutMs, idempotent: false,
+                opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()), sceneKey: sceneKey).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -125,16 +130,16 @@ public sealed class SceneRpcClient : ISceneService
         }
     }
 
-    public void SetTarget(long playerId, long targetWorldId)
-        => Fire(RpcMethod.SetTargetId, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId);
+    public void SetTarget(long playerId, long targetWorldId, long sceneKey = 0)
+        => Fire(RpcMethod.SetTargetId, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey);
 
     /// <summary>背压反馈：告诉场景该玩家的下行拥塞等级。</summary>
-    public void SetCongestion(long playerId, byte level)
-        => Fire(RpcMethod.SetCongestion, new RpcCongestionReq { PlayerId = playerId, Level = level }, playerId);
+    public void SetCongestion(long playerId, byte level, long sceneKey = 0)
+        => Fire(RpcMethod.SetCongestion, new RpcCongestionReq { PlayerId = playerId, Level = level }, playerId, sceneKey);
 
     /// <summary>存活心跳：场景据此刷新 TTL，防止网关崩溃后留下幽灵。</summary>
-    public void Touch(long playerId)
-        => Fire(RpcMethod.SceneTouch, new RpcAck(), playerId);
+    public void Touch(long playerId, long sceneKey = 0)
+        => Fire(RpcMethod.SceneTouch, new RpcAck(), playerId, sceneKey);
 
     /// <summary>在线数由场景上报；网关本地不维护（避免两边不一致）。</summary>
     public int OnlinePlayers => -1;
@@ -143,14 +148,15 @@ public sealed class SceneRpcClient : ISceneService
     /// 单向通知：不等待结果，失败只记日志。
     /// 高频包（移动/攻击）必须这样，否则 recv 链会被 RPC 阻塞。
     /// </summary>
-    private static void Fire(RpcMethod method, IMessage req, long pid)
+    private void Fire(RpcMethod method, IMessage req, long pid, long sceneKey)
     {
         _ = Task.Run(async () =>
         {
             try
             {
-                var resp = await Client.CallAsync(method, req, TimeoutMs,
-                    idempotent: false, opId: RpcCodec.MakeOpId(pid, 0, Trace.Next())).ConfigureAwait(false);
+                var resp = await _client.CallAsync(method, req, TimeoutMs,
+                    idempotent: false, opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()),
+                    sceneKey: sceneKey).ConfigureAwait(false);
 
                 if (resp.Code != 0)
                     Log.Warn($"[scene-rpc] {method} code={resp.Code} {resp.Error} pid={pid}");

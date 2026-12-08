@@ -120,7 +120,8 @@ public sealed class RpcClient : IDisposable
                                              int timeoutMs = DefaultTimeoutMs,
                                              bool idempotent = false,
                                              string opId = null,
-                                             string traceId = null)
+                                             string traceId = null,
+                                             long sceneKey = 0)
     {
         if (Interlocked.Increment(ref _inFlight) > MaxInFlight)
         {
@@ -130,13 +131,13 @@ public sealed class RpcClient : IDisposable
 
         try
         {
-            var resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId).ConfigureAwait(false);
+            var resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId, sceneKey).ConfigureAwait(false);
 
             // 超时/断连 且 幂等 → 重试一次
             if (idempotent && resp != null && resp.Code == 504)
             {
                 RpcLog.Warn($"[rpc] {_service}/{method} 超时，幂等重试一次");
-                resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId).ConfigureAwait(false);
+                resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId, sceneKey).ConfigureAwait(false);
             }
 
             return resp ?? new RpcEnvelope { Code = 500, Error = "no response" };
@@ -147,7 +148,7 @@ public sealed class RpcClient : IDisposable
         }
     }
 
-    private async Task<RpcEnvelope> CallOnceAsync(RpcMethod method, IMessage req, int timeoutMs, string opId, string traceId)
+    private async Task<RpcEnvelope> CallOnceAsync(RpcMethod method, IMessage req, int timeoutMs, string opId, string traceId, long sceneKey = 0)
     {
         long tA = System.Diagnostics.Stopwatch.GetTimestamp();
 
@@ -178,6 +179,7 @@ public sealed class RpcClient : IDisposable
             Payload = payload,
             OpId = opId ?? "",
             TraceId = traceId ?? "",
+            SceneKey = sceneKey,
         };
 
         long tC = System.Diagnostics.Stopwatch.GetTimestamp();

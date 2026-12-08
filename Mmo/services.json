@@ -3,6 +3,7 @@
   "gateway": { "host": "127.0.0.1", "port": 7001 },
   "gatewayrpc": { "host": "127.0.0.1", "port": 7002 },
   "base":    { "host": "127.0.0.1", "port": 7201 },
+  "line":    { "host": "127.0.0.1", "port": 7207 },
   "scene":   { "host": "127.0.0.1", "port": 7202 },
   "data":    { "host": "127.0.0.1", "port": 7203 },
   "center":  { "host": "127.0.0.1", "port": 7204 },

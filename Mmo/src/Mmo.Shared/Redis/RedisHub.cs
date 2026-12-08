@@ -252,18 +252,33 @@ public sealed class RedisServiceRegistry : IDisposable
             if (entries == null || entries.Length == 0) return false;
 
             int bestLoad = int.MaxValue;
+            int ties = 0;
 
+            // 负载相同怎么办？以前取"第一个"，结果所有登录都压到同一台网关
+            // （开双网关时 gw-b 一条进图都没有）。这里用蓄水池抽样：
+            // 在"同样最闲"的实例里均匀随机挑一个，天然把连接摊开。
             foreach (var e in entries)
             {
                 var parts = e.Value.ToString().Split('|');
                 if (parts.Length < 3) continue;
                 if (!int.TryParse(parts[2], out int load)) load = 0;
 
-                if (load >= bestLoad) continue;
-
-                bestLoad = load;
-                host = parts[0];
-                if (!int.TryParse(parts[1], out port)) port = 0;
+                if (load < bestLoad)
+                {
+                    bestLoad = load;
+                    ties = 1;
+                    host = parts[0];
+                    if (!int.TryParse(parts[1], out port)) port = 0;
+                }
+                else if (load == bestLoad)
+                {
+                    ties++;
+                    if (Random.Shared.Next(ties) == 0)
+                    {
+                        host = parts[0];
+                        if (!int.TryParse(parts[1], out port)) port = 0;
+                    }
+                }
             }
 
             return host != null && port > 0;
