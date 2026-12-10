@@ -663,6 +663,11 @@ public sealed partial class WorldScene : SceneActor
             long far = Interlocked.Read(ref _lodFarSkipped);
             sb.Append($" lodSkip={mid - _prevLodMid}/{far - _prevLodFar}");
             sb.Append($" lodP={_lodPressure}");
+
+            long culled = Interlocked.Read(ref _congCulled);
+            sb.Append($" congCull={culled - _prevCongCulled}");
+            _prevCongCulled = culled;
+
             sb.Append($" castRangeFail={Interlocked.Read(ref _castRangeFail)}");
             _prevLodMid = mid;
             _prevLodFar = far;
@@ -788,6 +793,10 @@ public sealed partial class WorldScene : SceneActor
 
     private long _lodMidSkipped, _lodFarSkipped;
     private long _prevLodMid, _prevLodFar;
+
+    /// <summary>因下行拥塞而按距离裁掉的状态更新次数（不计入 LOD 跳过）。</summary>
+    private long _congCulled;
+    private long _prevCongCulled;
 
     /// <summary>
     /// 自适应 LOD 压力档（由 <see cref="UpdateDensityStats"/> 每秒刷新）：
@@ -955,6 +964,13 @@ public sealed partial class WorldScene : SceneActor
             foreach (var viewer in p.Observers)
             {
                 var tier = TierOf(viewer.Node, p.Node);
+
+                // 拥塞时按距离裁剪：远距直接不发；level 2 连中距也不发。
+                // 比"编码完整包再整包丢"更省，也让客户端近处仍然流畅。
+                byte cong = _downlink.CongestionLevel(viewer.PlayerId);
+                if (cong > 0 && tier == LodTier.Far) { _congCulled++; continue; }
+                if (cong > 1 && tier == LodTier.Mid) { _congCulled++; continue; }
+
                 if (!IsDue(tier, seq, (int)(viewer.PlayerId & 7)))
                 {
                     if (tier == LodTier.Mid) _lodMidSkipped++;

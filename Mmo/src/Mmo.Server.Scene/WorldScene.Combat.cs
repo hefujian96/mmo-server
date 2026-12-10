@@ -262,7 +262,12 @@ public sealed partial class WorldScene
         {
             case AiState.Idle:
             {
-                // 找最近的敌对目标
+                // 找目标有冷却 + 按 worldId 错峰：同屏几百人时这一步是 O(怪 × 人)，
+                // 每 400~800ms 一次就够（aggro 反应慢 0.5s 玩家几乎无感）。
+                if (nowMs < m.NextSearchMs) break;
+
+                m.NextSearchMs = nowMs + 400L + (m.WorldId & 7) * 55L;
+
                 var target = FindNearestPlayer(m, tpl.AggroRange);
                 if (target != null)
                 {
@@ -1296,8 +1301,12 @@ public sealed partial class WorldScene
 
                 long pid = ((PlayerEntity)n.Entity).PlayerId;
 
-                // Phase 3：怪物状态也按距离分档（近 5Hz / 中 2.5Hz / 远 1Hz）
+                // 怪物状态也按距离分档（近 5Hz / 中 2.5Hz / 远 1Hz），并在拥塞时按距离裁剪。
                 var tier = TierOf(n, node);
+                byte cong = _downlink.CongestionLevel(pid);
+                if (cong > 0 && tier == LodTier.Far) { _congCulled++; continue; }
+                if (cong > 1 && tier == LodTier.Mid) { _congCulled++; continue; }
+
                 if (!IsDue(tier, seq, (int)(pid & 7)))
                 {
                     if (tier == LodTier.Mid) _lodMidSkipped++;
@@ -1408,8 +1417,9 @@ public sealed partial class WorldScene
 
     private PlayerEntity FindNearestPlayer(MonsterEntity m, float range)
     {
-        PlayerEntity best = null;
-        float bestSq = range * range;
+        // 只需要"仇恨范围内有没有人"，不强求最近：
+        // 找到第一个就返回，避免同屏几百人时把 3×3 内所有候选都算一遍距离。
+        float r2 = range * range;
 
         _grid.Query9(m.Node, _nodeBuf0);
         for (int i = 0; i < _nodeBuf0.Count; i++)
@@ -1420,11 +1430,10 @@ public sealed partial class WorldScene
             var p = (PlayerEntity)n.Entity;
             if (!p.IsAlive) continue;
 
-            float d = MonsterEntity.DistanceSq(m.X, m.Z, p.X, p.Z);
-            if (d < bestSq) { bestSq = d; best = p; }
+            if (MonsterEntity.DistanceSq(m.X, m.Z, p.X, p.Z) <= r2) return p;
         }
 
-        return best;
+        return null;
     }
 
     private AoiNode NodeOf(ICombatEntity e)

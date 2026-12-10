@@ -44,6 +44,18 @@ public static class StatePacketWriter
     /// </summary>
     public static byte[] Encode(EntityState[] states, int count, uint serverTick, ref int[] sizeBuf)
     {
+        int len = Measure(states, count, serverTick, ref sizeBuf);
+        var dst = new byte[len];
+        Encode(states, count, serverTick, ref sizeBuf, dst);
+        return dst;
+    }
+
+    /// <summary>
+    /// 先量出编码后的精确长度（写进调用方的复用缓冲），用于从池里租一个**恰好大小**的数组，
+    /// 避免每包 `new byte[len]`（3000 人同屏时约 3 万次/秒、40MB/s）。
+    /// </summary>
+    public static int Measure(EntityState[] states, int count, uint serverTick, ref int[] sizeBuf)
+    {
         if (states == null) { count = 0; }
         else if (count > states.Length) count = states.Length;
 
@@ -58,8 +70,21 @@ public static class StatePacketWriter
             bodyLen += 1 + VarintSize((uint)len) + len;
         }
         bodyLen += 1 + VarintSize(serverTick);   // ServerTick：tag + varint
+        return bodyLen;
+    }
 
-        var dst = new byte[bodyLen];
+    /// <summary>
+    /// 编码进调用方提供的缓冲（长度必须等于 <see cref="Measure"/> 的结果）。
+    /// 返回实际写入长度；缓冲长度不匹配返回 -1。
+    /// </summary>
+    public static int Encode(EntityState[] states, int count, uint serverTick, ref int[] sizeBuf, byte[] dst)
+    {
+        int expected = Measure(states, count, serverTick, ref sizeBuf);
+        if (dst == null || dst.Length != expected) return -1;
+
+        if (states == null) count = 0;
+        else if (count > states.Length) count = states.Length;
+
         int pos = 0;
 
         for (int i = 0; i < count; i++)
@@ -72,7 +97,7 @@ public static class StatePacketWriter
         dst[pos++] = TagServerTick;
         pos = WriteVarint(dst, pos, serverTick);
 
-        return dst;
+        return pos;
     }
 
     private static int EntitySize(EntityState s)

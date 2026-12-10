@@ -299,6 +299,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         $"oversize={Interlocked.Read(ref _oversizeItems)} encodeFail={Interlocked.Read(ref _encodeFailed)} " +
         $"payloadRejected={Interlocked.Read(ref _payloadRejected)} " +
         $"congested={_congested.Count} routes={_routes.Count} " +
+                   $"poolHit={Interlocked.Read(ref _poolHit)} poolMiss={Interlocked.Read(ref _poolMiss)} pooled={_pooledBodies} " +
         $"rpcAvgMs={AvgRpcMs():F1} rpcMaxMs={TicksToMs(Interlocked.Read(ref _rpcMaxTicks)):F1} " +
         $"gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} " +
         $"gcPauseMs={GC.GetTotalPauseDuration().TotalMilliseconds:F0} heapMB={GC.GetTotalMemory(false) >> 20} " +
@@ -597,22 +598,27 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>
     /// 已经编码好的包体直接入队（状态包走手写编码器，见 <see cref="StatePacketWriter"/>）。
     /// </summary>
-    private bool SendEncoded(long playerId, uint msgId, byte[] body)
+    private bool SendEncoded(long playerId, uint msgId, byte[] body, bool owned = false)
     {
         if (!ShouldSend(playerId, msgId))
         {
             Interlocked.Increment(ref _throttled);
             Interlocked.Increment(ref StatOf(msgId).Throttled);
+            if (owned) ReturnBody(body);
             return false;
         }
 
-        if (!TryReserveQueueSlot(msgId)) return false;
+        if (!TryReserveQueueSlot(msgId))
+        {
+            if (owned) ReturnBody(body);
+            return false;
+        }
 
-        EnqueueEncoded(playerId, msgId, body);
+        EnqueueEncoded(playerId, msgId, body, owned);
         return true;
     }
 
-    private void EnqueueEncoded(long playerId, uint msgId, byte[] body)
+    private void EnqueueEncoded(long playerId, uint msgId, byte[] body, bool owned = false)
     {
         _queue.Enqueue(new GatewayPushItem
         {
@@ -620,12 +626,52 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             MsgId = msgId,
             Body = body,
             EnqueuedMs = Environment.TickCount64,
+            Owned = owned,
         });
         Interlocked.Increment(ref _pending);
         StatEnqueue(StatOf(msgId), body.Length);
 
         // 只有积压到"突发阈值"才提前叫醒；平时让 flusher 攒满合并窗口再切，批次才装得满。
         if (Interlocked.Add(ref _queuedBytes, body.Length) >= BurstWakeBytes) SignalFlusher();
+    }
+
+    // ================================================================
+    //  body 池（状态包专用）
+    //
+    //  状态包是每玩家每 100ms 一个 `new byte[len]`：3000 人同屏时约 3 万次/秒、40MB/s，
+    //  是场景进程 GC 的最大来源。按"精确长度"分桶回收（wire 是 protobuf，长度必须精确），
+    //  发送完成/被丢弃时归还，能显著降低分配速率与 GC 暂停。
+    // ================================================================
+
+    private readonly ConcurrentDictionary<int, ConcurrentQueue<byte[]>> _bodyPool = new();
+    private int _pooledBodies;
+    private long _poolHit, _poolMiss;
+
+    private const int MaxPooledBodies = 8192;
+
+    private byte[] RentBody(int len)
+    {
+        if (_bodyPool.TryGetValue(len, out var q) && q.TryDequeue(out var b))
+        {
+            Interlocked.Decrement(ref _pooledBodies);
+            Interlocked.Increment(ref _poolHit);
+            return b;
+        }
+
+        Interlocked.Increment(ref _poolMiss);
+        return new byte[len];
+    }
+
+    private void ReturnBody(byte[] body)
+    {
+        if (body == null || body.Length == 0) return;
+        if (Interlocked.Increment(ref _pooledBodies) > MaxPooledBodies)
+        {
+            Interlocked.Decrement(ref _pooledBodies);
+            return;
+        }
+
+        _bodyPool.GetOrAdd(body.Length, _ => new ConcurrentQueue<byte[]>()).Enqueue(body);
     }
 
     /// <summary>叫醒 flusher。高频入队时最多只挂一个待处理信号，避免每次都 Release。</summary>
@@ -755,10 +801,19 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
             // 手写编码（protobuf-net 在这个包上约 30µs，手写 3~5µs）。
             // 状态包是下行编码的大头：1800 人时占场景帧 28%。
-            var body = StatePacketWriter.Encode(states, count, serverTick, ref _stateSizeBuf);
+            // 先量长度 → 从池里租恰好大小的缓冲 → 直接编码进去（避免每包 new byte[]）。
+            int bodyLen = StatePacketWriter.Measure(states, count, serverTick, ref _stateSizeBuf);
+            var body = RentBody(bodyLen);
+
+            if (StatePacketWriter.Encode(states, count, serverTick, ref _stateSizeBuf, body) != bodyLen)
+            {
+                ReturnBody(body);
+                Interlocked.Increment(ref _encodeFailed);
+                continue;
+            }
 
             // 统计"真正入队"的包；被水位丢掉的不要算进 statePkts（否则监控会虚高）
-            if (SendEncoded(kv.Key, Msg.ResEntityStates, body))
+            if (SendEncoded(kv.Key, Msg.ResEntityStates, body, owned: true))
             {
                 Interlocked.Increment(ref _statePackets);
                 Interlocked.Add(ref _stateEntities, count);
@@ -1023,6 +1078,16 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         return CongestionPolicy.ShouldSend(Volatile.Read(ref st.Level), ref st.Tick);
     }
 
+    /// <summary>
+    /// 该玩家当前的拥塞等级（0=正常 1=半速 2=四分之一速）。
+    /// <para>
+    /// 场景在 Stage 阶段用它做"按距离裁剪"：拥塞时远距离实体直接不再产生状态更新，
+    /// 比等到编码完再整包丢弃更省 CPU/带宽，客户端体验也更好（近处仍然流畅）。
+    /// </para>
+    /// </summary>
+    public byte CongestionLevel(long playerId)
+        => _congested.TryGetValue(playerId, out var st) ? Volatile.Read(ref st.Level) : (byte)0;
+
     private byte[] EncodeBody(uint msgId, IMessage msg)
     {
         int n = _codec.Encode(msgId, 0, Mmo.Shared.Protocol.Channel.Reliable, msg, _scratch);
@@ -1261,7 +1326,10 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             Interlocked.Add(ref _dropped, count);
             Interlocked.Add(ref _pending, -count);
             for (int i = 0; i < count; i++)
+            {
                 Interlocked.Increment(ref StatOf(shard.Items[i].MsgId).Dropped);
+                if (shard.Items[i].Owned) ReturnBody(shard.Items[i].Body);
+            }
             Log.Warn($"[scene-downlink] 网关 {sender.Key} 发送队列已满，丢弃 {count} 条（{batchBytes}B）");
         }
 
@@ -1396,6 +1464,10 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         {
             Interlocked.Add(ref _pending, -count);
             Interlocked.Decrement(ref _senderQueueDepth);
+
+            // 状态包 body 是池化的：发送完成（成功或失败）后归还。
+            for (int i = 0; i < count; i++)
+                if (batch.Items[i].Owned) ReturnBody(batch.Items[i].Body);
 
             long dt = Stopwatch.GetTimestamp() - t0;
             Interlocked.Increment(ref _rpcCalls);

@@ -56,6 +56,15 @@ public sealed class MonsterEntity : ICombatEntity
     /// <summary>下一次允许攻击的时间（ms）。</summary>
     public long NextAttackMs;
 
+    /// <summary>
+    /// 下一次允许"找目标"的时间（ms）。
+    /// <para>
+    /// 同屏几百人时，每只 idle 怪每次 AI tick 都做 Query9 + 遍历全部候选，
+    /// 成本是 O(怪物数 × 同屏人数)。加冷却 + 按 worldId 错峰后降到 1/3~1/5。
+    /// </para>
+    /// </summary>
+    public long NextSearchMs;
+
     /// <summary>死亡后重生的时间（ms）；0 = 未安排。</summary>
     public long RespawnAtMs;
 
