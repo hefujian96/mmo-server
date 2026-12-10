@@ -76,12 +76,21 @@ public static class StatePacketWriter
     /// <summary>
     /// 编码进调用方提供的缓冲（长度必须等于 <see cref="Measure"/> 的结果）。
     /// 返回实际写入长度；缓冲长度不匹配返回 -1。
+    /// <para>内部会再量一次，适合"不信任调用方 sizeBuf"的场景；热路径请用 <see cref="Write"/>。</para>
     /// </summary>
     public static int Encode(EntityState[] states, int count, uint serverTick, ref int[] sizeBuf, byte[] dst)
     {
         int expected = Measure(states, count, serverTick, ref sizeBuf);
         if (dst == null || dst.Length != expected) return -1;
+        return Write(states, count, serverTick, ref sizeBuf, dst);
+    }
 
+    /// <summary>
+    /// 热路径：调用方**必须先调用 <see cref="Measure"/>**（<paramref name="sizeBuf"/> 已填好），
+    /// 这里只做一遍写入，避免同一次编码量三遍长度。
+    /// </summary>
+    public static int Write(EntityState[] states, int count, uint serverTick, ref int[] sizeBuf, byte[] dst)
+    {
         if (states == null) count = 0;
         else if (count > states.Length) count = states.Length;
 

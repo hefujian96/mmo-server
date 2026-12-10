@@ -805,7 +805,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             int bodyLen = StatePacketWriter.Measure(states, count, serverTick, ref _stateSizeBuf);
             var body = RentBody(bodyLen);
 
-            if (StatePacketWriter.Encode(states, count, serverTick, ref _stateSizeBuf, body) != bodyLen)
+            if (StatePacketWriter.Write(states, count, serverTick, ref _stateSizeBuf, body) != bodyLen)
             {
                 ReturnBody(body);
                 Interlocked.Increment(ref _encodeFailed);
