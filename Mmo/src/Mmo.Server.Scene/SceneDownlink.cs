@@ -598,7 +598,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>
     /// 已经编码好的包体直接入队（状态包走手写编码器，见 <see cref="StatePacketWriter"/>）。
     /// </summary>
-    private bool SendEncoded(long playerId, uint msgId, byte[] body, bool owned = false)
+    private bool SendEncoded(long playerId, uint msgId, byte[] body, bool owned = false, int bodyLen = -1)
     {
         if (!ShouldSend(playerId, msgId))
         {
@@ -614,25 +614,28 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             return false;
         }
 
-        EnqueueEncoded(playerId, msgId, body, owned);
+        EnqueueEncoded(playerId, msgId, body, owned, bodyLen);
         return true;
     }
 
-    private void EnqueueEncoded(long playerId, uint msgId, byte[] body, bool owned = false)
+    private void EnqueueEncoded(long playerId, uint msgId, byte[] body, bool owned = false, int bodyLen = -1)
     {
+        int len = bodyLen > 0 ? bodyLen : body.Length;
+
         _queue.Enqueue(new GatewayPushItem
         {
             PlayerId = playerId,
             MsgId = msgId,
             Body = body,
+            BodyLen = len,
             EnqueuedMs = Environment.TickCount64,
             Owned = owned,
         });
         Interlocked.Increment(ref _pending);
-        StatEnqueue(StatOf(msgId), body.Length);
+        StatEnqueue(StatOf(msgId), len);
 
         // 只有积压到"突发阈值"才提前叫醒；平时让 flusher 攒满合并窗口再切，批次才装得满。
-        if (Interlocked.Add(ref _queuedBytes, body.Length) >= BurstWakeBytes) SignalFlusher();
+        if (Interlocked.Add(ref _queuedBytes, len) >= BurstWakeBytes) SignalFlusher();
     }
 
     // ================================================================
@@ -647,11 +650,14 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     private int _pooledBodies;
     private long _poolHit, _poolMiss;
 
-    private const int MaxPooledBodies = 8192;
+    private const int MaxPooledBodies = 16384;
 
-    private byte[] RentBody(int len)
+    /// <summary>状态包缓冲按 64B 分档：长度种类从数百降到几十，池命中率显著提高，平均浪费 ~32B。</summary>
+    private static int BucketSize(int len) => (len + 63) & ~63;
+
+    private byte[] RentBody(int bucket)
     {
-        if (_bodyPool.TryGetValue(len, out var q) && q.TryDequeue(out var b))
+        if (_bodyPool.TryGetValue(bucket, out var q) && q.TryDequeue(out var b))
         {
             Interlocked.Decrement(ref _pooledBodies);
             Interlocked.Increment(ref _poolHit);
@@ -659,7 +665,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         }
 
         Interlocked.Increment(ref _poolMiss);
-        return new byte[len];
+        return new byte[bucket];
     }
 
     private void ReturnBody(byte[] body)
@@ -803,7 +809,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             // 状态包是下行编码的大头：1800 人时占场景帧 28%。
             // 先量长度 → 从池里租恰好大小的缓冲 → 直接编码进去（避免每包 new byte[]）。
             int bodyLen = StatePacketWriter.Measure(states, count, serverTick, ref _stateSizeBuf);
-            var body = RentBody(bodyLen);
+            var body = RentBody(BucketSize(bodyLen));
 
             if (StatePacketWriter.Write(states, count, serverTick, ref _stateSizeBuf, body) != bodyLen)
             {
@@ -813,7 +819,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             }
 
             // 统计"真正入队"的包；被水位丢掉的不要算进 statePkts（否则监控会虚高）
-            if (SendEncoded(kv.Key, Msg.ResEntityStates, body, owned: true))
+            if (SendEncoded(kv.Key, Msg.ResEntityStates, body, owned: true, bodyLen: bodyLen))
             {
                 Interlocked.Increment(ref _statePackets);
                 Interlocked.Add(ref _stateEntities, count);
@@ -1213,7 +1219,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         while (totalItems < RoundItemCap && totalBytes < RoundByteCap && _queue.TryDequeue(out var it))
         {
-            Interlocked.Add(ref _queuedBytes, -(it.Body?.Length ?? 0));
+            Interlocked.Add(ref _queuedBytes, -ItemLen(it));
 
             if (it.Body == null)
             {
@@ -1420,7 +1426,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
         int batchBytes = 0;
         for (int i = 0; i < batch.Items.Length; i++)
-            batchBytes += PushBatchBudget.ItemBytes(batch.Items[i].Body?.Length ?? 0);
+            batchBytes += PushBatchBudget.ItemBytes(ItemLen(batch.Items[i]));
 
         long t0 = Stopwatch.GetTimestamp();
 
@@ -1475,6 +1481,10 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             if (dt > Interlocked.Read(ref _rpcMaxTicks)) Interlocked.Exchange(ref _rpcMaxTicks, dt);
         }
     }
+
+    /// <summary>一条推送的真实 payload 长度（Body 可能是按 64B 分档租来的更大缓冲）。</summary>
+    private static int ItemLen(in GatewayPushItem it)
+        => it.BodyLen > 0 ? it.BodyLen : (it.Body?.Length ?? 0);
 
     public void Dispose()
     {

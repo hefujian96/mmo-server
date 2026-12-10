@@ -17,7 +17,7 @@ namespace Mmo.Server.Gateway.Rpc;
 public sealed class GatewayPushServer : IDisposable
 {
     private readonly RpcServer _server;
-    private readonly Action<long, uint, byte[]> _deliver;
+    private readonly Action<long, uint, byte[], int> _deliver;
 
     private long _batches;
     private long _items;
@@ -31,7 +31,7 @@ public sealed class GatewayPushServer : IDisposable
     private long _bytes;
     private long _maxBytes;
 
-    public GatewayPushServer(int port, Action<long, uint, byte[]> deliver)
+    public GatewayPushServer(int port, Action<long, uint, byte[], int> deliver)
     {
         _deliver = deliver;
         _server = new RpcServer("gatewayrpc", port);
@@ -83,7 +83,7 @@ public sealed class GatewayPushServer : IDisposable
         for (int i = 0; i < items.Length; i++)
         {
             var it = items[i];
-            try { _deliver(it.PlayerId, it.MsgId, it.Body); }
+            try { _deliver(it.PlayerId, it.MsgId, it.Body, it.BodyLen); }
             catch (Exception ex)
             {
                 _missed++;

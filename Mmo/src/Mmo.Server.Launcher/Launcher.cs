@@ -86,7 +86,7 @@ public sealed class Launcher
 
         // ---- 场景反向推送入口 ----
         _pushServer = new GatewayPushServer(_cfg.GatewayRpcPort,
-            (pid, msgId, body) => _gateway.PushRaw(pid, msgId, body));
+            (pid, msgId, body, bodyLen) => _gateway.PushRaw(pid, msgId, body, bodyLen));
         _pushServer.Start();
 
         // 网关注册表：报自己的**游戏端口**和连接数，/enter 会选最闲的一台

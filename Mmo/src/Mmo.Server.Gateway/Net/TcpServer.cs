@@ -51,11 +51,24 @@ public sealed class TcpConnection
     private readonly Socket _socket;
     private readonly Pipe _recvPipe;
 
+    /// <summary>一帧待发送数据：Buffer 可能来自 ArrayPool（比 Length 大），发送完要归还。</summary>
+    public readonly struct SendFrame
+    {
+        public readonly byte[] Buffer;
+        public readonly int Length;
+        public readonly bool Pooled;
+
+        public SendFrame(byte[] buffer, int length, bool pooled)
+        {
+            Buffer = buffer; Length = length; Pooled = pooled;
+        }
+    }
+
     /// <summary>可丢帧（怪物状态/实体进出/位置同步）。队列满就丢。</summary>
-    private readonly Chan.Channel<byte[]> _sendQueue;
+    private readonly Chan.Channel<SendFrame> _sendQueue;
 
     /// <summary>关键帧（交易/邮件/背包/选角/进图结果）。永不丢弃，积压过多改为断线。</summary>
-    private readonly Chan.Channel<byte[]> _criticalQueue;
+    private readonly Chan.Channel<SendFrame> _criticalQueue;
 
     /// <summary>两个队列共用一条唤醒信号，避免发送循环分别等两个 Channel。</summary>
     private readonly SemaphoreSlim _sendSignal = new(0);
@@ -84,14 +97,14 @@ public sealed class TcpConnection
             resumeWriterThreshold: 32 * 1024,
             minimumSegmentSize: RecvChunkSize));
 
-        _sendQueue = Chan.Channel.CreateUnbounded<byte[]>(new Chan.UnboundedChannelOptions
+        _sendQueue = Chan.Channel.CreateUnbounded<SendFrame>(new Chan.UnboundedChannelOptions
         {
             SingleReader = true,
             SingleWriter = false,
             AllowSynchronousContinuations = false,
         });
 
-        _criticalQueue = Chan.Channel.CreateUnbounded<byte[]>(new Chan.UnboundedChannelOptions
+        _criticalQueue = Chan.Channel.CreateUnbounded<SendFrame>(new Chan.UnboundedChannelOptions
         {
             SingleReader = true,
             SingleWriter = false,
@@ -113,28 +126,32 @@ public sealed class TcpConnection
     // ================================================================
 
     /// <summary>入队一帧（可丢）。队列满时丢弃并计数，**不阻塞调用方**。</summary>
-    public void Send(byte[] frame)
+    public bool Send(byte[] frame, int length = -1, bool pooled = false)
     {
-        if (frame == null || frame.Length == 0) return;
-        if (IsClosed) return;
+        if (length < 0) length = frame?.Length ?? 0;
+        if (frame == null || length == 0) { ReturnIfPooled(frame, pooled); return false; }
+        if (IsClosed) { ReturnIfPooled(frame, pooled); return false; }
 
         if (Interlocked.Increment(ref _pendingSends) > MaxPendingFrames)
         {
             Interlocked.Decrement(ref _pendingSends);
             Interlocked.Increment(ref _dropped);
             Metrics.FrameDrop();
-            return;
+            ReturnIfPooled(frame, pooled);
+            return false;
         }
 
-        if (!_sendQueue.Writer.TryWrite(frame))
+        if (!_sendQueue.Writer.TryWrite(new SendFrame(frame, length, pooled)))
         {
             Interlocked.Decrement(ref _pendingSends);
             Interlocked.Increment(ref _dropped);
             Metrics.FrameDrop();
-            return;
+            ReturnIfPooled(frame, pooled);
+            return false;
         }
 
         _sendSignal.Release();
+        return true;
     }
 
     /// <summary>
@@ -144,28 +161,37 @@ public sealed class TcpConnection
     /// 此时**断开连接**比无限占内存更安全（客户端重连后会重新拉取状态）。
     /// </para>
     /// </summary>
-    public void SendCritical(byte[] frame)
+    public bool SendCritical(byte[] frame, int length = -1, bool pooled = false)
     {
-        if (frame == null || frame.Length == 0) return;
-        if (IsClosed) return;
+        if (length < 0) length = frame?.Length ?? 0;
+        if (frame == null || length == 0) { ReturnIfPooled(frame, pooled); return false; }
+        if (IsClosed) { ReturnIfPooled(frame, pooled); return false; }
 
-        long pending = Interlocked.Add(ref _pendingCriticalBytes, frame.Length);
+        long pending = Interlocked.Add(ref _pendingCriticalBytes, length);
 
         if (pending > MaxCriticalBytes)
         {
-            Interlocked.Add(ref _pendingCriticalBytes, -frame.Length);
+            Interlocked.Add(ref _pendingCriticalBytes, -length);
             Log.Warn($"[conn {Id}] 关键消息积压 {pending} 字节，判定客户端不消费，断开");
             Close();
-            return;
+            ReturnIfPooled(frame, pooled);
+            return false;
         }
 
-        if (!_criticalQueue.Writer.TryWrite(frame))
+        if (!_criticalQueue.Writer.TryWrite(new SendFrame(frame, length, pooled)))
         {
-            Interlocked.Add(ref _pendingCriticalBytes, -frame.Length);
-            return;
+            Interlocked.Add(ref _pendingCriticalBytes, -length);
+            ReturnIfPooled(frame, pooled);
+            return false;
         }
 
         _sendSignal.Release();
+        return true;
+    }
+
+    private static void ReturnIfPooled(byte[] frame, bool pooled)
+    {
+        if (pooled && frame != null) ArrayPool<byte>.Shared.Return(frame);
     }
 
     private async Task SendLoopAsync()
@@ -195,28 +221,40 @@ public sealed class TcpConnection
     }
 
     /// <summary>把一个队列里的帧攒批发完。</summary>
-    private async Task DrainQueueAsync(Chan.ChannelReader<byte[]> reader, List<ArraySegment<byte>> batch, bool critical)
+    private async Task DrainQueueAsync(Chan.ChannelReader<SendFrame> reader, List<ArraySegment<byte>> batch, bool critical)
     {
+        var pooled = new List<byte[]>(MaxBatchFrames);
+
         while (!IsClosed)
         {
             batch.Clear();
+            pooled.Clear();
             int bytes = 0;
 
             while (batch.Count < MaxBatchFrames
                    && bytes < MaxBatchBytes
                    && reader.TryRead(out var frame))
             {
-                batch.Add(new ArraySegment<byte>(frame));
+                batch.Add(new ArraySegment<byte>(frame.Buffer, 0, frame.Length));
                 bytes += frame.Length;
+                if (frame.Pooled) pooled.Add(frame.Buffer);
             }
 
             if (batch.Count == 0) return;
 
-            // 一次 syscall 写多帧（Windows 上走 WSASend 的分散聚合）
-            if (batch.Count == 1)
-                await _socket.SendAsync(batch[0], SocketFlags.None).ConfigureAwait(false);
-            else
-                await _socket.SendAsync(batch, SocketFlags.None).ConfigureAwait(false);
+            try
+            {
+                // 一次 syscall 写多帧（Windows 上走 WSASend 的分散聚合）
+                if (batch.Count == 1)
+                    await _socket.SendAsync(batch[0], SocketFlags.None).ConfigureAwait(false);
+                else
+                    await _socket.SendAsync(batch, SocketFlags.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                // 发完（或发失败）立即归还池化帧，避免 socket 错误时泄漏
+                for (int i = 0; i < pooled.Count; i++) ArrayPool<byte>.Shared.Return(pooled[i]);
+            }
 
             if (critical) Interlocked.Add(ref _pendingCriticalBytes, -bytes);
             else Interlocked.Add(ref _pendingSends, -batch.Count);
@@ -372,6 +410,10 @@ public sealed class TcpConnection
     public void Close()
     {
         if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+
+        // 关闭时把还没发出去的池化帧归还，避免 ArrayPool 泄漏
+        while (_sendQueue.Reader.TryRead(out var f)) ReturnIfPooled(f.Buffer, f.Pooled);
+        while (_criticalQueue.Reader.TryRead(out var f)) ReturnIfPooled(f.Buffer, f.Pooled);
 
         try { _sendQueue.Writer.TryComplete(); } catch { }
         try { _criticalQueue.Writer.TryComplete(); } catch { }

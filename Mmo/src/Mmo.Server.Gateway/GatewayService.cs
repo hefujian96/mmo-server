@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -648,19 +649,13 @@ public sealed partial class GatewayService : IClientDownlink
     /// 场景进程推来的原始包体，网关只负责套上帧头写回客户端。
     /// <para>这里不做任何业务判断——网关在这一步是纯粹的"管道"。</para>
     /// </summary>
-    public void PushRaw(long playerId, uint msgId, byte[] body)
+    public void PushRaw(long playerId, uint msgId, byte[] body, int bodyLen = -1)
     {
         var session = _sessions.GetByPlayer(playerId);
         if (session?.Conn == null || session.Conn.IsClosed) return;
 
-        int bodyLen = body?.Length ?? 0;
-        var frame = new byte[FrameHeader.Size + bodyLen];
-
-        var header = new FrameHeader(
-            (uint)frame.Length, msgId, 0, FrameHeader.CurrentVersion, (byte)Channel.Reliable, 0, 0);
-        header.WriteTo(frame);
-
-        if (bodyLen > 0) Buffer.BlockCopy(body, 0, frame, FrameHeader.Size, bodyLen);
+        if (bodyLen <= 0) bodyLen = body?.Length ?? 0;
+        int frameLen = FrameHeader.Size + bodyLen;
 
         // 进图期间先缓存：否则 AOI 首帧（数据面 7002）可能抢在 ResEnterScene（控制面）之前到达客户端，
         // 客户端会先收到一堆实体、后知道自己的 WorldId。
@@ -668,8 +663,11 @@ public sealed partial class GatewayService : IClientDownlink
         {
             if (session.Entering)
             {
-                session.EnterBuffer.Enqueue((msgId, frame));
-                session.EnterBufferBytes += frame.Length;
+                var buffered = new byte[frameLen];
+                WriteFrame(buffered, frameLen, msgId, body, bodyLen);
+
+                session.EnterBuffer.Enqueue((msgId, buffered));
+                session.EnterBufferBytes += buffered.Length;
                 Metrics.EnterBufferedInc();
 
                 while (session.EnterBufferBytes > Session.EnterBufferLimit && session.EnterBuffer.Count > 1)
@@ -681,8 +679,24 @@ public sealed partial class GatewayService : IClientDownlink
                 return;
             }
 
-            SendFrame(session, msgId, frame);
+            // 非进图：从 ArrayPool 租帧缓冲，发送完成后由 TcpConnection 归还（省掉每次推送一次 new byte[]）
+            var frame = ArrayPool<byte>.Shared.Rent(frameLen);
+            WriteFrame(frame, frameLen, msgId, body, bodyLen);
+
+            if (!SendFrame(session, msgId, frame, frameLen, pooled: true))
+            {
+                // 连接已关/队列满：SendFrame 内部已经在丢弃路径归还；这里只是兜底
+            }
         }
+    }
+
+    private static void WriteFrame(byte[] frame, int frameLen, uint msgId, byte[] body, int bodyLen)
+    {
+        var header = new FrameHeader(
+            (uint)frameLen, msgId, 0, FrameHeader.CurrentVersion, (byte)Channel.Reliable, 0, 0);
+        header.WriteTo(frame);
+
+        if (bodyLen > 0) Buffer.BlockCopy(body, 0, frame, FrameHeader.Size, bodyLen);
     }
     /// <summary>
     /// 高频状态/表现包：**允许丢**（丢了下一次同步会补上）。
@@ -693,10 +707,12 @@ public sealed partial class GatewayService : IClientDownlink
     /// </para>
     /// </summary>
     private static void SendFrame(Session session, uint msgId, byte[] frame)
-    {
-        if (Msg.IsDiscardableDownlink(msgId)) session.Conn.Send(frame);
-        else session.Conn.SendCritical(frame);
-    }
+        => SendFrame(session, msgId, frame, frame.Length, pooled: false);
+
+    private static bool SendFrame(Session session, uint msgId, byte[] frame, int length, bool pooled)
+        => Msg.IsDiscardableDownlink(msgId)
+            ? session.Conn.Send(frame, length, pooled)
+            : session.Conn.SendCritical(frame, length, pooled);
 
     public void Send(Session session, uint msgId, IMessage msg)
     {

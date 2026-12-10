@@ -1283,6 +1283,11 @@ public sealed partial class WorldScene
         // 广播序号（每 4 tick 一次），LOD 分频要用它而不是 Frame（见 IsDue 注释）
         long seq = Frame >> 2;
 
+        // 第一步：把"有变化"的怪按 AOI 格分组。
+        // 同一格里的怪，3×3 覆盖的玩家集合完全相同，所以 Query9 每格只做一次。
+        _monsterCellGroups.Clear();
+        _monsterCellKeys.Clear();
+
         for (int i = 0; i < _monsterList.Count; i++)
         {
             var m = _monsterList[i];
@@ -1291,49 +1296,73 @@ public sealed partial class WorldScene
             // 2Hz 之上再加一层：HP/AI/目标/位置都没变的怪直接跳过
             if (!MonsterStateChanged(m)) continue;
 
-            var node = m.Node;
-            _broadcastIds.Clear();
-            _grid.Query9(node, _nodeBuf0);
-            for (int k = 0; k < _nodeBuf0.Count; k++)
+            long key = ((long)m.Node.CellX << 32) ^ (uint)m.Node.CellZ;
+            if (!_monsterCellGroups.TryGetValue(key, out var list))
             {
-                var n = _nodeBuf0[k];
-                if (n.Kind != EntityKind.Player) continue;
-
-                long pid = ((PlayerEntity)n.Entity).PlayerId;
-
-                // 怪物状态也按距离分档（近 5Hz / 中 2.5Hz / 远 1Hz），并在拥塞时按距离裁剪。
-                var tier = TierOf(n, node);
-                byte cong = _downlink.CongestionLevel(pid);
-                if (cong > 0 && tier == LodTier.Far) { _congCulled++; continue; }
-                if (cong > 1 && tier == LodTier.Mid) { _congCulled++; continue; }
-
-                if (!IsDue(tier, seq, (int)(pid & 7)))
-                {
-                    if (tier == LodTier.Mid) _lodMidSkipped++;
-                    else _lodFarSkipped++;
-                    continue;
-                }
-
-                _broadcastIds.Add(pid);
+                list = new List<MonsterEntity>(8);
+                _monsterCellGroups[key] = list;
+                _monsterCellKeys.Add(key);
             }
 
-            if (_broadcastIds.Count == 0) continue;
+            list.Add(m);
+        }
 
-            m.LastSentHp = m.Hp;
-            m.LastSentAi = (byte)m.Ai;
-            m.LastSentTarget = m.TargetWorldId;
-            m.LastSentX = m.X;
-            m.LastSentZ = m.Z;
+        // 第二步：每格查一次 3×3，再对该格的怪逐个筛观察者。
+        // 原来每只怪都 Query9 一次，同屏 1800 人时是 O(怪×人) 的灾难。
+        for (int c = 0; c < _monsterCellKeys.Count; c++)
+        {
+            var list = _monsterCellGroups[_monsterCellKeys[c]];
+            _grid.Query9(list[0].Node, _nodeBuf0);
 
-            // 不直接发 ResMonsterState，写入各观察者的 outbox，由 100ms 聚合包统一发
-            for (int k = 0; k < _broadcastIds.Count; k++)
+            for (int j = 0; j < list.Count; j++)
             {
-                _downlink.StageMonster(_broadcastIds[k], m.WorldId, m.X, m.Z, m.Dir,
-                                       m.Hp, (byte)m.Ai, m.TargetWorldId);
+                var m = list[j];
+                var node = m.Node;
+
+                _broadcastIds.Clear();
+                for (int k = 0; k < _nodeBuf0.Count; k++)
+                {
+                    var n = _nodeBuf0[k];
+                    if (n.Kind != EntityKind.Player) continue;
+
+                    long pid = ((PlayerEntity)n.Entity).PlayerId;
+
+                    // 怪物状态也按距离分档（近 5Hz / 中 2.5Hz / 远 1Hz），并在拥塞时按距离裁剪。
+                    var tier = TierOf(n, node);
+                    byte cong = _downlink.CongestionLevel(pid);
+                    if (cong > 0 && tier == LodTier.Far) { _congCulled++; continue; }
+                    if (cong > 1 && tier == LodTier.Mid) { _congCulled++; continue; }
+
+                    if (!IsDue(tier, seq, (int)(pid & 7)))
+                    {
+                        if (tier == LodTier.Mid) _lodMidSkipped++;
+                        else _lodFarSkipped++;
+                        continue;
+                    }
+
+                    _broadcastIds.Add(pid);
+                }
+
+                if (_broadcastIds.Count == 0) continue;
+
+                m.LastSentHp = m.Hp;
+                m.LastSentAi = (byte)m.Ai;
+                m.LastSentTarget = m.TargetWorldId;
+                m.LastSentX = m.X;
+                m.LastSentZ = m.Z;
+
+                // 不直接发 ResMonsterState，写入各观察者的 outbox，由 100ms 聚合包统一发
+                for (int k = 0; k < _broadcastIds.Count; k++)
+                {
+                    _downlink.StageMonster(_broadcastIds[k], m.WorldId, m.X, m.Z, m.Dir,
+                                           m.Hp, (byte)m.Ai, m.TargetWorldId);
+                }
             }
         }
     }
 
+    private readonly Dictionary<long, List<MonsterEntity>> _monsterCellGroups = new();
+    private readonly List<long> _monsterCellKeys = new();
     private static bool MonsterStateChanged(MonsterEntity m)
         => m.Hp != m.LastSentHp
         || (byte)m.Ai != m.LastSentAi
