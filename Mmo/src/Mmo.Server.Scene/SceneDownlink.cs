@@ -693,7 +693,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         var st = MarkDirty(playerId, worldId);
         st.Xcm = (int)(x * 100f);
         st.Zcm = (int)(z * 100f);
-        st.Dir = (short)(dir * 100f);
+        st.Dir = (int)(dir * 100f);
         // 用 OR 而不是赋值：同一周期里可能已经 Stage 过 HP，不能把标志位覆盖掉。
         st.Flags |= (byte)EntityStateFlags.Moved;
     }
@@ -719,7 +719,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         var st = MarkDirty(playerId, worldId);
         st.Xcm = (int)(x * 100f);
         st.Zcm = (int)(z * 100f);
-        st.Dir = (short)(dir * 100f);
+        st.Dir = (int)(dir * 100f);
         st.Hp = hp;
         st.AiState = aiState;
         st.TargetWorldId = targetWorldId;

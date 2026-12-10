@@ -491,6 +491,7 @@ public sealed partial class WorldScene : SceneActor
             _statMoving = 0;
             _statObsAvg = 0;
             _statViewAvg = 0;
+            _lodPressure = 0;
             return;
         }
 
@@ -505,6 +506,10 @@ public sealed partial class WorldScene : SceneActor
         _statMoving = moving;
         _statObsAvg = obs / n;
         _statViewAvg = view / n;
+
+        // 自适应 LOD 压力档：平均观察者数就是"同屏密度"的直接读数。
+        // 0=正常(10/5/2Hz) 1=拥挤(10/3.3/1.4Hz) 2=极挤(10/2.5/1Hz)
+        _lodPressure = _statObsAvg >= 220 ? 2 : _statObsAvg >= 150 ? 1 : 0;
     }
 
     /// <summary>
@@ -657,6 +662,7 @@ public sealed partial class WorldScene : SceneActor
             long mid = Interlocked.Read(ref _lodMidSkipped);
             long far = Interlocked.Read(ref _lodFarSkipped);
             sb.Append($" lodSkip={mid - _prevLodMid}/{far - _prevLodFar}");
+            sb.Append($" lodP={_lodPressure}");
             sb.Append($" castRangeFail={Interlocked.Read(ref _castRangeFail)}");
             _prevLodMid = mid;
             _prevLodFar = far;
@@ -783,6 +789,13 @@ public sealed partial class WorldScene : SceneActor
     private long _lodMidSkipped, _lodFarSkipped;
     private long _prevLodMid, _prevLodFar;
 
+    /// <summary>
+    /// 自适应 LOD 压力档（由 <see cref="UpdateDensityStats"/> 每秒刷新）：
+    /// 0 = 平均观察者 &lt;150（10/5/2Hz）；1 = ≥150（10/3.3/1.4Hz）；2 = ≥220（10/2.5/1Hz）。
+    /// <para>同屏越挤，越把"中/远距离"的更新频率压下来——中远距离玩家在屏幕上只有几个像素。</para>
+    /// </summary>
+    private int _lodPressure;
+
     /// <summary>施法因"超出距离"被拒的次数（消息乱序的温度计）。</summary>
     private long _castRangeFail;
 
@@ -801,11 +814,17 @@ public sealed partial class WorldScene : SceneActor
     /// **不能传 Frame**：位置广播只在偶数帧发生（`Frame % 2 == 0`），
     /// 用 Frame 做"每 2 帧一次"的取模会让 phase 为奇数的观察者永远不命中（玩家在别人屏幕上冻结）。
     /// <paramref name="phase"/> 打散相位，避免远处实体挤在同一帧发包。
+    /// <para>周期随 <see cref="_lodPressure"/> 自适应，同屏越挤更新越稀疏。</para>
     /// </summary>
-    private static bool IsDue(LodTier tier, long seq, int phase)
+    private bool IsDue(LodTier tier, long seq, int phase)
     {
         if (tier == LodTier.Near) return true;
-        return (seq + phase) % (tier == LodTier.Mid ? 2 : 5) == 0;
+
+        int period = tier == LodTier.Mid
+            ? (_lodPressure >= 2 ? 4 : _lodPressure == 1 ? 3 : 2)
+            : (_lodPressure >= 2 ? 10 : _lodPressure == 1 ? 7 : 5);
+
+        return (seq + phase) % period == 0;
     }
 
     private void OnCellChanged(PlayerEntity p, HashSet<long> beforeObservers)

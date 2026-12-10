@@ -69,6 +69,15 @@ public sealed partial class WorldScene
         var cfg = Config;
         if (cfg?.Spawns == null) return;
 
+        // 压测用倍率：MMO_MONSTER_MULT=10 → 每个刷新点 10 倍怪（默认 1，生产行为不变）。
+        int mult = 1;
+        var envMult = Environment.GetEnvironmentVariable("MMO_MONSTER_MULT");
+        if (!string.IsNullOrEmpty(envMult) && int.TryParse(envMult, out int mv) && mv > 0 && mv <= 50)
+            mult = mv;
+
+        const int MaxTotal = 20_000;
+        int total = 0;
+
         for (int i = 0; i < cfg.Spawns.Length; i++)
         {
             var sp = cfg.Spawns[i];
@@ -82,11 +91,12 @@ public sealed partial class WorldScene
                 continue;
             }
 
-            for (int k = 0; k < Math.Max(1, sp.MaxCount); k++)
+            int count = Math.Max(1, sp.MaxCount) * mult;
+            for (int k = 0; k < count && total < MaxTotal; k++, total++)
                 SpawnMonster(tpl, sp, i);
         }
 
-        Log.Info($"[{Name}] 刷出 {_monsters.Count} 只怪（{cfg.Spawns.Length} 个刷新点配置）");
+        Log.Info($"[{Name}] 刷出 {_monsters.Count} 只怪（{cfg.Spawns.Length} 个刷新点配置，倍率 {mult}）");
     }
 
     private MonsterEntity SpawnMonster(MonsterTemplate tpl, MonsterSpawn sp, int spawnIndex)

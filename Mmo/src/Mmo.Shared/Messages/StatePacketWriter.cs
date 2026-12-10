@@ -79,10 +79,10 @@ public static class StatePacketWriter
     {
         int n = 0;
         if (s.WorldId != 0) n += 1 + VarintSize64((ulong)s.WorldId);
-        if (s.Xcm != 0) n += 1 + VarintSize64((ulong)(long)s.Xcm);
-        if (s.Zcm != 0) n += 1 + VarintSize64((ulong)(long)s.Zcm);
-        if (s.Dir != 0) n += 1 + VarintSize64((ulong)(long)s.Dir);   // short 负数要符号扩展到 64 位
-        if (s.Hp != 0) n += 1 + VarintSize64((ulong)(long)s.Hp);
+        if (s.Xcm != 0) n += 1 + VarintSize(ZigZag(s.Xcm));
+        if (s.Zcm != 0) n += 1 + VarintSize(ZigZag(s.Zcm));
+        if (s.Dir != 0) n += 1 + VarintSize(ZigZag(s.Dir));   // zigzag：负数只占 1~2 字节
+        if (s.Hp != 0) n += 1 + VarintSize64((ulong)s.Hp);
         if (s.AiState != 0) n += 1 + VarintSize(s.AiState);
         if (s.TargetWorldId != 0) n += 1 + VarintSize64((ulong)s.TargetWorldId);
         if (s.Flags != 0) n += 1 + VarintSize(s.Flags);
@@ -100,25 +100,25 @@ public static class StatePacketWriter
         if (s.Xcm != 0)
         {
             dst[pos++] = TagXcm;
-            pos = WriteVarint(dst, pos, (ulong)(long)s.Xcm);
+            pos = WriteVarint(dst, pos, ZigZag(s.Xcm));
         }
 
         if (s.Zcm != 0)
         {
             dst[pos++] = TagZcm;
-            pos = WriteVarint(dst, pos, (ulong)(long)s.Zcm);
+            pos = WriteVarint(dst, pos, ZigZag(s.Zcm));
         }
 
         if (s.Dir != 0)
         {
             dst[pos++] = TagDir;
-            pos = WriteVarint(dst, pos, (ulong)(long)s.Dir);
+            pos = WriteVarint(dst, pos, ZigZag(s.Dir));
         }
 
         if (s.Hp != 0)
         {
             dst[pos++] = TagHp;
-            pos = WriteVarint(dst, pos, (ulong)(long)s.Hp);
+            pos = WriteVarint(dst, pos, (ulong)s.Hp);
         }
 
         if (s.AiState != 0)
@@ -141,6 +141,9 @@ public static class StatePacketWriter
 
         return pos;
     }
+
+    /// <summary>zigzag：-1→1、1→2、-6789→13577，负数不再符号扩展到 10 字节。</summary>
+    private static uint ZigZag(int v) => (uint)((v << 1) ^ (v >> 31));
 
     private static int WriteVarint(byte[] dst, int pos, ulong value)
     {

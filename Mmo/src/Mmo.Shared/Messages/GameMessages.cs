@@ -159,12 +159,12 @@ public sealed class EntityState
 {
     [ProtoMember(1)] public long WorldId;
 
-    /// <summary>厘米，避免浮点传输。</summary>
-    [ProtoMember(2)] public int Xcm;
-    [ProtoMember(3)] public int Zcm;
+    /// <summary>厘米，避免浮点传输。ZigZag：负坐标只占 2~3 字节（普通 int32 要 10 字节）。</summary>
+    [ProtoMember(2, DataFormat = DataFormat.ZigZag)] public int Xcm;
+    [ProtoMember(3, DataFormat = DataFormat.ZigZag)] public int Zcm;
 
-    /// <summary>0.01 弧度（-314~314）。</summary>
-    [ProtoMember(4)] public short Dir;
+    /// <summary>0.01 弧度（-314~314）。zigzag int32：负数不再占 10 字节。</summary>
+    [ProtoMember(4, DataFormat = DataFormat.ZigZag)] public int Dir;
 
     [ProtoMember(5)] public int Hp;
     [ProtoMember(6)] public byte AiState;
