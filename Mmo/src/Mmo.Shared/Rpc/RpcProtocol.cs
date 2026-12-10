@@ -46,6 +46,21 @@ public sealed class RpcEnvelope : IMessage
 
     /// <summary>场景分片键：<c>mapId &lt;&lt; 32 | lineId</c>。一个场景进程可托管多个场景，用它路由。</summary>
     [ProtoMember(10)] public long SceneKey { get; set; }
+
+    /// <summary>
+    /// 单向请求：服务端执行完**不回包**。
+    /// <para>
+    /// 用于"只关心到达顺序、不关心结果"的高频指令（移动/施法/攻击/拾取/设目标/心跳/背压）。
+    /// 这类请求以前也要回一个空 <c>RpcAck</c>：序列化 + 一次 syscall，1 万 CCU 时约 4 万次/秒。
+    /// </para>
+    /// </summary>
+    [ProtoMember(11)] public bool OneWay { get; set; }
+
+    /// <summary>
+    /// 幂等标记：只有带此标记的请求才进服务端结果缓存。
+    /// <para>之前是"带 OpId 就缓存"，导致每个高频请求都要拿一次全局锁、拼一次字符串。</para>
+    /// </summary>
+    [ProtoMember(12)] public bool Idempotent { get; set; }
 }
 
 public enum RpcMethod : int
@@ -186,12 +201,44 @@ public sealed class RpcServer : IDisposable
     private long _queueTicks;
     private long _dispatchCount;
 
+    // ---- 响应/单向统计（车道线程上的成本，之前完全不可见）----
+    private long _responseCount;
+    private long _oneWayCount;
+    private long _encodeTicks;
+    private long _sendTicks;
+    private long _respPayloadBytes;
+    private long _cacheHits;
+    private long _cacheStores;
+
     public double AvgQueueMs
     {
         get
         {
             long n = Interlocked.Read(ref _dispatchCount);
             return n <= 0 ? 0 : Interlocked.Read(ref _queueTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / n;
+        }
+    }
+
+    /// <summary>
+    /// 服务端侧统计：请求量 / 单向量 / 响应量 / 响应编码与发送耗时 / 响应线程分配 / 幂等缓存命中。
+    /// <para>只给日志线程读。</para>
+    /// </summary>
+    public string Stats
+    {
+        get
+        {
+            long resp = Interlocked.Read(ref _responseCount);
+            double Avg(long ticks)
+            {
+                long f = System.Diagnostics.Stopwatch.Frequency;
+                return resp <= 0 || f <= 0 ? 0 : Interlocked.Read(ref ticks) * 1_000_000.0 / f / resp;
+            }
+
+            return $"req={Interlocked.Read(ref _dispatchCount)} oneWay={Interlocked.Read(ref _oneWayCount)} " +
+                   $"resp={resp} encAvgUs={Avg(_encodeTicks):F1} sendAvgUs={Avg(_sendTicks):F1} " +
+                   $"respKB={Interlocked.Read(ref _respPayloadBytes) >> 10} " +
+                   $"cacheHit={Interlocked.Read(ref _cacheHits)} cache={Interlocked.Read(ref _cacheStores)} " +
+                   $"qAvgMs={AvgQueueMs:F1} {_lanes.Stats}";
         }
     }
 
@@ -327,34 +374,50 @@ public sealed class RpcServer : IDisposable
 
     private async Task ExecuteAsync(Socket socket, RpcEnvelope req, CancellationToken ct, long queuedAt)
     {
-        {
-            long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-            Interlocked.Increment(ref _dispatchCount);
-            Interlocked.Add(ref _queueTicks, startedAt - queuedAt);
-            try
-            {
-                var resp = await HandleAsync(req).ConfigureAwait(false);
-                resp.RequestId = req.RequestId;
-                resp.IsResponse = true;
-                resp.Service = req.Service;
-                resp.TraceId = req.TraceId;
+        long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        Interlocked.Increment(ref _dispatchCount);
+        Interlocked.Add(ref _queueTicks, startedAt - queuedAt);
 
-                var gate = _sendGates.GetOrAdd(socket, _ => new SemaphoreSlim(1, 1));
-                await gate.WaitAsync(ct).ConfigureAwait(false);
-                try { await SendAsync(socket, resp, ct).ConfigureAwait(false); }
-                finally { gate.Release(); }
-            }
-            catch (ObjectDisposedException) { }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { RpcLog.Error($"[rpc] 派发失败 {req.Method}", ex); }
+        // 单向请求：只执行，不回包。
+        // 移动/施法/攻击/拾取/设目标/心跳/背压都是这种：调用方只关心"到达顺序"，
+        // 以前每个请求都要回一个空 ack（序列化 + 一次 syscall），1 万 CCU 时约 4 万次/秒。
+        if (req.OneWay)
+        {
+            Interlocked.Increment(ref _oneWayCount);
+            try { await HandleAsync(req).ConfigureAwait(false); }
+            catch (Exception ex) { RpcLog.Error($"[rpc] 单向处理失败 {req.Method}", ex); }
+            return;
         }
+
+        try
+        {
+            var resp = await HandleAsync(req).ConfigureAwait(false);
+            resp.RequestId = req.RequestId;
+            resp.IsResponse = true;
+            resp.Service = req.Service;
+            resp.TraceId = req.TraceId;
+
+            var gate = _sendGates.GetOrAdd(socket, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try { await SendAsync(socket, resp, ct).ConfigureAwait(false); }
+            finally { gate.Release(); }
+
+            Interlocked.Increment(ref _responseCount);
+            Interlocked.Add(ref _respPayloadBytes, resp.Payload?.Length ?? 0);
+        }
+        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { RpcLog.Error($"[rpc] 派发失败 {req.Method}", ex); }
     }
 
     private async Task<RpcEnvelope> HandleAsync(RpcEnvelope req)
     {
-        // 幂等：key 必须包含 Method——同一个 OpId 用在不同方法上不能互相命中。
-        // （曾经只按 OpId 缓存，导致 SavePosition 的结果把 Offline 吞掉。）
-        string opKey = string.IsNullOrEmpty(req.OpId) ? null : req.Method + "|" + req.OpId;
+        // 幂等缓存只对**声明了 Idempotent** 的请求启用（以前是"带 OpId 就缓存"）：
+        // 高频单向/非幂等请求（移动、施法、推送）不再拼字符串、不再抢 _opLock。
+        // key 必须包含 Method——同一个 OpId 用在不同方法上不能互相命中
+        //（曾经只按 OpId 缓存，导致 SavePosition 的结果把 Offline 吞掉）。
+        bool cacheable = req.Idempotent && !req.OneWay && !string.IsNullOrEmpty(req.OpId);
+        string opKey = cacheable ? req.Method + "|" + req.OpId : null;
 
         if (opKey != null)
         {
@@ -363,6 +426,7 @@ public sealed class RpcServer : IDisposable
 
             if (cached != null)
             {
+                Interlocked.Increment(ref _cacheHits);
                 RpcLog.Debug($"[rpc] 幂等命中 {req.Service}/{req.Method} op={req.OpId}");
                 return new RpcEnvelope { Code = cached.Code, Payload = cached.Payload, IsResponse = true };
             }
@@ -395,6 +459,7 @@ public sealed class RpcServer : IDisposable
 
         if (opKey != null)
         {
+            Interlocked.Increment(ref _cacheStores);
             lock (_opLock)
             {
             _opCache[opKey] = new RpcEnvelope { Code = resp.Code, Payload = resp.Payload };
@@ -421,10 +486,14 @@ public sealed class RpcServer : IDisposable
         var scratch = System.Buffers.ArrayPool<byte>.Shared.Rent(MaxFrame);
         try
         {
+            long tEncode = System.Diagnostics.Stopwatch.GetTimestamp();
             int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, msg, scratch);
+            Interlocked.Add(ref _encodeTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tEncode);
             if (n <= 0) return;
 
+            long tSend = System.Diagnostics.Stopwatch.GetTimestamp();
             await socket.SendAsync(scratch.AsMemory(0, n), SocketFlags.None, ct).ConfigureAwait(false);
+            Interlocked.Add(ref _sendTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tSend);
         }
         finally
         {

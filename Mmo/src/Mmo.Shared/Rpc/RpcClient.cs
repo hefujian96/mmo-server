@@ -23,6 +23,9 @@ public static class RpcDiag
     /// <summary>请求体超过单帧上限、被拒绝发送的次数（必须可见，不能静默丢）。</summary>
     public static long PayloadOverflows;
 
+    /// <summary>单向发送次数（不等响应）。</summary>
+    public static long OneWaySent;
+
     private static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
     public static string Snapshot()
@@ -131,13 +134,13 @@ public sealed class RpcClient : IDisposable
 
         try
         {
-            var resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId, sceneKey).ConfigureAwait(false);
+            var resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId, idempotent, sceneKey).ConfigureAwait(false);
 
             // 超时/断连 且 幂等 → 重试一次
             if (idempotent && resp != null && resp.Code == 504)
             {
                 RpcLog.Warn($"[rpc] {_service}/{method} 超时，幂等重试一次");
-                resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId, sceneKey).ConfigureAwait(false);
+                resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId, idempotent, sceneKey).ConfigureAwait(false);
             }
 
             return resp ?? new RpcEnvelope { Code = 500, Error = "no response" };
@@ -148,7 +151,57 @@ public sealed class RpcClient : IDisposable
         }
     }
 
-    private async Task<RpcEnvelope> CallOnceAsync(RpcMethod method, IMessage req, int timeoutMs, string opId, string traceId, long sceneKey = 0)
+    /// <summary>
+    /// **单向发送**：只保证"写进 socket"，不等响应。
+    /// <para>
+    /// 用于移动/施法/攻击/拾取/设目标/心跳/背压这类"只关心到达顺序"的高频指令：
+    /// 服务端不回包，省掉每个请求一次序列化 + 一次 syscall。
+    /// </para>
+    /// <para>
+    /// 顺序保证：<see cref="SendAsync"/> 内部持发送锁写完整个帧才返回，
+    /// 调用方按队列顺序逐条 await，TCP 字节序 = 到达顺序。
+    /// </para>
+    /// </summary>
+    public async Task<bool> PostAsync(RpcMethod method, IMessage req, int timeoutMs = DefaultTimeoutMs,
+                                      string opId = null, string traceId = null, long sceneKey = 0)
+    {
+        try
+        {
+            if (!await EnsureConnectedAsync(timeoutMs).ConfigureAwait(false))
+                return false;
+
+            var payload = Serialize(req, out _);
+            if (payload == null)
+            {
+                Interlocked.Increment(ref RpcDiag.PayloadOverflows);
+                RpcLog.Error($"[rpc] {_service}/{method} 单向请求体超过单帧上限，拒绝发送", null);
+                return false;
+            }
+
+            var env = new RpcEnvelope
+            {
+                RequestId = 0,                 // 单向：不注册 pending，也不会有响应
+                Service = _service,
+                Method = (int)method,
+                Payload = payload,
+                OpId = opId ?? "",
+                TraceId = traceId ?? "",
+                SceneKey = sceneKey,
+                OneWay = true,
+            };
+
+            await SendAsync(env).ConfigureAwait(false);
+            Interlocked.Increment(ref RpcDiag.OneWaySent);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            RpcLog.Warn($"[rpc] {_service}/{method} 单向发送失败：{ex.Message}");
+            return false;
+        }
+    }
+
+    private async Task<RpcEnvelope> CallOnceAsync(RpcMethod method, IMessage req, int timeoutMs, string opId, string traceId, bool idempotent, long sceneKey = 0)
     {
         long tA = System.Diagnostics.Stopwatch.GetTimestamp();
 
@@ -180,6 +233,7 @@ public sealed class RpcClient : IDisposable
             OpId = opId ?? "",
             TraceId = traceId ?? "",
             SceneKey = sceneKey,
+            Idempotent = idempotent,
         };
 
         long tC = System.Diagnostics.Stopwatch.GetTimestamp();

@@ -14,12 +14,28 @@ namespace Mmo.Shared.Rpc;
 /// </summary>
 public static class RpcCodec
 {
+    /// <summary>
+    /// 序列化复用缓冲。**线程静态**：编码/解码不会嵌套，所以同线程复用安全。
+    /// 省掉每个响应一次 MemoryStream 分配（1 万 CCU 时约 4 万次/秒）。
+    /// </summary>
+    [ThreadStatic] private static MemoryStream _serMs;
+
     public static byte[] Serialize(IMessage msg)
     {
         if (msg == null) return Array.Empty<byte>();
-        using var ms = new MemoryStream();
+
+        var ms = _serMs ??= new MemoryStream(256);
+        ms.Position = 0;
+        ms.SetLength(0);
+
         Serializer.Serialize(ms, msg);
-        return ms.ToArray();
+
+        int len = (int)ms.Length;
+        if (len == 0) return Array.Empty<byte>();      // 全默认值消息 → 空 payload，不分配
+
+        var buf = new byte[len];
+        Buffer.BlockCopy(ms.GetBuffer(), 0, buf, 0, len);
+        return buf;
     }
 
     /// <summary>空载荷 = 全默认值消息，返回默认实例而不是 null。</summary>

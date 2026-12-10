@@ -131,12 +131,24 @@ public static class GlobalRpc
         return Serializer.Deserialize<T>(ms);
     }
 
+    /// <summary>序列化复用缓冲（线程静态，编码不嵌套）。</summary>
+    [ThreadStatic] private static MemoryStream _serMs;
+
     public static byte[] Serialize(IMessage msg)
     {
         if (msg == null) return Array.Empty<byte>();
-        using var ms = new MemoryStream();
+
+        var ms = _serMs ??= new MemoryStream(256);
+        ms.Position = 0;
+        ms.SetLength(0);
         Serializer.Serialize(ms, msg);
-        return ms.ToArray();
+
+        int len = (int)ms.Length;
+        if (len == 0) return Array.Empty<byte>();
+
+        var buf = new byte[len];
+        Buffer.BlockCopy(ms.GetBuffer(), 0, buf, 0, len);
+        return buf;
     }
 
     /// <summary>异步版本：handler 内部会投递到单线程 actor 并 await 结果。</summary>

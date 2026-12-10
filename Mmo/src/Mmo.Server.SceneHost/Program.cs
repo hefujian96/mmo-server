@@ -201,6 +201,7 @@ internal static class Program
                     foreach (var e in _scenes.Values)
                         Log.Info($"[frame] map={e.MapId} line={e.LineId} {e.Scene.FrameProfile()}");
 
+                    Log.Info($"[rpc] {_rpc.Stats}");
                     Log.Info($"[egress] {_baseEgress.Stats}");
                     Log.Info($"[metrics] {Metrics.SceneSnapshot()}| {Metrics.Snapshot()}");
                 }
@@ -311,7 +312,7 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcLeaveSceneReq>(env.Payload);
             Resolve(env).LeaveScene(pid, (LeaveReason)req.Reason);
-            return Ok(new RpcAck());
+            return Ack();
         });
 
         _rpc.Register(RpcMethod.MoveTo, env =>
@@ -319,7 +320,7 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcMoveReq>(env.Payload);
             Resolve(env).MoveTo(pid, req.X, req.Z);
-            return Ok(new RpcAck());
+            return Ack();
         });
 
         _rpc.Register(RpcMethod.CastSkill, env =>
@@ -327,7 +328,7 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcCastReq>(env.Payload);
             Resolve(env).Cast(pid, req.SkillId, req.TargetWorldId);
-            return Ok(new RpcAck());
+            return Ack();
         });
 
         _rpc.Register(RpcMethod.MeleeAttack, env =>
@@ -335,7 +336,7 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcTargetReq>(env.Payload);
             Resolve(env).Attack(pid, req.TargetWorldId);
-            return Ok(new RpcAck());
+            return Ack();
         });
 
         _rpc.Register(RpcMethod.PickupDrop, env =>
@@ -343,7 +344,7 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcTargetReq>(env.Payload);
             Resolve(env).Pickup(pid, req.TargetWorldId);
-            return Ok(new RpcAck());
+            return Ack();
         });
 
         _rpc.Register(RpcMethod.SetTargetId, env =>
@@ -351,23 +352,29 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcTargetReq>(env.Payload);
             Resolve(env).SetTarget(pid, req.TargetWorldId);
-            return Ok(new RpcAck());
+            return Ack();
         });
 
         _rpc.Register(RpcMethod.SetCongestion, env =>
         {
             var req = RpcCodec.Deserialize<RpcCongestionReq>(env.Payload);
             Resolve(env).SetCongestion(req.PlayerId, (byte)req.Level);
-            return Ok(new RpcAck());
+            return Ack();
         });
 
         _rpc.Register(RpcMethod.SceneTouch, env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
             Resolve(env).Touch(pid);
-            return Ok(new RpcAck());
+            return Ack();
         });
     }
 
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };
+
+    /// <summary>
+    /// 单向请求的空回执：payload 是共享的空数组，不序列化。
+    /// 正常情况下这些方法根本不会回包（请求带 OneWay），这里只兼容"老网关用请求-响应"的调用。
+    /// </summary>
+    private static RpcEnvelope Ack() => new() { Code = 0, Payload = Array.Empty<byte>() };
 }

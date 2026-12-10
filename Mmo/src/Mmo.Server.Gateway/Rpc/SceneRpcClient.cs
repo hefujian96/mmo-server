@@ -100,10 +100,11 @@ public sealed class SceneRpcClient : ISceneService
     public void Pickup(long playerId, long dropWorldId, long sceneKey = 0)
         => Fire(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey);
 
-    // ---- 有序版本 ----
+    // ---- 有序版本（单向）----
     //
-    // 在调用方线程上 await 到消息发出去为止，不再 Task.Run。
-    // 调用方（网关会话消费者）按队列顺序逐条 await，就得到"到达顺序 = 会话队列顺序"。
+    // 在调用方线程上 await 到**整帧写进 socket** 为止，不再等场景回包。
+    // 调用方（网关会话消费者）按队列顺序逐条 await，TCP 字节序就是到达顺序，
+    // 场景侧再按 playerId 的车道串行 —— 顺序保证不变，但省掉了每个请求一个空 ack。
 
     public Task MoveToAsync(long playerId, float x, float z, long sceneKey = 0)
         => CallOrdered(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey);
@@ -121,7 +122,7 @@ public sealed class SceneRpcClient : ISceneService
     {
         try
         {
-            await _client.CallAsync(method, req, TimeoutMs, idempotent: false,
+            await _client.PostAsync(method, req, TimeoutMs,
                 opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()), sceneKey: sceneKey).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -145,7 +146,7 @@ public sealed class SceneRpcClient : ISceneService
     public int OnlinePlayers => -1;
 
     /// <summary>
-    /// 单向通知：不等待结果，失败只记日志。
+    /// 单向通知：只等帧写进 socket，不等场景回包；失败只记日志。
     /// 高频包（移动/攻击）必须这样，否则 recv 链会被 RPC 阻塞。
     /// </summary>
     private void Fire(RpcMethod method, IMessage req, long pid, long sceneKey)
@@ -154,12 +155,9 @@ public sealed class SceneRpcClient : ISceneService
         {
             try
             {
-                var resp = await _client.CallAsync(method, req, TimeoutMs,
-                    idempotent: false, opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()),
+                await _client.PostAsync(method, req, TimeoutMs,
+                    opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()),
                     sceneKey: sceneKey).ConfigureAwait(false);
-
-                if (resp.Code != 0)
-                    Log.Warn($"[scene-rpc] {method} code={resp.Code} {resp.Error} pid={pid}");
             }
             catch (Exception ex)
             {
