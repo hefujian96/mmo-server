@@ -43,6 +43,8 @@ public sealed partial class GatewayService
 
         // ---- 好友 ----
         [Msg.ReqFriendAdd]    = new() { Service = "center", Method = RpcMethod.FriendAdd,    ResponseMsgId = Msg.ResFriendAdd,    ResponseType = typeof(ResFriend) },
+        [Msg.ReqFriendApprove] = new() { Service = "center", Method = RpcMethod.FriendApprove, ResponseMsgId = Msg.ResFriendApprove, ResponseType = typeof(ResFriend) },
+        [Msg.ReqFriendApplyList] = new() { Service = "center", Method = RpcMethod.FriendApplyList, ResponseMsgId = Msg.ResFriendApplyList, ResponseType = typeof(ResFriendApplies), Idempotent = true },
         [Msg.ReqFriendRemove] = new() { Service = "center", Method = RpcMethod.FriendRemove, ResponseMsgId = Msg.ResFriendRemove, ResponseType = typeof(ResFriend) },
         [Msg.ReqFriendList]   = new() { Service = "center", Method = RpcMethod.FriendList,   ResponseMsgId = Msg.ResFriendList,   ResponseType = typeof(ResFriend), Idempotent = true },
 
@@ -51,9 +53,23 @@ public sealed partial class GatewayService
         [Msg.ReqGuildJoin]   = new() { Service = "center", Method = RpcMethod.GuildApply,  ResponseMsgId = Msg.ResGuildJoin,   ResponseType = typeof(ResGuild) },
         [Msg.ReqGuildLeave]  = new() { Service = "center", Method = RpcMethod.GuildLeave,  ResponseMsgId = Msg.ResGuildLeave,  ResponseType = typeof(ResGuild) },
         [Msg.ReqGuildInfo]   = new() { Service = "center", Method = RpcMethod.GuildInfo,   ResponseMsgId = Msg.ResGuildInfo,   ResponseType = typeof(ResGuild), Idempotent = true },
+        [Msg.ReqGuildApprove] = new() { Service = "center", Method = RpcMethod.GuildApprove, ResponseMsgId = Msg.ResGuildApprove, ResponseType = typeof(ResGuild) },
+        [Msg.ReqGuildApplyList] = new() { Service = "center", Method = RpcMethod.GuildApplyList, ResponseMsgId = Msg.ResGuildApplyList, ResponseType = typeof(ResGuildApplies), Idempotent = true },
+        [Msg.ReqGuildKick] = new() { Service = "center", Method = RpcMethod.GuildKick, ResponseMsgId = Msg.ResGuildKick, ResponseType = typeof(ResGuild) },
+        [Msg.ReqGuildSetPosition] = new() { Service = "center", Method = RpcMethod.GuildSetPosition, ResponseMsgId = Msg.ResGuildSetPosition, ResponseType = typeof(ResGuild) },
+        [Msg.ReqGuildSetNotice] = new() { Service = "center", Method = RpcMethod.GuildSetNotice, ResponseMsgId = Msg.ResGuildSetNotice, ResponseType = typeof(ResGuild) },
+
+        // ---- 队伍 ----
+        [Msg.ReqTeamCreate] = new() { Service = "center", Method = RpcMethod.TeamCreate, ResponseMsgId = Msg.ResTeamCreate, ResponseType = typeof(ResTeam) },
+        [Msg.ReqTeamInvite] = new() { Service = "center", Method = RpcMethod.TeamInvite, ResponseMsgId = Msg.ResTeamInvite, ResponseType = typeof(ResTeam) },
+        [Msg.ReqTeamLeave] = new() { Service = "center", Method = RpcMethod.TeamLeave, ResponseMsgId = Msg.ResTeamLeave, ResponseType = typeof(ResTeam) },
+        [Msg.ReqTeamKick] = new() { Service = "center", Method = RpcMethod.TeamKick, ResponseMsgId = Msg.ResTeamKick, ResponseType = typeof(ResTeam) },
+        [Msg.ReqTeamInfo] = new() { Service = "center", Method = RpcMethod.TeamInfo, ResponseMsgId = Msg.ResTeamInfo, ResponseType = typeof(ResTeam), Idempotent = true },
+        [Msg.ReqTeamSetLeader] = new() { Service = "center", Method = RpcMethod.TeamSetLeader, ResponseMsgId = Msg.ResTeamSetLeader, ResponseType = typeof(ResTeam) },
 
         // ---- 排行 ----
         [Msg.ReqRankTop] = new() { Service = "center", Method = RpcMethod.RankTop, ResponseMsgId = Msg.ResRankTop, ResponseType = typeof(ResRank), Idempotent = true },
+        [Msg.ReqRankMyRank] = new() { Service = "center", Method = RpcMethod.RankMyRank, ResponseMsgId = Msg.ResRankMyRank, ResponseType = typeof(ResRankMyRank), Idempotent = true },
 
         // ---- 拍卖 ----
         [Msg.ReqAuctionList]   = new() { Service = "trade", Method = RpcMethod.AuctionList,   ResponseMsgId = Msg.ResAuctionList,   ResponseType = typeof(ResAuction), Idempotent = true },
@@ -67,10 +83,18 @@ public sealed partial class GatewayService
         [Msg.ReqUnequip]      = new() { Service = "base", Method = RpcMethod.Unequip,     ResponseMsgId = Msg.ResUnequip,     ResponseType = typeof(ResUnequip) },
         [Msg.ReqDestroyItem]  = new() { Service = "base", Method = RpcMethod.DestroyItem, ResponseMsgId = Msg.ResDestroyItem, ResponseType = typeof(ResDestroyItem) },
 
+        // ---- P0：商店 / 强化 / 签到 ----
+        [Msg.ReqShopList] = new() { Service = "base", Method = RpcMethod.ShopList, ResponseMsgId = Msg.ResShopList, ResponseType = typeof(ResShop), Idempotent = true },
+        [Msg.ReqShopBuy] = new() { Service = "base", Method = RpcMethod.ShopBuy, ResponseMsgId = Msg.ResShopBuy, ResponseType = typeof(ResShopBuy) },
+        [Msg.ReqEquipStrengthen] = new() { Service = "base", Method = RpcMethod.EquipStrengthen, ResponseMsgId = Msg.ResEquipStrengthen, ResponseType = typeof(ResEquipStrengthen) },
+        [Msg.ReqSignIn] = new() { Service = "base", Method = RpcMethod.SignIn, ResponseMsgId = Msg.ResSignIn, ResponseType = typeof(ResSignIn) },
+        [Msg.ReqDailyLogin] = new() { Service = "base", Method = RpcMethod.DailyLogin, ResponseMsgId = Msg.ResDailyLogin, ResponseType = typeof(ResDailyLogin) },
+
         // ---- 邮件 ----
         [Msg.ReqMailList]  = new() { Service = "trade", Method = RpcMethod.MailList,  ResponseMsgId = Msg.ResMailList,  ResponseType = typeof(ResMail), Idempotent = true },
         [Msg.ReqMailSend]  = new() { Service = "trade", Method = RpcMethod.MailSend,  ResponseMsgId = Msg.ResMailSend,  ResponseType = typeof(ResMail) },
         [Msg.ReqMailClaim] = new() { Service = "trade", Method = RpcMethod.MailClaim, ResponseMsgId = Msg.ResMailClaim, ResponseType = typeof(ResMail) },
+        [Msg.ReqMailClaimAll] = new() { Service = "trade", Method = RpcMethod.MailClaimAll, ResponseMsgId = Msg.ResMailClaimAll, ResponseType = typeof(ResMail) },
     };
 
     /// <summary>
@@ -104,6 +128,13 @@ public sealed partial class GatewayService
         long pid = session.PlayerId;
         long acc = session.AccountId;
         string trace = Trace.Next();
+
+        // 身份盖章：申请类请求里的 Name 由网关用**会话里的名字**填，服务端不信任客户端自报。
+        switch (msg)
+        {
+            case ReqGuildJoin gj: gj.Name = session.Name; break;
+            case ReqFriendAdd fa: fa.Name = session.Name; break;
+        }
 
         try
         {

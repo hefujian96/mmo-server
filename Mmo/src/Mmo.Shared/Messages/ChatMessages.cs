@@ -319,6 +319,31 @@ public sealed class RpcProfileResp : IMessage
     [ProtoMember(6)] public int MapId { get; set; }
 }
 
+/// <summary>网关 → Center：玩家上下线通知（好友列表在线状态用）。</summary>
+[ProtoContract]
+public sealed class RpcFriendOnline : IMessage
+{
+    [ProtoMember(1)] public long PlayerId { get; set; }
+    [ProtoMember(2)] public string Name { get; set; } = "";
+    [ProtoMember(3)] public bool Online { get; set; }
+
+    /// <summary>等级（好友列表展示用；网关会话里已有，省一次查库）。</summary>
+    [ProtoMember(4)] public int Level { get; set; }
+}
+
+/// <summary>Center → Base：批量取玩家资料（好友/公会成员补名字，避免 N 次 RPC）。</summary>
+[ProtoContract]
+public sealed class RpcProfilesReq : IMessage
+{
+    [ProtoMember(1)] public long[] Pids { get; set; }
+}
+
+[ProtoContract]
+public sealed class RpcProfilesResp : IMessage
+{
+    [ProtoMember(1)] public RpcProfileResp[] Items { get; set; }
+}
+
 /// <summary>网关 → Center：取某玩家所在公会。</summary>
 [ProtoContract]
 public sealed class RpcGuildOfPlayerReq : IMessage

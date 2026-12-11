@@ -54,6 +54,12 @@ public static class PlayerCmd
     public const ushort ResExpGain = 107;
     public const ushort ReqPlayerProfile = 108;   // 点名字看资料
     public const ushort ResPlayerProfile = 109;
+
+    // P0：签到 / 每日首登
+    public const ushort ReqSignIn = 110;
+    public const ushort ResSignIn = 111;
+    public const ushort ReqDailyLogin = 112;
+    public const ushort ResDailyLogin = 113;
 }
 
 /// <summary>Scene 模块命令号。</summary>
@@ -99,6 +105,10 @@ public static class GlobalCmd
     public const ushort ResFriendRemove = 103;
     public const ushort ReqFriendList = 104;
     public const ushort ResFriendList = 105;
+    public const ushort ReqFriendApprove = 106;
+    public const ushort ResFriendApprove = 107;
+    public const ushort ReqFriendApplyList = 108;
+    public const ushort ResFriendApplyList = 109;
 
     public const ushort ReqGuildCreate = 200;
     public const ushort ResGuildCreate = 201;
@@ -108,6 +118,30 @@ public static class GlobalCmd
     public const ushort ResGuildLeave = 205;
     public const ushort ReqGuildInfo = 206;
     public const ushort ResGuildInfo = 207;
+    public const ushort ReqGuildApprove = 208;
+    public const ushort ResGuildApprove = 209;
+    public const ushort ReqGuildApplyList = 210;
+    public const ushort ResGuildApplyList = 211;
+    public const ushort ReqGuildKick = 212;
+    public const ushort ResGuildKick = 213;
+    public const ushort ReqGuildSetPosition = 214;
+    public const ushort ResGuildSetPosition = 215;
+    public const ushort ReqGuildSetNotice = 216;
+    public const ushort ResGuildSetNotice = 217;
+
+    // 队伍（Social 模块 300~319）
+    public const ushort ReqTeamCreate = 300;
+    public const ushort ResTeamCreate = 301;
+    public const ushort ReqTeamInvite = 302;
+    public const ushort ResTeamInvite = 303;
+    public const ushort ReqTeamLeave = 304;
+    public const ushort ResTeamLeave = 305;
+    public const ushort ReqTeamKick = 306;
+    public const ushort ResTeamKick = 307;
+    public const ushort ReqTeamInfo = 308;
+    public const ushort ResTeamInfo = 309;
+    public const ushort ReqTeamSetLeader = 310;
+    public const ushort ResTeamSetLeader = 311;
 
     // Mail
     public const ushort ReqMailList = 100;
@@ -116,6 +150,8 @@ public static class GlobalCmd
     public const ushort ResMailSend = 105;
     public const ushort ReqMailClaim = 102;
     public const ushort ResMailClaim = 103;
+    public const ushort ReqMailClaimAll = 106;
+    public const ushort ResMailClaimAll = 107;
 
     // Trade（拍卖）
     public const ushort ReqAuctionList = 100;
@@ -130,6 +166,8 @@ public static class GlobalCmd
     // Rank
     public const ushort ReqRankTop = 100;
     public const ushort ResRankTop = 101;
+    public const ushort ReqRankMyRank = 102;
+    public const ushort ResRankMyRank = 103;
 }
 
 /// <summary>Item 模块命令号。</summary>
@@ -144,6 +182,14 @@ public static class ItemCmd
     public const ushort ReqDestroyItem = 106;
     public const ushort ResDestroyItem = 107;
     public const ushort ResItemChanged = 110;
+
+    // P0：商店 / 强化
+    public const ushort ReqShopList = 120;
+    public const ushort ResShopList = 121;
+    public const ushort ReqShopBuy = 122;
+    public const ushort ResShopBuy = 123;
+    public const ushort ReqEquipStrengthen = 124;
+    public const ushort ResEquipStrengthen = 125;
 }
 
 /// <summary>Fight 模块命令号。</summary>
@@ -202,6 +248,10 @@ public static class Msg
     public static readonly uint ResExpGain = MsgId.Make(Module.Player, PlayerCmd.ResExpGain);
     public static readonly uint ReqPlayerProfile = MsgId.Make(Module.Player, PlayerCmd.ReqPlayerProfile);
     public static readonly uint ResPlayerProfile = MsgId.Make(Module.Player, PlayerCmd.ResPlayerProfile);
+    public static readonly uint ReqSignIn = MsgId.Make(Module.Player, PlayerCmd.ReqSignIn);
+    public static readonly uint ResSignIn = MsgId.Make(Module.Player, PlayerCmd.ResSignIn);
+    public static readonly uint ReqDailyLogin = MsgId.Make(Module.Player, PlayerCmd.ReqDailyLogin);
+    public static readonly uint ResDailyLogin = MsgId.Make(Module.Player, PlayerCmd.ResDailyLogin);
 
     public static readonly uint ReqMoveTo = MsgId.Make(Module.Scene, SceneCmd.ReqMoveTo);
     public static readonly uint ResMoveTo = MsgId.Make(Module.Scene, SceneCmd.ResMoveTo);
@@ -236,6 +286,10 @@ public static class Msg
     public static readonly uint ResFriendRemove = MsgId.Make(Module.Social, GlobalCmd.ResFriendRemove);
     public static readonly uint ReqFriendList = MsgId.Make(Module.Social, GlobalCmd.ReqFriendList);
     public static readonly uint ResFriendList = MsgId.Make(Module.Social, GlobalCmd.ResFriendList);
+    public static readonly uint ReqFriendApprove = MsgId.Make(Module.Social, GlobalCmd.ReqFriendApprove);
+    public static readonly uint ResFriendApprove = MsgId.Make(Module.Social, GlobalCmd.ResFriendApprove);
+    public static readonly uint ReqFriendApplyList = MsgId.Make(Module.Social, GlobalCmd.ReqFriendApplyList);
+    public static readonly uint ResFriendApplyList = MsgId.Make(Module.Social, GlobalCmd.ResFriendApplyList);
 
     public static readonly uint ReqGuildCreate = MsgId.Make(Module.Social, GlobalCmd.ReqGuildCreate);
     public static readonly uint ResGuildCreate = MsgId.Make(Module.Social, GlobalCmd.ResGuildCreate);
@@ -245,6 +299,29 @@ public static class Msg
     public static readonly uint ResGuildLeave = MsgId.Make(Module.Social, GlobalCmd.ResGuildLeave);
     public static readonly uint ReqGuildInfo = MsgId.Make(Module.Social, GlobalCmd.ReqGuildInfo);
     public static readonly uint ResGuildInfo = MsgId.Make(Module.Social, GlobalCmd.ResGuildInfo);
+    public static readonly uint ReqGuildApprove = MsgId.Make(Module.Social, GlobalCmd.ReqGuildApprove);
+    public static readonly uint ResGuildApprove = MsgId.Make(Module.Social, GlobalCmd.ResGuildApprove);
+    public static readonly uint ReqGuildApplyList = MsgId.Make(Module.Social, GlobalCmd.ReqGuildApplyList);
+    public static readonly uint ResGuildApplyList = MsgId.Make(Module.Social, GlobalCmd.ResGuildApplyList);
+    public static readonly uint ReqGuildKick = MsgId.Make(Module.Social, GlobalCmd.ReqGuildKick);
+    public static readonly uint ResGuildKick = MsgId.Make(Module.Social, GlobalCmd.ResGuildKick);
+    public static readonly uint ReqGuildSetPosition = MsgId.Make(Module.Social, GlobalCmd.ReqGuildSetPosition);
+    public static readonly uint ResGuildSetPosition = MsgId.Make(Module.Social, GlobalCmd.ResGuildSetPosition);
+    public static readonly uint ReqGuildSetNotice = MsgId.Make(Module.Social, GlobalCmd.ReqGuildSetNotice);
+    public static readonly uint ResGuildSetNotice = MsgId.Make(Module.Social, GlobalCmd.ResGuildSetNotice);
+
+    public static readonly uint ReqTeamCreate = MsgId.Make(Module.Social, GlobalCmd.ReqTeamCreate);
+    public static readonly uint ResTeamCreate = MsgId.Make(Module.Social, GlobalCmd.ResTeamCreate);
+    public static readonly uint ReqTeamInvite = MsgId.Make(Module.Social, GlobalCmd.ReqTeamInvite);
+    public static readonly uint ResTeamInvite = MsgId.Make(Module.Social, GlobalCmd.ResTeamInvite);
+    public static readonly uint ReqTeamLeave = MsgId.Make(Module.Social, GlobalCmd.ReqTeamLeave);
+    public static readonly uint ResTeamLeave = MsgId.Make(Module.Social, GlobalCmd.ResTeamLeave);
+    public static readonly uint ReqTeamKick = MsgId.Make(Module.Social, GlobalCmd.ReqTeamKick);
+    public static readonly uint ResTeamKick = MsgId.Make(Module.Social, GlobalCmd.ResTeamKick);
+    public static readonly uint ReqTeamInfo = MsgId.Make(Module.Social, GlobalCmd.ReqTeamInfo);
+    public static readonly uint ResTeamInfo = MsgId.Make(Module.Social, GlobalCmd.ResTeamInfo);
+    public static readonly uint ReqTeamSetLeader = MsgId.Make(Module.Social, GlobalCmd.ReqTeamSetLeader);
+    public static readonly uint ResTeamSetLeader = MsgId.Make(Module.Social, GlobalCmd.ResTeamSetLeader);
 
     public static readonly uint ReqMailList = MsgId.Make(Module.Mail, GlobalCmd.ReqMailList);
     public static readonly uint ResMailList = MsgId.Make(Module.Mail, GlobalCmd.ResMailList);
@@ -252,6 +329,8 @@ public static class Msg
     public static readonly uint ResMailSend = MsgId.Make(Module.Mail, GlobalCmd.ResMailSend);
     public static readonly uint ReqMailClaim = MsgId.Make(Module.Mail, GlobalCmd.ReqMailClaim);
     public static readonly uint ResMailClaim = MsgId.Make(Module.Mail, GlobalCmd.ResMailClaim);
+    public static readonly uint ReqMailClaimAll = MsgId.Make(Module.Mail, GlobalCmd.ReqMailClaimAll);
+    public static readonly uint ResMailClaimAll = MsgId.Make(Module.Mail, GlobalCmd.ResMailClaimAll);
 
     public static readonly uint ReqAuctionList = MsgId.Make(Module.Trade, GlobalCmd.ReqAuctionList);
     public static readonly uint ResAuctionList = MsgId.Make(Module.Trade, GlobalCmd.ResAuctionList);
@@ -264,6 +343,8 @@ public static class Msg
 
     public static readonly uint ReqRankTop = MsgId.Make(Module.Rank, GlobalCmd.ReqRankTop);
     public static readonly uint ResRankTop = MsgId.Make(Module.Rank, GlobalCmd.ResRankTop);
+    public static readonly uint ReqRankMyRank = MsgId.Make(Module.Rank, GlobalCmd.ReqRankMyRank);
+    public static readonly uint ResRankMyRank = MsgId.Make(Module.Rank, GlobalCmd.ResRankMyRank);
 
     public static readonly uint ReqPullBackpack = MsgId.Make(Module.Item, ItemCmd.ReqPullBackpack);
     public static readonly uint ResBackpack = MsgId.Make(Module.Item, ItemCmd.ResBackpack);
@@ -274,6 +355,12 @@ public static class Msg
     public static readonly uint ReqDestroyItem = MsgId.Make(Module.Item, ItemCmd.ReqDestroyItem);
     public static readonly uint ResDestroyItem = MsgId.Make(Module.Item, ItemCmd.ResDestroyItem);
     public static readonly uint ResItemChanged = MsgId.Make(Module.Item, ItemCmd.ResItemChanged);
+    public static readonly uint ReqShopList = MsgId.Make(Module.Item, ItemCmd.ReqShopList);
+    public static readonly uint ResShopList = MsgId.Make(Module.Item, ItemCmd.ResShopList);
+    public static readonly uint ReqShopBuy = MsgId.Make(Module.Item, ItemCmd.ReqShopBuy);
+    public static readonly uint ResShopBuy = MsgId.Make(Module.Item, ItemCmd.ResShopBuy);
+    public static readonly uint ReqEquipStrengthen = MsgId.Make(Module.Item, ItemCmd.ReqEquipStrengthen);
+    public static readonly uint ResEquipStrengthen = MsgId.Make(Module.Item, ItemCmd.ResEquipStrengthen);
 
     public static readonly uint ReqCast = MsgId.Make(Module.Fight, FightCmd.ReqCast);
     public static readonly uint ResCast = MsgId.Make(Module.Fight, FightCmd.ResCast);

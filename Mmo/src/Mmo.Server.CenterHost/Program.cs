@@ -39,6 +39,17 @@ internal static class Program
         Log.Info($"[center] 端口 {port}");
         Log.Info("================ 启动完成 ================");
 
+        // 周期监控：Center 之前完全没有运行时指标，出问题只能看 CPU
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                try { await Task.Delay(10_000); } catch { break; }
+                try { Log.Info($"[center] {_svc.Stats}"); }
+                catch (Exception ex) { Log.Warn($"[center] stats failed: {ex.Message}"); }
+            }
+        });
+
         using var stop = new ManualResetEventSlim(false);
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; Shutdown(); stop.Set(); };
 

@@ -223,10 +223,76 @@ public sealed class AssetService : IAssetService, IDisposable
         }
     }
 
+    /// <summary>强化等级上限（P0 固定 10）。</summary>
+    public const int MaxStrengthen = 10;
+
+    /// <summary>
+    /// 装备强化：消耗金币提升强化等级。
+    /// <para>P0 规则：cost = 100 × (当前强化 + 1)，上限 +10；强化只影响已装备的属性。</para>
+    /// </summary>
+    public int Strengthen(long playerId, long instanceId, out int newLevel, out long cost)
+    {
+        newLevel = 0;
+        cost = 0;
+
+        var p = Get(playerId);
+        if (p == null) return ErrorCode.PlayerNotFound;
+
+        lock (LockOf(playerId))
+        {
+            var item = p.Bag.Get(instanceId);
+            bool equipped = false;
+
+            if (item == null)
+            {
+                foreach (var kv in p.Equip)
+                {
+                    if (kv.Value.Id != instanceId) continue;
+                    item = kv.Value;
+                    equipped = true;
+                    break;
+                }
+            }
+            else
+            {
+                foreach (var kv in p.Equip)
+                {
+                    if (kv.Value.Id != instanceId) continue;
+                    equipped = true;
+                    break;
+                }
+            }
+
+            if (item == null) return ErrorCode.ItemNotFound;
+
+            newLevel = item.Strengthen;
+            if (item.Strengthen >= MaxStrengthen) return ErrorCode.InvalidParam;
+
+            cost = 100L * (item.Strengthen + 1);
+            if (!p.AddCoin(-cost)) return ErrorCode.NotEnoughCoin;
+
+            item.Strengthen++;
+            newLevel = item.Strengthen;
+
+            _data.WriteUrgent(DataChange.ForItem(playerId, item));
+
+            if (equipped)
+            {
+                p.ApplyEquipStats(_items);
+                _data.WriteUrgent(DataChange.ForEquip(playerId, p.Equip));
+                _data.Enqueue(DataChange.ForPlayer(p));
+            }
+
+            _data.Enqueue(DataChange.ForLog(
+                AssetLogEntry.Item(Trace.Next(), playerId, AssetOp.Equip, instanceId, item.Tid, 0, "strengthen")));
+
+            return ErrorCode.Ok;
+        }
+    }
+
     // ================================================================
     //  查询
     // ================================================================
-
     public ResBackpack GetBackpack(long playerId)
     {
         var p = Get(playerId);

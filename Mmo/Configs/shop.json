@@ -1,0 +1,13 @@
+{
+  "// 简单商店（金币购买）：tid 必须存在于 Configs/items.json": "",
+  "// Price = 单价（金币），Num = 每次买一份给多少个": "",
+
+  "Items": [
+    { "Tid": 5009, "Price": 10,  "Num": 1,  "Desc": "初级血瓶" },
+    { "Tid": 5004, "Price": 300, "Num": 1,  "Desc": "粗铁剑" },
+    { "Tid": 5005, "Price": 260, "Num": 1,  "Desc": "皮甲" },
+    { "Tid": 5006, "Price": 180, "Num": 1,  "Desc": "木盔" },
+    { "Tid": 5007, "Price": 120, "Num": 1,  "Desc": "轻靴" },
+    { "Tid": 5008, "Price": 200, "Num": 1,  "Desc": "铜戒指" }
+  ]
+}

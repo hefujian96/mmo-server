@@ -349,6 +349,9 @@ public sealed partial class GatewayService : IClientDownlink
 
             // 登记聊天路由：选角后就能聊（不需要先进场景），进图成功会再报一次补 SceneKey。
             await SendChatRouteAsync(session).ConfigureAwait(false);
+
+            // 好友列表的在线状态
+            NotifyCenterOnline(session, true);
         }
         catch (Exception ex)
         {
@@ -807,7 +810,11 @@ public sealed partial class GatewayService : IClientDownlink
             // 顶号场景：新会话已经接管这个 pid，不能再发 ChatLeave，
             // 否则会把刚登记的新路由删掉（那玩家之后收不到任何频道消息）。
             var current = _sessions.GetByPlayer(s.PlayerId);
-            if (current == null || current == s) SendChatLeave(s);
+            if (current == null || current == s)
+            {
+                SendChatLeave(s);
+                NotifyCenterOnline(s, false);
+            }
         }
 
         _sessions.Remove(s);

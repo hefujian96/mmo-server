@@ -29,6 +29,17 @@ public interface IPlayerStore : IDisposable
     int AccountCount { get; }
 
     // ------------------------------------------------------------------
+    //  每日标记（签到 / 每日首登）
+    //  表：player_daily(pid, dayKey)，主键 (pid, dayKey)
+    // ------------------------------------------------------------------
+
+    /// <summary>标记某个每日 key。返回 1 = 首次成功，0 = 今天已标记过，-1 = 存储失败。</summary>
+    int TryMarkDaily(long playerId, string dayKey);
+
+    /// <summary>统计以某个前缀开头的每日记录数（例如本月签到天数用 "202612"）。</summary>
+    int CountDaily(long playerId, string prefix);
+
+    // ------------------------------------------------------------------
     //  异步查询
     //
     //  默认实现退化为同步调用；MySqlPlayerStore 用真正的 *Async ADO 覆盖它们。

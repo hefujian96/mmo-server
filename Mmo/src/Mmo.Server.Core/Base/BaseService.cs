@@ -135,6 +135,21 @@ public sealed class BaseService : IBaseService
     public async Task<PlayerRecord> GetProfileAsync(long playerId)
         => await LoadPlayerAsync(playerId).ConfigureAwait(false);
 
+    /// <summary>批量取资料（好友列表/公会成员补名字，避免 N 次 RPC × N 次查库）。</summary>
+    public async Task<List<PlayerRecord>> GetProfilesAsync(long[] pids)
+    {
+        var list = new List<PlayerRecord>();
+        if (pids == null || pids.Length == 0) return list;
+
+        for (int i = 0; i < pids.Length; i++)
+        {
+            var p = await LoadPlayerAsync(pids[i]).ConfigureAwait(false);
+            if (p != null) list.Add(p);
+        }
+
+        return list;
+    }
+
     public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId)    {
         var p = await LoadPlayerAsync(playerId).ConfigureAwait(false);
         if (p == null) return null;

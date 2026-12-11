@@ -157,6 +157,30 @@ public sealed partial class GatewayService
         }
     }
 
+    /// <summary>
+    /// 上下线通知 Center（好友列表的在线状态靠它）。
+    /// <para>和聊天路由用的是同一份"会话里的名字"，所以不用额外查库。</para>
+    /// </summary>
+    private void NotifyCenterOnline(Session session, bool online)
+    {
+        if (session == null || session.PlayerId == 0) return;
+
+        try
+        {
+            _ = RpcClient.For("center").PostAsync(RpcMethod.FriendOnline, new RpcFriendOnline
+            {
+                PlayerId = session.PlayerId,
+                Name = session.Name ?? "",
+                Level = session.Level,
+                Online = online,
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"[gateway] FriendOnline 上报失败 pid={session.PlayerId}: {ex.Message}");
+        }
+    }
+
     /// <summary>下线/被踢：清掉 Chat 的在线路由。</summary>
     private void SendChatLeave(Session session)
     {

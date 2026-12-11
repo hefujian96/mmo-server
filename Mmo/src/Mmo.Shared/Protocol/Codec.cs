@@ -90,6 +90,12 @@ public sealed class MessageRegistry
         r.Add(Msg.ReqDestroyItem, typeof(ReqDestroyItem));
         r.Add(Msg.ResDestroyItem, typeof(ResDestroyItem));
         r.Add(Msg.ResItemChanged, typeof(ResItemChanged));
+        r.Add(Msg.ReqShopList, typeof(ReqShopList));
+        r.Add(Msg.ResShopList, typeof(ResShop));
+        r.Add(Msg.ReqShopBuy, typeof(ReqShopBuy));
+        r.Add(Msg.ResShopBuy, typeof(ResShopBuy));
+        r.Add(Msg.ReqEquipStrengthen, typeof(ReqEquipStrengthen));
+        r.Add(Msg.ResEquipStrengthen, typeof(ResEquipStrengthen));
 
         // ---- 全局 ----
         r.Add(Msg.ReqChatSend, typeof(ReqChatSend));
@@ -105,6 +111,10 @@ public sealed class MessageRegistry
 
         r.Add(Msg.ReqPlayerProfile, typeof(ReqPlayerProfile));
         r.Add(Msg.ResPlayerProfile, typeof(ResPlayerProfile));
+        r.Add(Msg.ReqSignIn, typeof(ReqSignIn));
+        r.Add(Msg.ResSignIn, typeof(ResSignIn));
+        r.Add(Msg.ReqDailyLogin, typeof(ReqDailyLogin));
+        r.Add(Msg.ResDailyLogin, typeof(ResDailyLogin));
 
         r.Add(Msg.ReqFriendAdd, typeof(ReqFriendAdd));
         r.Add(Msg.ResFriendAdd, typeof(ResFriend));
@@ -112,6 +122,10 @@ public sealed class MessageRegistry
         r.Add(Msg.ResFriendRemove, typeof(ResFriend));
         r.Add(Msg.ReqFriendList, typeof(ReqFriendList));
         r.Add(Msg.ResFriendList, typeof(ResFriend));
+        r.Add(Msg.ReqFriendApprove, typeof(ReqFriendApprove));
+        r.Add(Msg.ResFriendApprove, typeof(ResFriend));
+        r.Add(Msg.ReqFriendApplyList, typeof(ReqFriendApplyList));
+        r.Add(Msg.ResFriendApplyList, typeof(ResFriendApplies));
 
         r.Add(Msg.ReqGuildCreate, typeof(ReqGuildCreate));
         r.Add(Msg.ResGuildCreate, typeof(ResGuild));
@@ -121,6 +135,29 @@ public sealed class MessageRegistry
         r.Add(Msg.ResGuildLeave, typeof(ResGuild));
         r.Add(Msg.ReqGuildInfo, typeof(ReqGuildInfo));
         r.Add(Msg.ResGuildInfo, typeof(ResGuild));
+        r.Add(Msg.ReqGuildApprove, typeof(ReqGuildApprove));
+        r.Add(Msg.ResGuildApprove, typeof(ResGuild));
+        r.Add(Msg.ReqGuildApplyList, typeof(ReqGuildApplyList));
+        r.Add(Msg.ResGuildApplyList, typeof(ResGuildApplies));
+        r.Add(Msg.ReqGuildKick, typeof(ReqGuildKick));
+        r.Add(Msg.ResGuildKick, typeof(ResGuild));
+        r.Add(Msg.ReqGuildSetPosition, typeof(ReqGuildSetPosition));
+        r.Add(Msg.ResGuildSetPosition, typeof(ResGuild));
+        r.Add(Msg.ReqGuildSetNotice, typeof(ReqGuildSetNotice));
+        r.Add(Msg.ResGuildSetNotice, typeof(ResGuild));
+
+        r.Add(Msg.ReqTeamCreate, typeof(ReqTeamCreate));
+        r.Add(Msg.ResTeamCreate, typeof(ResTeam));
+        r.Add(Msg.ReqTeamInvite, typeof(ReqTeamInvite));
+        r.Add(Msg.ResTeamInvite, typeof(ResTeam));
+        r.Add(Msg.ReqTeamLeave, typeof(ReqTeamLeave));
+        r.Add(Msg.ResTeamLeave, typeof(ResTeam));
+        r.Add(Msg.ReqTeamKick, typeof(ReqTeamKick));
+        r.Add(Msg.ResTeamKick, typeof(ResTeam));
+        r.Add(Msg.ReqTeamInfo, typeof(ReqTeamInfo));
+        r.Add(Msg.ResTeamInfo, typeof(ResTeam));
+        r.Add(Msg.ReqTeamSetLeader, typeof(ReqTeamSetLeader));
+        r.Add(Msg.ResTeamSetLeader, typeof(ResTeam));
 
         r.Add(Msg.ReqMailList, typeof(ReqMailList));
         r.Add(Msg.ResMailList, typeof(ResMail));
@@ -128,6 +165,8 @@ public sealed class MessageRegistry
         r.Add(Msg.ResMailSend, typeof(ResMail));
         r.Add(Msg.ReqMailClaim, typeof(ReqMailClaim));
         r.Add(Msg.ResMailClaim, typeof(ResMail));
+        r.Add(Msg.ReqMailClaimAll, typeof(ReqMailClaimAll));
+        r.Add(Msg.ResMailClaimAll, typeof(ResMail));
 
         r.Add(Msg.ReqAuctionList, typeof(ReqAuctionList));
         r.Add(Msg.ResAuctionList, typeof(ResAuction));
@@ -140,6 +179,8 @@ public sealed class MessageRegistry
 
         r.Add(Msg.ReqRankTop, typeof(ReqRankTop));
         r.Add(Msg.ResRankTop, typeof(ResRank));
+        r.Add(Msg.ReqRankMyRank, typeof(ReqRankMyRank));
+        r.Add(Msg.ResRankMyRank, typeof(ResRankMyRank));
 
         return r;
     }

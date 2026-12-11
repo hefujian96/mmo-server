@@ -78,10 +78,39 @@ public enum RpcMethod : int
     /// <summary>Chat → Center：请求重推公会的全量成员快照（分片）。</summary>
     GuildSyncAll = 107,
 
+    /// <summary>入会申请列表。</summary>
+    GuildApplyList = 108,
+
+    /// <summary>踢人。</summary>
+    GuildKick = 109,
+
+    /// <summary>改职位 / 转让会长。</summary>
+    GuildSetPosition = 110,
+
+    /// <summary>改公会公告。</summary>
+    GuildSetNotice = 111,
+
     // ---- Center: 好友 ----
     FriendAdd = 201,
     FriendRemove = 202,
     FriendList = 203,
+
+    /// <summary>同意/拒绝好友申请。</summary>
+    FriendApprove = 204,
+
+    /// <summary>好友申请列表。</summary>
+    FriendApplyList = 205,
+
+    /// <summary>网关 → Center：玩家上下线通知（单向下发，好友列表的在线状态靠它）。</summary>
+    FriendOnline = 206,
+
+    // ---- Center: 队伍（P0） ----
+    TeamCreate = 801,
+    TeamInvite = 802,
+    TeamLeave = 803,
+    TeamKick = 804,
+    TeamInfo = 805,
+    TeamSetLeader = 806,
 
     // ---- Center: 排行 ----
     RankTop = 301,
@@ -98,6 +127,9 @@ public enum RpcMethod : int
     MailRead = 502,
     MailClaim = 503,
     MailSend = 504,
+
+    /// <summary>一键领取（Trade）。</summary>
+    MailClaimAll = 505,
 
     // ---- Base----
     PlayerList = 1001,
@@ -118,6 +150,24 @@ public enum RpcMethod : int
 
     /// <summary>取玩家基础资料（离线可查；聊天刷新等级 / 资料页共用）。</summary>
     PlayerProfile = 1014,
+
+    /// <summary>批量取玩家基础资料（好友列表/公会成员补名字用，一次 RPC）。</summary>
+    PlayerProfiles = 1015,
+
+    /// <summary>商店：商品列表。</summary>
+    ShopList = 1016,
+
+    /// <summary>商店：购买（扣金币 + 发货，失败自动退款）。</summary>
+    ShopBuy = 1017,
+
+    /// <summary>装备强化（消耗金币，提升强化等级）。</summary>
+    EquipStrengthen = 1018,
+
+    /// <summary>每日签到。</summary>
+    SignIn = 1019,
+
+    /// <summary>每日首登奖励。</summary>
+    DailyLogin = 1020,
 
     // ---- Scene----
     EnterScene = 2001,

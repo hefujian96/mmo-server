@@ -23,6 +23,12 @@ public sealed class Guild
     public readonly List<GuildMember> Members = new();
     public string Notice = "";
 
+    /// <summary>公会经验（预留玩法，DB 列已有）。</summary>
+    public long Exp;
+
+    /// <summary>成员数（= Members.Count，DB 冗余列，用于人数上限与展示）。</summary>
+    public int MemberCount;
+
     /// <summary>深拷贝快照（异步持久化时用，避免与 actor 的后续修改竞争）。</summary>
     public Guild Clone()
     {
@@ -33,6 +39,8 @@ public sealed class Guild
             Level = Level,
             LeaderPid = LeaderPid,
             Notice = Notice,
+            Exp = Exp,
+            MemberCount = Members.Count,
         };
 
         foreach (var m in Members)
@@ -43,6 +51,7 @@ public sealed class Guild
                 Name = m.Name,
                 Position = m.Position,
                 Contribution = m.Contribution,
+                JoinAt = m.JoinAt,
             });
         }
 
@@ -57,6 +66,26 @@ public sealed class GuildMember
     public string Name;
     public byte Position;      // 0 成员 1 副会长 2 会长
     public long Contribution;
+    public long JoinAt;
+}
+
+/// <summary>入会申请（DB 表 guild_apply）。</summary>
+public sealed class GuildApply
+{
+    public long GuildId;
+    public long PlayerId;
+    public string Name = "";
+    public int Level;
+    public long CreatedAt;
+}
+
+/// <summary>好友申请（DB 表 friend_apply）。</summary>
+public sealed class FriendApply
+{
+    public long PlayerId;
+    public long TargetPid;
+    public string Name = "";
+    public long CreatedAt;
 }
 
 public sealed class Auction
@@ -224,7 +253,8 @@ public sealed class GlobalDb
 
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "SELECT id,name,level,leaderPid FROM guild";
+                // 包 1：notice / exp / memberCnt 三列一直存在但之前从没读写过
+                cmd.CommandText = "SELECT id,name,level,leaderPid,notice,exp,memberCnt FROM guild";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -234,6 +264,9 @@ public sealed class GlobalDb
                         Name = r.GetString(1),
                         Level = r.GetInt32(2),
                         LeaderPid = r.GetInt64(3),
+                        Notice = r.IsDBNull(4) ? "" : r.GetString(4),
+                        Exp = r.IsDBNull(5) ? 0 : r.GetInt64(5),
+                        MemberCount = r.IsDBNull(6) ? 0 : r.GetInt32(6),
                     };
                     guilds[g.Id] = g;
                     nextId = Math.Max(nextId, g.Id + 1);
@@ -243,7 +276,7 @@ public sealed class GlobalDb
             foreach (var g in guilds.Values)
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT pid,name,position,contribution FROM guild_member WHERE gid=@g";
+                cmd.CommandText = "SELECT pid,name,position,contribution,joinAt FROM guild_member WHERE gid=@g";
                 cmd.Parameters.AddWithValue("@g", g.Id);
 
                 using var r = cmd.ExecuteReader();
@@ -255,12 +288,16 @@ public sealed class GlobalDb
                         Name = r.GetString(1),
                         Position = r.GetByte(2),
                         Contribution = r.GetInt64(3),
+                        JoinAt = r.IsDBNull(4) ? 0 : r.GetInt64(4),
                     });
                     playerGuild[r.GetInt64(0)] = g.Id;
                 }
+
+                // 内存里以成员表为准（DB 的 memberCnt 只作展示冗余，避免自增漂移）
+                g.MemberCount = g.Members.Count;
             }
 
-            Log.Info($"[center] 载入 {guilds.Count} 个公会");
+            Log.Info($"[center] 载入 {guilds.Count} 个公会（成员 {playerGuild.Count} 人）");
         }
         catch (Exception ex)
         {
@@ -268,50 +305,78 @@ public sealed class GlobalDb
         }
     }
 
-    public void SaveGuild(Guild g)
+    /// <summary>只写公会主表（不再整表重写成员）。</summary>
+    public void SaveGuildMeta(Guild g)
     {
         try
         {
             using var conn = Open();
-            using var tx = conn.BeginTransaction();
-
-            using (var cmd = conn.CreateCommand())
-            {
-                cmd.Transaction = tx;
-                cmd.CommandText = @"INSERT INTO guild (id,name,level,leaderPid,createdAt) VALUES (@id,@n,@l,@lp,@t)
-ON DUPLICATE KEY UPDATE name=VALUES(name), level=VALUES(level), leaderPid=VALUES(leaderPid)";
-                cmd.Parameters.AddWithValue("@id", g.Id);
-                cmd.Parameters.AddWithValue("@n", g.Name);
-                cmd.Parameters.AddWithValue("@l", g.Level);
-                cmd.Parameters.AddWithValue("@lp", g.LeaderPid);
-                cmd.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                cmd.ExecuteNonQuery();
-            }
-
-            using (var del = conn.CreateCommand())
-            {
-                del.Transaction = tx;
-                del.CommandText = "DELETE FROM guild_member WHERE gid=@g";
-                del.Parameters.AddWithValue("@g", g.Id);
-                del.ExecuteNonQuery();
-            }
-
-            foreach (var m in g.Members)
-            {
-                using var ins = conn.CreateCommand();
-                ins.Transaction = tx;
-                ins.CommandText = "INSERT INTO guild_member (gid,pid,name,position,contribution) VALUES (@g,@p,@n,@s,@c)";
-                ins.Parameters.AddWithValue("@g", g.Id);
-                ins.Parameters.AddWithValue("@p", m.PlayerId);
-                ins.Parameters.AddWithValue("@n", m.Name);
-                ins.Parameters.AddWithValue("@s", m.Position);
-                ins.Parameters.AddWithValue("@c", m.Contribution);
-                ins.ExecuteNonQuery();
-            }
-
-            tx.Commit();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"INSERT INTO guild (id,name,level,leaderPid,notice,exp,memberCnt,createdAt)
+VALUES (@id,@n,@l,@lp,@no,@e,@mc,@t)
+ON DUPLICATE KEY UPDATE name=VALUES(name), level=VALUES(level), leaderPid=VALUES(leaderPid),
+  notice=VALUES(notice), exp=VALUES(exp), memberCnt=VALUES(memberCnt)";
+            cmd.Parameters.AddWithValue("@id", g.Id);
+            cmd.Parameters.AddWithValue("@n", g.Name);
+            cmd.Parameters.AddWithValue("@l", g.Level);
+            cmd.Parameters.AddWithValue("@lp", g.LeaderPid);
+            cmd.Parameters.AddWithValue("@no", g.Notice ?? "");
+            cmd.Parameters.AddWithValue("@e", g.Exp);
+            cmd.Parameters.AddWithValue("@mc", g.MemberCount);
+            cmd.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            cmd.ExecuteNonQuery();
         }
-        catch (Exception ex) { Log.Warn($"[center] SaveGuild 失败：{ex.Message}"); }
+        catch (Exception ex) { Log.Warn($"[center] SaveGuildMeta 失败：{ex.Message}"); }
+    }
+
+    /// <summary>增量：加一个成员（1 条 SQL，不再整表重写）。</summary>
+    public void AddGuildMember(long gid, GuildMember m)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"INSERT INTO guild_member (gid,pid,name,position,contribution,joinAt)
+VALUES (@g,@p,@n,@s,@c,@j)
+ON DUPLICATE KEY UPDATE name=VALUES(name), position=VALUES(position)";
+            cmd.Parameters.AddWithValue("@g", gid);
+            cmd.Parameters.AddWithValue("@p", m.PlayerId);
+            cmd.Parameters.AddWithValue("@n", m.Name ?? "");
+            cmd.Parameters.AddWithValue("@s", m.Position);
+            cmd.Parameters.AddWithValue("@c", m.Contribution);
+            cmd.Parameters.AddWithValue("@j", m.JoinAt == 0 ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : m.JoinAt);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] AddGuildMember 失败 gid={gid} pid={m.PlayerId}：{ex.Message}"); }
+    }
+
+    public void RemoveGuildMember(long gid, long pid)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM guild_member WHERE gid=@g AND pid=@p";
+            cmd.Parameters.AddWithValue("@g", gid);
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] RemoveGuildMember 失败 gid={gid} pid={pid}：{ex.Message}"); }
+    }
+
+    public void UpdateGuildMemberPosition(long gid, long pid, byte position)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE guild_member SET position=@s WHERE gid=@g AND pid=@p";
+            cmd.Parameters.AddWithValue("@s", position);
+            cmd.Parameters.AddWithValue("@g", gid);
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] UpdateGuildMemberPosition 失败：{ex.Message}"); }
     }
 
     public void DeleteGuild(long gid)
@@ -319,17 +384,249 @@ ON DUPLICATE KEY UPDATE name=VALUES(name), level=VALUES(level), leaderPid=VALUES
         try
         {
             using var conn = Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM guild WHERE id=@g";
-            cmd.Parameters.AddWithValue("@g", gid);
-            cmd.ExecuteNonQuery();
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "DELETE FROM guild_member WHERE gid=@g";
+                cmd.Parameters.AddWithValue("@g", gid);
+                cmd.ExecuteNonQuery();
+            }
+
+            using (var cmd2 = conn.CreateCommand())
+            {
+                cmd2.CommandText = "DELETE FROM guild_apply WHERE gid=@g";
+                cmd2.Parameters.AddWithValue("@g", gid);
+                cmd2.ExecuteNonQuery();
+            }
+
+            using var cmd3 = conn.CreateCommand();
+            cmd3.CommandText = "DELETE FROM guild WHERE id=@g";
+            cmd3.Parameters.AddWithValue("@g", gid);
+            cmd3.ExecuteNonQuery();
         }
         catch { }
     }
 
+    // ---------------- 入会申请（Center） ----------------
+
+    public List<GuildApply> LoadGuildApplies()
+    {
+        var list = new List<GuildApply>();
+
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT gid,pid,name,level,createdAt FROM guild_apply";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new GuildApply
+                {
+                    GuildId = r.GetInt64(0),
+                    PlayerId = r.GetInt64(1),
+                    Name = r.IsDBNull(2) ? "" : r.GetString(2),
+                    Level = r.IsDBNull(3) ? 0 : r.GetInt32(3),
+                    CreatedAt = r.IsDBNull(4) ? 0 : r.GetInt64(4),
+                });
+            }
+        }
+        catch (Exception ex) { Log.Warn($"[center] 载入入会申请失败：{ex.Message}"); }
+
+        return list;
+    }
+
+    public void SaveGuildApply(GuildApply a)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"INSERT INTO guild_apply (gid,pid,name,level,createdAt) VALUES (@g,@p,@n,@l,@t)
+ON DUPLICATE KEY UPDATE name=VALUES(name), level=VALUES(level)";
+            cmd.Parameters.AddWithValue("@g", a.GuildId);
+            cmd.Parameters.AddWithValue("@p", a.PlayerId);
+            cmd.Parameters.AddWithValue("@n", a.Name ?? "");
+            cmd.Parameters.AddWithValue("@l", a.Level);
+            cmd.Parameters.AddWithValue("@t", a.CreatedAt);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] SaveGuildApply 失败：{ex.Message}"); }
+    }
+
+    public void DeleteGuildApply(long gid, long pid)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM guild_apply WHERE gid=@g AND pid=@p";
+            cmd.Parameters.AddWithValue("@g", gid);
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] DeleteGuildApply 失败：{ex.Message}"); }
+    }
+
+    // ---------------- 好友（Center） ----------------
+
+    public void LoadFriends(Dictionary<long, HashSet<long>> friends)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT pid,friendPid FROM friend";
+
+            int n = 0;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                long pid = r.GetInt64(0), fid = r.GetInt64(1);
+                if (!friends.TryGetValue(pid, out var set))
+                {
+                    set = new HashSet<long>();
+                    friends[pid] = set;
+                }
+                set.Add(fid);
+                n++;
+            }
+
+            Log.Info($"[center] 载入好友关系 {n} 条");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[center] 载入好友失败（可能是首次启动）：{ex.Message}");
+        }
+    }
+
+    public void AddFriendDb(long pid, long friendPid)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO friend (pid,friendPid,createdAt) VALUES (@p,@f,@t) ON DUPLICATE KEY UPDATE createdAt=createdAt";
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.Parameters.AddWithValue("@f", friendPid);
+            cmd.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] AddFriend 失败 {pid}->{friendPid}：{ex.Message}"); }
+    }
+
+    public void RemoveFriendDb(long pid, long friendPid)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM friend WHERE pid=@p AND friendPid=@f";
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.Parameters.AddWithValue("@f", friendPid);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] RemoveFriend 失败：{ex.Message}"); }
+    }
+
+    // ---------------- 好友申请（Center） ----------------
+
+    public List<FriendApply> LoadFriendApplies()
+    {
+        var list = new List<FriendApply>();
+
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT pid,targetPid,name,createdAt FROM friend_apply";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new FriendApply
+                {
+                    PlayerId = r.GetInt64(0),
+                    TargetPid = r.GetInt64(1),
+                    Name = r.IsDBNull(2) ? "" : r.GetString(2),
+                    CreatedAt = r.IsDBNull(3) ? 0 : r.GetInt64(3),
+                });
+            }
+        }
+        catch (Exception ex) { Log.Warn($"[center] 载入好友申请失败：{ex.Message}"); }
+
+        return list;
+    }
+
+    public void SaveFriendApply(FriendApply a)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"INSERT INTO friend_apply (pid,targetPid,name,createdAt) VALUES (@p,@t,@n,@c)
+ON DUPLICATE KEY UPDATE name=VALUES(name)";
+            cmd.Parameters.AddWithValue("@p", a.PlayerId);
+            cmd.Parameters.AddWithValue("@t", a.TargetPid);
+            cmd.Parameters.AddWithValue("@n", a.Name ?? "");
+            cmd.Parameters.AddWithValue("@c", a.CreatedAt);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] SaveFriendApply 失败：{ex.Message}"); }
+    }
+
+    public void DeleteFriendApply(long pid, long targetPid)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM friend_apply WHERE pid=@p AND targetPid=@t";
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.Parameters.AddWithValue("@t", targetPid);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] DeleteFriendApply 失败：{ex.Message}"); }
+    }
+
     // ---------------- 拍卖（Trade） ----------------
 
-    public void SaveAuction(Auction a)
+    /// <summary>启动加载在售/历史拍卖（最多 2 万条，避免大表拖慢启动）。</summary>
+    public List<Auction> LoadAuctions(int limit = 20_000)
+    {
+        var list = new List<Auction>();
+
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"SELECT id,sellerPid,instanceId,tid,num,price,status,expireAt
+FROM auction ORDER BY id DESC LIMIT " + Math.Max(1, limit);
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new Auction
+                {
+                    Id = r.GetInt64(0),
+                    SellerPid = r.GetInt64(1),
+                    InstanceId = r.GetInt64(2),
+                    Tid = r.GetInt32(3),
+                    Num = r.GetInt32(4),
+                    Price = r.GetInt64(5),
+                    Status = r.GetByte(6),
+                    ExpireAt = r.GetInt64(7),
+                });
+            }
+
+            Log.Info($"[trade] 载入拍卖 {list.Count} 条");
+        }
+        catch (Exception ex) { Log.Warn($"[trade] 载入拍卖失败（可能是首次启动）：{ex.Message}"); }
+
+        return list;
+    }
+
+    /// <summary>写拍卖。返回 false 表示落库失败（调用方要计数并记 Error，不能静默）。</summary>
+    public bool SaveAuction(Auction a)
     {
         try
         {
@@ -349,13 +646,54 @@ ON DUPLICATE KEY UPDATE status=VALUES(status), price=VALUES(price)";
             cmd.Parameters.AddWithValue("@e", a.ExpireAt);
             cmd.Parameters.AddWithValue("@c", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             cmd.ExecuteNonQuery();
+            return true;
         }
-        catch (Exception ex) { Log.Warn($"[trade] SaveAuction 失败：{ex.Message}"); }
+        catch (Exception ex)
+        {
+            Log.Error($"[trade] SaveAuction 失败 id={a.Id}", ex);
+            return false;
+        }
     }
 
     // ---------------- 邮件（Trade） ----------------
 
-    public void SaveMail(Mail m)
+    /// <summary>启动加载邮件（最多 5 万条；过期邮件由 Trade 侧清理）。</summary>
+    public List<Mail> LoadMails(int limit = 50_000)
+    {
+        var list = new List<Mail>();
+
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"SELECT id,toPid,fromPid,title,content,status,expireAt,createdAt
+FROM mail ORDER BY id DESC LIMIT " + Math.Max(1, limit);
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new Mail
+                {
+                    Id = r.GetInt64(0),
+                    ToPid = r.GetInt64(1),
+                    FromPid = r.GetInt64(2),
+                    Title = r.IsDBNull(3) ? "" : r.GetString(3),
+                    Content = r.IsDBNull(4) ? "" : r.GetString(4),
+                    Status = r.GetByte(5),
+                    ExpireAt = r.GetInt64(6),
+                    CreatedAt = r.GetInt64(7),
+                });
+            }
+
+            Log.Info($"[trade] 载入邮件 {list.Count} 条");
+        }
+        catch (Exception ex) { Log.Warn($"[trade] 载入邮件失败（可能是首次启动）：{ex.Message}"); }
+
+        return list;
+    }
+
+    /// <summary>写邮件。返回 false 表示落库失败。</summary>
+    public bool SaveMail(Mail m)
     {
         try
         {
@@ -373,7 +711,45 @@ ON DUPLICATE KEY UPDATE status=VALUES(status)";
             cmd.Parameters.AddWithValue("@e", m.ExpireAt);
             cmd.Parameters.AddWithValue("@ca", m.CreatedAt);
             cmd.ExecuteNonQuery();
+            return true;
         }
-        catch (Exception ex) { Log.Warn($"[trade] SaveMail 失败：{ex.Message}"); }
+        catch (Exception ex)
+        {
+            Log.Error($"[trade] SaveMail 失败 id={m.Id}", ex);
+            return false;
+        }
+    }
+
+    /// <summary>一键领取：一条 SQL 把所有勾选的邮件标记为已领（属于同一玩家才生效）。</summary>
+    public bool MarkMailsClaimed(long toPid, long[] ids)
+    {
+        if (ids == null || ids.Length == 0) return true;
+
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+
+            var sb = new System.Text.StringBuilder(ids.Length * 12 + 64);
+            sb.Append("UPDATE mail SET status=2 WHERE toPid=@p AND status<>2 AND id IN (");
+
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append("@i").Append(i);
+                cmd.Parameters.AddWithValue("@i" + i, ids[i]);
+            }
+
+            sb.Append(')');
+            cmd.CommandText = sb.ToString();
+            cmd.Parameters.AddWithValue("@p", toPid);
+            cmd.ExecuteNonQuery();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[trade] MarkMailsClaimed 失败 pid={toPid} n={ids.Length}", ex);
+            return false;
+        }
     }
 }

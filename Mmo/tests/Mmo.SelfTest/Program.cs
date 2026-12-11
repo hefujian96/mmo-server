@@ -54,6 +54,7 @@ internal static class Program
         TestChatDedupe();
         TestChatRateBucket();
         TestChatSensitiveFilter();
+        TestEquipStrengthen();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
@@ -386,6 +387,42 @@ internal static class Program
 
         var empty = SensitiveWordFilter.Build(Array.Empty<string>());
         Check("空词表直接放行", empty.IsEmpty && empty.Apply("敏感词") == "敏感词");
+    }
+
+    /// <summary>
+    /// 强化加成：每级 +2 攻 / +1 防 / +10 血（P0 规则）。
+    /// 这是纯属性计算，不需要起服务就能验证。
+    /// </summary>
+    private static void TestEquipStrengthen()
+    {
+        Console.WriteLine("[装备强化加成]");
+
+        var cfg = new Mmo.Game.Items.ItemConfig
+        {
+            Items = new[]
+            {
+                new Mmo.Game.Items.ItemDef
+                {
+                    Tid = 5004, Name = "粗铁剑", Type = Mmo.Game.Items.ItemType.Equip,
+                    MaxStack = 1, Slot = Mmo.Game.Items.EquipSlot.Weapon,
+                    Attack = 8, Defense = 0, Hp = 0, ReqLevel = 1,
+                },
+            },
+        }.Build();
+
+        var p = new Mmo.Game.Items.PlayerData { PlayerId = 1, Level = 10 };
+
+        var item = new Mmo.Game.Items.ItemInstance { Id = 1001, Tid = 5004, Num = 1, Strengthen = 0 };
+        p.Equip[Mmo.Game.Items.EquipSlot.Weapon] = item;
+
+        p.ApplyEquipStats(cfg);
+        CheckEq("+0 时攻击 = 基础 8", 8, p.EquipAttack);
+
+        item.Strengthen = 3;
+        p.ApplyEquipStats(cfg);
+        CheckEq("+3 时攻击 = 8 + 3×2", 14, p.EquipAttack);
+        CheckEq("+3 时防御 = 0 + 3×1", 3, p.EquipDefense);
+        CheckEq("+3 时生命 = 0 + 3×10", 30, p.EquipHp);
     }
 
     private static void Check(string name, bool ok, string detail = null)    {

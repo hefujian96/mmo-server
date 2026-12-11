@@ -243,6 +243,50 @@ VALUES (@a, '', 1, 1, 0, 100, 100, 50, 50, 0, 1, 0, 0, @t)";
         UpdatedAt = r.GetInt64(15),
     };
 
+    // ---------------------------------------------------------------- 每日标记
+
+    public int TryMarkDaily(long playerId, string dayKey)
+    {
+        try
+        {
+            using var conn = new MySqlConnection(_cs);
+            conn.Open();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT IGNORE INTO player_daily (pid, dayKey) VALUES (@p,@d)";
+            cmd.Parameters.AddWithValue("@p", playerId);
+            cmd.Parameters.AddWithValue("@d", dayKey ?? "");
+
+            return cmd.ExecuteNonQuery() > 0 ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[store] TryMarkDaily 失败 pid={playerId} key={dayKey}：{ex.Message}");
+            return -1;
+        }
+    }
+
+    public int CountDaily(long playerId, string prefix)
+    {
+        try
+        {
+            using var conn = new MySqlConnection(_cs);
+            conn.Open();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM player_daily WHERE pid=@p AND dayKey LIKE CONCAT(@x,'%')";
+            cmd.Parameters.AddWithValue("@p", playerId);
+            cmd.Parameters.AddWithValue("@x", prefix ?? "");
+
+            return Convert.ToInt32(cmd.ExecuteScalar());
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[store] CountDaily 失败 pid={playerId} prefix={prefix}：{ex.Message}");
+            return 0;
+        }
+    }
+
     // ---------------------------------------------------------------- 统计
 
     public int PlayerCount => Count("player");

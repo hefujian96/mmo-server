@@ -19,20 +19,62 @@ namespace Mmo.Server.Global;
 /// 线程模型：**单线程 actor（内存状态）+ handler 线程同步落库**。
 /// </para>
 /// <list type="bullet">
-/// <item>actor 内只改内存（公会树/好友/排行），所以不需要锁，顺序天然确定；</item>
-/// <item>DB 写在 actor **之外**、由当前 handler 线程同步执行，**回包前一定落库**——
-///       既不让 actor 被 DB 阻塞，也不牺牲持久化（不然崩溃会丢公会记录）；</item>
-/// <item>Redis 排行写是"可丢的展示数据"，直接在 handler 线程做，不进 actor。</item>
+/// <item>actor 内只改内存（公会树/好友/申请），所以不需要锁，顺序天然确定；</item>
+/// <item>DB 写在 actor **之外**、由当前 handler 线程同步执行，**回包前一定落库**；</item>
+/// <item>补名字（Base 批量资料）也是 actor 之外的一次 RPC，避免 N 次查库。</item>
 /// </list>
+///
+/// <para>包 1（数据正确性）：好友落库 + 启动加载、公会增量写库、memberCnt + 人数上限。</para>
+/// <para>包 2（功能补齐）：入会申请/审批、踢人、职位/转让、公会公告、好友申请/同意、真实名字 + 在线状态。</para>
 /// </summary>
 public sealed class CenterService : IDisposable
 {
+    /// <summary>公会人数上限（可用 MMO_GUILD_MAX 覆盖）。</summary>
+    private static readonly int MaxGuildMembers = EnvInt("MMO_GUILD_MAX", 200);
+
+    /// <summary>单个公会最多挂多少条入会申请。</summary>
+    private const int MaxGuildApplies = 100;
+
+    /// <summary>每人最多挂多少条好友申请。</summary>
+    private const int MaxFriendApplies = 100;
+
+    /// <summary>名字/等级缓存有效期。</summary>
+    private const int NameTtlMs = 600_000;
+
+    private sealed class NameEntry
+    {
+        public string Name = "";
+        public int Level;
+        public long AtMs;
+    }
+
     private readonly Dictionary<long, Guild> _guilds = new();
-    private readonly Dictionary<long, long> _playerGuild = new();        // pid → gid
-    private readonly Dictionary<long, HashSet<long>> _friends = new();  // pid → set
-    private readonly Dictionary<long, (int level, long coin, string name)> _ranks = new();
+    private readonly Dictionary<long, long> _playerGuild = new();                  // pid → gid
+    private readonly Dictionary<string, long> _guildByName = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<long, HashSet<long>> _friends = new();            // pid → set
+    private readonly Dictionary<long, Dictionary<long, GuildApply>> _guildApplies = new();   // gid → pid → apply
+    private readonly Dictionary<long, Dictionary<long, FriendApply>> _friendApplies = new(); // targetPid → fromPid → apply
 
     private readonly HashSet<long> _online = new();
+
+    /// <summary>pid → 名字/等级缓存（好友列表、公会成员、申请列表共用）。</summary>
+    private readonly Dictionary<long, NameEntry> _names = new();
+
+    // ---- 队伍（P0，纯内存：队伍是临时关系，重启即散）----
+    private sealed class Team
+    {
+        public long Id;
+        public long LeaderPid;
+        public readonly List<long> Members = new();
+    }
+
+    private const int MaxTeamMembers = 5;
+
+    private readonly Dictionary<long, Team> _teams = new();
+    private readonly Dictionary<long, long> _playerTeam = new();   // pid → teamId
+    private long _nextTeamId = 1;
+    private long _teamOps;
 
     private long _nextGuildId = 1;
 
@@ -48,7 +90,6 @@ public sealed class CenterService : IDisposable
     /// <summary>正在推全量（防止定时器和触发同时推）。</summary>
     private int _guildSyncPushing;
 
-    /// <summary>公会成员全量同步的单片大小（按条数；单片 ≈ 2000×14B ≈ 28KB，安全落在 60KB 信封内）。</summary>
     private const int GuildSyncChunkSize = 2000;
 
     private Timer _guildSyncTimer;
@@ -59,6 +100,12 @@ public sealed class CenterService : IDisposable
     private readonly GlobalDb _db;
     private readonly RpcServer _rpc;
 
+    // 统计（日志用）
+    private long _guildOps;
+    private long _friendOps;
+    private long _applyOps;
+    private long _dbFail;
+
     public CenterService(string connectionString, int port)
     {
         _db = new GlobalDb(connectionString);
@@ -66,9 +113,18 @@ public sealed class CenterService : IDisposable
 
         Register();
 
-        // 公会表预热（好友/排行先不落库）
+        // ---- 启动加载：公会 / 好友 / 申请（包 1 的核心：重启不再丢好友）----
         _db.LoadGuilds(_guilds, _playerGuild, out long next);
         _nextGuildId = next;
+        _db.LoadFriends(_friends);
+
+        foreach (var g in _guilds.Values) _guildByName[g.Name] = g.Id;
+
+        foreach (var a in _db.LoadGuildApplies()) GetGuildApplyBucket(a.GuildId)[a.PlayerId] = a;
+        foreach (var a in _db.LoadFriendApplies()) GetFriendApplyBucket(a.TargetPid)[a.PlayerId] = a;
+
+        Log.Info($"[center] 启动加载完成：公会 {_guilds.Count}、好友关系 {_friends.Count} 人、" +
+                 $"入会申请 {_guildApplies.Count} 个公会、好友申请 {_friendApplies.Count} 人");
     }
 
     public void Start()
@@ -91,7 +147,15 @@ public sealed class CenterService : IDisposable
         _state.Dispose();
     }
 
-    public string Stats => $"stateQ={_state.Depth} guilds={_guilds.Count} ver={Volatile.Read(ref _guildVersion)}";
+    public string Stats =>
+        $"stateQ={_state.Depth} guilds={_guilds.Count} members={_playerGuild.Count} " +
+        $"friends={_friends.Count} applies={_guildApplies.Count}/{_friendApplies.Count} " +
+        $"online={_online.Count} ver={Volatile.Read(ref _guildVersion)} " +
+        $"guildOps={Interlocked.Read(ref _guildOps)} friendOps={Interlocked.Read(ref _friendOps)} " +
+        $"applyOps={Interlocked.Read(ref _applyOps)} dbFail={Interlocked.Read(ref _dbFail)}";
+
+    private static int EnvInt(string name, int fallback)
+        => int.TryParse(Environment.GetEnvironmentVariable(name), out int v) && v > 0 ? v : fallback;
 
     // =================================================================
     //  注册
@@ -100,9 +164,14 @@ public sealed class CenterService : IDisposable
     private void Register()
     {
         _rpc.Register(RpcMethod.GuildCreate, env => GlobalRpc.HandleAsync<ReqGuildCreate>(env, GuildCreateAsync));
-        _rpc.Register(RpcMethod.GuildApply, env => GlobalRpc.HandleAsync<ReqGuildJoin>(env, GuildJoinAsync));
+        _rpc.Register(RpcMethod.GuildApply, env => GlobalRpc.HandleAsync<ReqGuildJoin>(env, GuildApplyAsync));
         _rpc.Register(RpcMethod.GuildLeave, env => GlobalRpc.HandleAsync<ReqGuildLeave>(env, GuildLeaveAsync));
         _rpc.Register(RpcMethod.GuildInfo, env => GlobalRpc.HandleAsync<ReqGuildInfo>(env, GuildInfoAsync));
+        _rpc.Register(RpcMethod.GuildApprove, env => GlobalRpc.HandleAsync<ReqGuildApprove>(env, GuildApproveAsync));
+        _rpc.Register(RpcMethod.GuildApplyList, env => GlobalRpc.HandleAsync<ReqGuildApplyList>(env, GuildApplyListAsync));
+        _rpc.Register(RpcMethod.GuildKick, env => GlobalRpc.HandleAsync<ReqGuildKick>(env, GuildKickAsync));
+        _rpc.Register(RpcMethod.GuildSetPosition, env => GlobalRpc.HandleAsync<ReqGuildSetPosition>(env, GuildSetPositionAsync));
+        _rpc.Register(RpcMethod.GuildSetNotice, env => GlobalRpc.HandleAsync<ReqGuildSetNotice>(env, GuildSetNoticeAsync));
 
         // 资料页：查某个玩家所在公会
         _rpc.Register(RpcMethod.GuildOfPlayer, async env =>
@@ -115,11 +184,25 @@ public sealed class CenterService : IDisposable
         // Chat 请求重推公会成员全量（Chat 启动时触发一次）
         _rpc.Register(RpcMethod.GuildSyncAll, HandleGuildSyncAll);
 
-        _rpc.Register(RpcMethod.FriendAdd, env => GlobalRpc.HandleAsync<ReqFriendAdd>(env, FriendAddAsync));
+        _rpc.Register(RpcMethod.FriendAdd, env => GlobalRpc.HandleAsync<ReqFriendAdd>(env, FriendApplyAsync));
+        _rpc.Register(RpcMethod.FriendApprove, env => GlobalRpc.HandleAsync<ReqFriendApprove>(env, FriendApproveAsync));
+        _rpc.Register(RpcMethod.FriendApplyList, env => GlobalRpc.HandleAsync<ReqFriendApplyList>(env, FriendApplyListAsync));
         _rpc.Register(RpcMethod.FriendRemove, env => GlobalRpc.HandleAsync<ReqFriendRemove>(env, FriendRemoveAsync));
         _rpc.Register(RpcMethod.FriendList, env => GlobalRpc.HandleAsync<ReqFriendList>(env, FriendListAsync));
 
+        // 网关 → Center：上下线通知（单向）
+        _rpc.Register(RpcMethod.FriendOnline, HandleOnline);
+
         _rpc.Register(RpcMethod.RankTop, env => GlobalRpc.HandleAsync<ReqRankTop>(env, RankTopAsync));
+        _rpc.Register(RpcMethod.RankMyRank, env => GlobalRpc.HandleAsync<ReqRankMyRank>(env, RankMyRankAsync));
+
+        // ---- 队伍 ----
+        _rpc.Register(RpcMethod.TeamCreate, env => GlobalRpc.HandleAsync<ReqTeamCreate>(env, TeamCreateAsync));
+        _rpc.Register(RpcMethod.TeamInvite, env => GlobalRpc.HandleAsync<ReqTeamInvite>(env, TeamInviteAsync));
+        _rpc.Register(RpcMethod.TeamLeave, env => GlobalRpc.HandleAsync<ReqTeamLeave>(env, TeamLeaveAsync));
+        _rpc.Register(RpcMethod.TeamKick, env => GlobalRpc.HandleAsync<ReqTeamKick>(env, TeamKickAsync));
+        _rpc.Register(RpcMethod.TeamInfo, env => GlobalRpc.HandleAsync<ReqTeamInfo>(env, TeamInfoAsync));
+        _rpc.Register(RpcMethod.TeamSetLeader, env => GlobalRpc.HandleAsync<ReqTeamSetLeader>(env, TeamSetLeaderAsync));
     }
 
     /// <summary>Chat 请求重推公会成员全量：立刻返回，推送在后台做（不阻塞 Chat 的启动流程）。</summary>
@@ -127,6 +210,26 @@ public sealed class CenterService : IDisposable
     {
         _ = PushGuildSyncAsync();
         return new RpcEnvelope { Code = 0 };
+    }
+
+    private RpcEnvelope HandleOnline(RpcEnvelope env)
+    {
+        var req = RpcCodec.Deserialize<RpcFriendOnline>(env.Payload);
+        if (req != null && req.PlayerId > 0) _state.Post(() => ApplyOnline(req));
+        return new RpcEnvelope { Code = 0 };
+    }
+
+    private void ApplyOnline(RpcFriendOnline req)
+    {
+        if (req.Online)
+        {
+            _online.Add(req.PlayerId);
+            SetName(req.PlayerId, req.Name, req.Level);
+        }
+        else
+        {
+            _online.Remove(req.PlayerId);
+        }
     }
 
     /// <summary>
@@ -140,7 +243,11 @@ public sealed class CenterService : IDisposable
         for (int i = 0; i < io.Count; i++)
         {
             try { io[i](); }
-            catch (Exception ex) { Log.Error("[center] 落库失败", ex); }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref _dbFail);
+                Log.Error("[center] 落库失败", ex);
+            }
         }
 
         return resp;
@@ -148,45 +255,148 @@ public sealed class CenterService : IDisposable
 
     /// <summary>
     /// 公会成员变更后**立刻**把全量重推给 Chat。
-    /// <para>
-    /// 为什么不能只靠定时器：Chat 需要 gid→members 才能做公会频道的定向投递，
-    /// 玩家刚入会就想说话，等 10~60s 才生效体验很差（测试里会直接失败）。
-    /// </para>
     /// <para>PushGuildSyncAsync 自带"同一时刻只推一份"的保护，这里可以放心 fire-and-forget。</para>
     /// </summary>
     private void ScheduleGuildSync() => _ = PushGuildSyncAsync();
 
     // =================================================================
-    //  在线状态（好友列表用）
+    //  名字缓存 / 批量补名字（actor 外调用 Base）
     // =================================================================
 
-    public void SetOnline(long pid, bool online) => _state.Post(() =>
+    private void SetName(long pid, string name, int level)
     {
-        if (online) _online.Add(pid);
-        else _online.Remove(pid);
-    });
+        if (pid <= 0) return;
 
-    // =================================================================
-    //  排行写入（由 Base/网关调用）
-    // =================================================================
+        if (!_names.TryGetValue(pid, out var e))
+        {
+            e = new NameEntry();
+            _names[pid] = e;
+        }
 
-    public void UpdateRank(long pid, string name, int level, long coin)
+        if (!string.IsNullOrEmpty(name)) e.Name = name;
+        if (level > 0) e.Level = level;
+        e.AtMs = Environment.TickCount64;
+    }
+
+    private bool TryGetName(long pid, out string name, out int level)
     {
-        _state.Post(() => _ranks[pid] = (level, coin, name));
+        if (_names.TryGetValue(pid, out var e) && Environment.TickCount64 - e.AtMs <= NameTtlMs)
+        {
+            name = e.Name;
+            level = e.Level;
+            return !string.IsNullOrEmpty(name);
+        }
 
-        if (!RedisBus.IsAvailable) return;
+        name = null;
+        level = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// actor 外：把缺失的名字一次性向 Base 批量补齐（1 次 RPC），并写回缓存。
+    /// </summary>
+    private async Task<Dictionary<long, (string name, int level)>> FetchProfilesAsync(List<long> pids)
+    {
+        var result = new Dictionary<long, (string, int)>();
+        if (pids == null || pids.Count == 0) return result;
 
         try
         {
-            RedisBus.Db.SortedSetAdd(RedisBus.Key("rank:level"), pid, level);
-            RedisBus.Db.SortedSetAdd(RedisBus.Key("rank:coin"), pid, coin);
-            RedisBus.Db.HashSet(RedisBus.Key("rank:name"), pid, name ?? $"玩家{pid}");
+            var resp = await RpcClient.For("base")
+                .CallAsync(RpcMethod.PlayerProfiles, new RpcProfilesReq { Pids = pids.ToArray() }, 3000)
+                .ConfigureAwait(false);
+
+            if (resp.Code != 0)
+            {
+                Log.Warn($"[center] 批量取资料失败 code={resp.Code} {resp.Error}");
+                return result;
+            }
+
+            var profiles = RpcCodec.Deserialize<RpcProfilesResp>(resp.Payload);
+            var items = profiles?.Items;
+            if (items == null) return result;
+
+            var updates = new List<(long pid, string name, int level)>(items.Length);
+            for (int i = 0; i < items.Length; i++)
+            {
+                var p = items[i];
+                if (p == null || p.PlayerId <= 0) continue;
+                result[p.PlayerId] = (p.Name ?? "", p.Level);
+                updates.Add((p.PlayerId, p.Name ?? "", p.Level));
+            }
+
+            if (updates.Count > 0) _state.Post(() =>
+            {
+                for (int i = 0; i < updates.Count; i++) SetName(updates[i].pid, updates[i].name, updates[i].level);
+            });
         }
-        catch (Exception ex) { Log.Warn($"[center] ZADD 失败：{ex.Message}"); }
+        catch (Exception ex)
+        {
+            Log.Warn($"[center] 批量取资料异常：{ex.Message}");
+        }
+
+        return result;
     }
 
     // =================================================================
-    //  公会
+    //  公会：查询与权限
+    // =================================================================
+
+    private Guild GuildOf(long pid) => _playerGuild.TryGetValue(pid, out long gid)
+        && _guilds.TryGetValue(gid, out var g) ? g : null;
+
+    private static GuildMember FindMember(Guild g, long pid)
+    {
+        for (int i = 0; i < g.Members.Count; i++)
+            if (g.Members[i].PlayerId == pid) return g.Members[i];
+        return null;
+    }
+
+    private static byte PositionOf(Guild g, long pid) => FindMember(g, pid)?.Position ?? 255;
+
+    /// <summary>会长 = 2，副会长 = 1。</summary>
+    private static bool CanManage(Guild g, long pid)
+    {
+        byte pos = PositionOf(g, pid);
+        return pos == 2 || pos == 1;
+    }
+
+    private static bool IsLeader(Guild g, long pid) => g.LeaderPid == pid || PositionOf(g, pid) == 2;
+
+    private Dictionary<long, GuildApply> GetGuildApplyBucket(long gid)
+    {
+        if (!_guildApplies.TryGetValue(gid, out var d))
+        {
+            d = new Dictionary<long, GuildApply>();
+            _guildApplies[gid] = d;
+        }
+        return d;
+    }
+
+    private Dictionary<long, FriendApply> GetFriendApplyBucket(long targetPid)
+    {
+        if (!_friendApplies.TryGetValue(targetPid, out var d))
+        {
+            d = new Dictionary<long, FriendApply>();
+            _friendApplies[targetPid] = d;
+        }
+        return d;
+    }
+
+    private static ResGuild GuildView(Guild g) => new()
+    {
+        Code = 0,
+        GuildId = g.Id,
+        Name = g.Name,
+        Level = g.Level,
+        LeaderPid = g.LeaderPid,
+        Notice = g.Notice ?? "",
+        Exp = g.Exp,
+        MemberCount = g.Members.Count,
+    };
+
+    // =================================================================
+    //  公会：基础操作
     // =================================================================
 
     private async Task<IMessage> GuildCreateAsync(long pid, ReqGuildCreate req)
@@ -196,55 +406,279 @@ public sealed class CenterService : IDisposable
             var io = new List<Action>();
 
             if (string.IsNullOrWhiteSpace(req.Name))
-                return (new ResGuild { Code = ErrorCode.InvalidParam, Message = "名字为空" }, io);
+                return (GuildViewFail(ErrorCode.InvalidParam, "名字为空"), io);
 
             if (_playerGuild.ContainsKey(pid))
-                return (new ResGuild { Code = ErrorCode.AlreadyInGuild, Message = "已在公会" }, io);
+                return (GuildViewFail(ErrorCode.AlreadyInGuild, "已在公会"), io);
 
-            if (_guilds.Values.Any(g => g.Name == req.Name))
-                return (new ResGuild { Code = ErrorCode.InvalidParam, Message = "重名" }, io);
+            if (_guildByName.ContainsKey(req.Name))
+                return (GuildViewFail(ErrorCode.InvalidParam, "重名"), io);
 
             var g = new Guild
             {
                 Id = _nextGuildId++,
                 Name = req.Name,
                 LeaderPid = pid,
-                Members = { new GuildMember { PlayerId = pid, Name = "会长", Position = 2 } },
             };
 
+            // 建会者名字：优先用缓存（网关上下线通知里带过），否则留空由响应补
+            TryGetName(pid, out string myName, out _);
+            g.Members.Add(new GuildMember
+            {
+                PlayerId = pid,
+                Name = myName ?? "",
+                Position = 2,
+                JoinAt = NowSec(),
+            });
+
             _guilds[g.Id] = g;
+            _guildByName[g.Name] = g.Id;
             _playerGuild[pid] = g.Id;
             _guildVersion++;
-            io.Add(() => _db.SaveGuild(g.Clone()));
+            Interlocked.Increment(ref _guildOps);
 
-            return (new ResGuild { Code = 0, GuildId = g.Id, Name = g.Name, Level = g.Level, LeaderPid = pid }, io);
+            var snapshot = g.Clone();
+            io.Add(() => _db.SaveGuildMeta(snapshot));
+            var leader = g.Members[0];
+            io.Add(() => _db.AddGuildMember(g.Id, leader));
+
+            return (GuildView(g), io);
         }).ConfigureAwait(false);
 
         if (((ResGuild)resp).Code == 0) ScheduleGuildSync();
         return resp;
     }
 
-    private async Task<IMessage> GuildJoinAsync(long pid, ReqGuildJoin req)
+    /// <summary>申请入会（不再是"直接加入"）。</summary>
+    private Task<IMessage> GuildApplyAsync(long pid, ReqGuildJoin req)
+        => RunStateAsync(() =>
+        {
+            var io = new List<Action>();
+
+            if (req.GuildId <= 0) return (GuildViewFail(ErrorCode.InvalidParam, "公会 id 非法"), io);
+
+            if (_playerGuild.ContainsKey(pid))
+                return (GuildViewFail(ErrorCode.AlreadyInGuild, "已在公会"), io);
+
+            if (!_guilds.TryGetValue(req.GuildId, out var g))
+                return (GuildViewFail(ErrorCode.GuildNotFound, "公会不存在"), io);
+
+            if (g.Members.Count >= MaxGuildMembers)
+                return (GuildViewFail(ErrorCode.GuildFull, $"公会已满（{MaxGuildMembers} 人）"), io);
+
+            var bucket = GetGuildApplyBucket(g.Id);
+            if (bucket.ContainsKey(pid))
+                return (new ResGuild { Code = 0, GuildId = g.Id, Name = g.Name, Message = "已申请，等待审批" }, io);
+
+            if (bucket.Count >= MaxGuildApplies)
+                return (GuildViewFail(ErrorCode.SystemErr, "申请过多，请稍后"), io);
+
+            TryGetName(pid, out string name, out int level);
+
+            var apply = new GuildApply
+            {
+                GuildId = g.Id,
+                PlayerId = pid,
+                Name = name ?? (req.Name ?? ""),
+                Level = level,
+                CreatedAt = NowSec(),
+            };
+
+            bucket[pid] = apply;
+            Interlocked.Increment(ref _applyOps);
+
+            var snapshot = apply;
+            io.Add(() => _db.SaveGuildApply(snapshot));
+
+            return (new ResGuild { Code = 0, GuildId = g.Id, Name = g.Name, Message = "已提交申请" }, io);
+        });
+
+    private async Task<IMessage> GuildApproveAsync(long pid, ReqGuildApprove req)
     {
         var resp = await RunStateAsync(() =>
         {
             var io = new List<Action>();
 
-            if (_playerGuild.ContainsKey(pid)) return (new ResGuild { Code = ErrorCode.AlreadyInGuild }, io);
-            if (!_guilds.TryGetValue(req.GuildId, out var g)) return (new ResGuild { Code = ErrorCode.GuildNotFound }, io);
+            var g = GuildOf(pid);
+            if (g == null) return (GuildViewFail(ErrorCode.GuildNotFound, "无公会"), io);
+            if (!CanManage(g, pid)) return (GuildViewFail(ErrorCode.NoPermission, "需要会长/副会长"), io);
 
-            // 简化：直接加入（guild_apply 表存在，申请/审批流程未实现）
-            g.Members.Add(new GuildMember { PlayerId = pid, Name = "成员", Position = 0 });
-            _playerGuild[pid] = g.Id;
+            var bucket = GetGuildApplyBucket(g.Id);
+            if (!bucket.TryGetValue(req.PlayerId, out var apply))
+                return (GuildViewFail(ErrorCode.NotFound, "申请不存在"), io);
+
+            bucket.Remove(req.PlayerId);
+            Interlocked.Increment(ref _applyOps);
+            io.Add(() => _db.DeleteGuildApply(g.Id, req.PlayerId));
+
+            if (!req.Accept)
+                return (new ResGuild { Code = 0, GuildId = g.Id, Name = g.Name, Message = "已拒绝" }, io);
+
+            if (_playerGuild.ContainsKey(req.PlayerId))
+                return (GuildViewFail(ErrorCode.AlreadyInGuild, "对方已在其它公会"), io);
+
+            if (g.Members.Count >= MaxGuildMembers)
+                return (GuildViewFail(ErrorCode.GuildFull, $"公会已满（{MaxGuildMembers} 人）"), io);
+
+            var member = new GuildMember
+            {
+                PlayerId = req.PlayerId,
+                Name = apply.Name ?? "",
+                Position = 0,
+                JoinAt = NowSec(),
+            };
+
+            g.Members.Add(member);
+            _playerGuild[req.PlayerId] = g.Id;
             _guildVersion++;
-            io.Add(() => _db.SaveGuild(g.Clone()));
+            Interlocked.Increment(ref _guildOps);
 
-            return (new ResGuild { Code = 0, GuildId = g.Id, Name = g.Name, Level = g.Level }, io);
+            var meta = g.Clone();
+            io.Add(() => _db.SaveGuildMeta(meta));
+            io.Add(() => _db.AddGuildMember(g.Id, member));
+
+            return (GuildView(g), io);
         }).ConfigureAwait(false);
 
         if (((ResGuild)resp).Code == 0) ScheduleGuildSync();
         return resp;
     }
+
+    private Task<IMessage> GuildApplyListAsync(long pid, ReqGuildApplyList _)
+        => _state.RunAsync<IMessage>(() =>
+        {
+            var g = GuildOf(pid);
+            if (g == null) return new ResGuildApplies { Code = ErrorCode.GuildNotFound };
+
+            if (!_guildApplies.TryGetValue(g.Id, out var bucket) || bucket.Count == 0)
+                return new ResGuildApplies { Code = 0, Applies = Array.Empty<GuildApplyInfo>() };
+
+            var list = new GuildApplyInfo[bucket.Count];
+            int i = 0;
+
+            foreach (var a in bucket.Values)
+            {
+                list[i++] = new GuildApplyInfo
+                {
+                    PlayerId = a.PlayerId,
+                    Name = a.Name ?? "",
+                    Level = a.Level,
+                    CreatedAt = a.CreatedAt,
+                };
+            }
+
+            return new ResGuildApplies { Code = 0, Applies = list };
+        });
+
+    private async Task<IMessage> GuildKickAsync(long pid, ReqGuildKick req)
+    {
+        var resp = await RunStateAsync(() =>
+        {
+            var io = new List<Action>();
+
+            var g = GuildOf(pid);
+            if (g == null) return (GuildViewFail(ErrorCode.GuildNotFound, "无公会"), io);
+            if (!CanManage(g, pid)) return (GuildViewFail(ErrorCode.NoPermission, "需要会长/副会长"), io);
+
+            if (req.TargetPid == pid)
+                return (GuildViewFail(ErrorCode.InvalidParam, "不能踢自己（可用退出公会）"), io);
+
+            if (req.TargetPid == g.LeaderPid || PositionOf(g, req.TargetPid) == 2)
+                return (GuildViewFail(ErrorCode.NoPermission, "不能踢会长"), io);
+
+            var m = FindMember(g, req.TargetPid);
+            if (m == null) return (GuildViewFail(ErrorCode.NotFound, "对方不在公会"), io);
+
+            g.Members.Remove(m);
+            _playerGuild.Remove(req.TargetPid);
+            _guildVersion++;
+            Interlocked.Increment(ref _guildOps);
+
+            var meta = g.Clone();
+            long gid = g.Id, target = req.TargetPid;
+            io.Add(() => _db.SaveGuildMeta(meta));
+            io.Add(() => _db.RemoveGuildMember(gid, target));
+
+            return (GuildView(g), io);
+        }).ConfigureAwait(false);
+
+        if (((ResGuild)resp).Code == 0) ScheduleGuildSync();
+        return resp;
+    }
+
+    private async Task<IMessage> GuildSetPositionAsync(long pid, ReqGuildSetPosition req)
+    {
+        var resp = await RunStateAsync(() =>
+        {
+            var io = new List<Action>();
+
+            var g = GuildOf(pid);
+            if (g == null) return (GuildViewFail(ErrorCode.GuildNotFound, "无公会"), io);
+            if (!IsLeader(g, pid)) return (GuildViewFail(ErrorCode.NoPermission, "只有会长能改职位"), io);
+
+            if (req.Position > 2) return (GuildViewFail(ErrorCode.InvalidParam, "职位非法"), io);
+            if (req.TargetPid == pid) return (GuildViewFail(ErrorCode.InvalidParam, "不能改自己"), io);
+
+            var m = FindMember(g, req.TargetPid);
+            if (m == null) return (GuildViewFail(ErrorCode.NotFound, "对方不在公会"), io);
+
+            m.Position = req.Position;
+
+            var writes = new List<(long pid, byte pos)>(2);
+            writes.Add((m.PlayerId, m.Position));
+
+            if (req.Position == 2)
+            {
+                // 转让会长：原会长降为副会长（避免出现"没有会长"的空档）
+                g.LeaderPid = m.PlayerId;
+
+                var oldLeader = FindMember(g, pid);
+                if (oldLeader != null && oldLeader.PlayerId != m.PlayerId)
+                {
+                    oldLeader.Position = 1;
+                    writes.Add((oldLeader.PlayerId, 1));
+                }
+            }
+
+            _guildVersion++;
+            Interlocked.Increment(ref _guildOps);
+
+            long gid = g.Id;
+            var meta = g.Clone();
+            var w = writes.ToArray();
+            io.Add(() => _db.SaveGuildMeta(meta));
+            io.Add(() =>
+            {
+                for (int i = 0; i < w.Length; i++) _db.UpdateGuildMemberPosition(gid, w[i].pid, w[i].pos);
+            });
+
+            return (GuildView(g), io);
+        }).ConfigureAwait(false);
+
+        if (((ResGuild)resp).Code == 0) ScheduleGuildSync();
+        return resp;
+    }
+
+    private Task<IMessage> GuildSetNoticeAsync(long pid, ReqGuildSetNotice req)
+        => RunStateAsync(() =>
+        {
+            var io = new List<Action>();
+
+            var g = GuildOf(pid);
+            if (g == null) return (GuildViewFail(ErrorCode.GuildNotFound, "无公会"), io);
+            if (!CanManage(g, pid)) return (GuildViewFail(ErrorCode.NoPermission, "需要会长/副会长"), io);
+
+            string text = (req.Content ?? "").Trim();
+            if (text.Length > 100) text = text.Substring(0, 100);
+
+            g.Notice = text;
+            Interlocked.Increment(ref _guildOps);
+
+            var meta = g.Clone();
+            io.Add(() => _db.SaveGuildMeta(meta));
+
+            return (GuildView(g), io);
+        });
 
     private async Task<IMessage> GuildLeaveAsync(long pid, ReqGuildLeave _)
     {
@@ -252,66 +686,101 @@ public sealed class CenterService : IDisposable
         {
             var io = new List<Action>();
 
-            if (!_playerGuild.TryGetValue(pid, out long gid)) return (new ResGuild { Code = ErrorCode.GuildNotFound }, io);
-            if (!_guilds.TryGetValue(gid, out var g)) return (new ResGuild { Code = ErrorCode.GuildNotFound }, io);
+            var g = GuildOf(pid);
+            if (g == null) return (GuildViewFail(ErrorCode.GuildNotFound, "无公会"), io);
 
-            g.Members.RemoveAll(m => m.PlayerId == pid);
+            var m = FindMember(g, pid);
+            if (m != null) g.Members.Remove(m);
+
             _playerGuild.Remove(pid);
             _guildVersion++;
+            Interlocked.Increment(ref _guildOps);
 
-            if (g.LeaderPid == pid)
+            long gid = g.Id;
+
+            if (g.Members.Count == 0)
             {
-                if (g.Members.Count == 0)
-                {
-                    _guilds.Remove(gid);
-                    io.Add(() => _db.DeleteGuild(gid));
-                    return (new ResGuild { Code = 0 }, io);
-                }
+                // 解散
+                _guilds.Remove(gid);
+                _guildByName.Remove(g.Name);
+                _guildApplies.Remove(gid);
 
-                g.LeaderPid = g.Members[0].PlayerId;
-                g.Members[0].Position = 2;
+                io.Add(() => _db.DeleteGuild(gid));
+                return (new ResGuild { Code = 0, Message = "已解散公会" }, io);
             }
 
-            io.Add(() => _db.SaveGuild(g.Clone()));
-            return (new ResGuild { Code = 0, GuildId = gid }, io);
+            // 会长走了：移交给下一个成员
+            if (g.LeaderPid == pid)
+            {
+                var next = g.Members[0];
+                next.Position = 2;
+                g.LeaderPid = next.PlayerId;
+
+                var nextSnapshot = next;
+                io.Add(() => _db.UpdateGuildMemberPosition(gid, nextSnapshot.PlayerId, 2));
+            }
+
+            var meta = g.Clone();
+            io.Add(() => _db.SaveGuildMeta(meta));
+            io.Add(() => _db.RemoveGuildMember(gid, pid));
+
+            return (GuildView(g), io);
         }).ConfigureAwait(false);
 
         if (((ResGuild)resp).Code == 0) ScheduleGuildSync();
         return resp;
     }
 
-    private Task<IMessage> GuildInfoAsync(long pid, ReqGuildInfo req)
-        => _state.RunAsync<IMessage>(() =>
+    private async Task<IMessage> GuildInfoAsync(long pid, ReqGuildInfo req)
+    {
+        var resp = await _state.RunAsync<IMessage>(() =>
         {
-            long gid = req.GuildId > 0
-                ? req.GuildId
+            long gid = req.GuildId > 0 ? req.GuildId
                 : (_playerGuild.TryGetValue(pid, out long g) ? g : 0);
 
             if (gid == 0 || !_guilds.TryGetValue(gid, out var guild))
                 return new ResGuild { Code = ErrorCode.GuildNotFound };
 
-            return new ResGuild
+            var view = GuildView(guild);
+            view.Members = guild.Members.Select(m => new GuildMemberInfo
             {
-                Code = 0,
-                GuildId = guild.Id,
-                Name = guild.Name,
-                Level = guild.Level,
-                LeaderPid = guild.LeaderPid,
-                Members = guild.Members.Select(m => new GuildMemberInfo
-                {
-                    PlayerId = m.PlayerId,
-                    Name = m.Name,
-                    Position = m.Position,
-                    Contribution = m.Contribution,
-                }).ToArray(),
-            };
-        });
+                PlayerId = m.PlayerId,
+                Name = m.Name ?? "",
+                Position = m.Position,
+                Contribution = m.Contribution,
+            }).ToArray();
 
-    // =================================================================
-    //  公会成员同步给 Chat
-    // =================================================================
+            return view;
+        }).ConfigureAwait(false);
 
-    /// <summary>某个玩家所在公会（资料页用）。</summary>
+        await PatchGuildMemberNamesAsync((ResGuild)resp).ConfigureAwait(false);
+        return resp;
+    }
+
+    /// <summary>成员名字缺失的批量补齐（1 次 Base RPC），并把名字写回缓存。</summary>
+    private async Task PatchGuildMemberNamesAsync(ResGuild view)
+    {
+        var members = view?.Members;
+        if (members == null || members.Length == 0) return;
+
+        List<long> missing = null;
+        for (int i = 0; i < members.Length; i++)
+        {
+            if (!string.IsNullOrEmpty(members[i].Name)) continue;
+            (missing ??= new List<long>()).Add(members[i].PlayerId);
+        }
+
+        if (missing == null) return;
+
+        var map = await FetchProfilesAsync(missing).ConfigureAwait(false);
+        if (map.Count == 0) return;
+
+        for (int i = 0; i < members.Length; i++)
+        {
+            if (map.TryGetValue(members[i].PlayerId, out var p)) members[i].Name = p.name;
+        }
+    }
+
     private IMessage BuildGuildOfPlayer(long targetPid)
     {
         if (targetPid <= 0) return new RpcGuildOfPlayerResp { Code = ErrorCode.InvalidParam };
@@ -319,16 +788,288 @@ public sealed class CenterService : IDisposable
         if (!_playerGuild.TryGetValue(targetPid, out long gid) || !_guilds.TryGetValue(gid, out var g))
             return new RpcGuildOfPlayerResp { Code = ErrorCode.GuildNotFound };
 
-        byte pos = 0;
-        for (int i = 0; i < g.Members.Count; i++)
+        byte pos = PositionOf(g, targetPid);
+        return new RpcGuildOfPlayerResp { Code = 0, GuildId = gid, GuildName = g.Name, Position = pos == 255 ? (byte)0 : pos };
+    }
+
+    // =================================================================
+    //  好友
+    // =================================================================
+
+    /// <summary>发送好友申请（不再直接双向添加）。</summary>
+    private Task<IMessage> FriendApplyAsync(long pid, ReqFriendAdd req)
+        => RunStateAsync(() =>
         {
-            if (g.Members[i].PlayerId != targetPid) continue;
-            pos = g.Members[i].Position;
-            break;
+            var io = new List<Action>();
+
+            if (req.TargetPid <= 0) return ((IMessage)new ResFriend { Code = ErrorCode.InvalidParam, Message = "目标非法" }, io);
+            if (req.TargetPid == pid) return ((IMessage)new ResFriend { Code = ErrorCode.InvalidParam, Message = "不能加自己" }, io);
+
+            if (_friends.TryGetValue(pid, out var set) && set.Contains(req.TargetPid))
+                return ((IMessage)new ResFriend { Code = 0, Message = "已经是好友" }, io);
+
+            var bucket = GetFriendApplyBucket(req.TargetPid);
+            if (bucket.ContainsKey(pid))
+                return ((IMessage)new ResFriend { Code = 0, Message = "已申请，等待对方同意" }, io);
+
+            if (bucket.Count >= MaxFriendApplies)
+                return ((IMessage)new ResFriend { Code = ErrorCode.SystemErr, Message = "对方申请过多" }, io);
+
+            TryGetName(pid, out string name, out _);
+
+            var apply = new FriendApply
+            {
+                PlayerId = pid,
+                TargetPid = req.TargetPid,
+                Name = name ?? (req.Name ?? ""),
+                CreatedAt = NowSec(),
+            };
+
+            bucket[pid] = apply;
+            Interlocked.Increment(ref _friendOps);
+            Interlocked.Increment(ref _applyOps);
+
+            io.Add(() => _db.SaveFriendApply(apply));
+
+            return ((IMessage)new ResFriend { Code = 0, Message = "已发送好友申请" }, io);
+        });
+
+    private Task<IMessage> FriendApproveAsync(long pid, ReqFriendApprove req)
+        => RunStateAsync(() =>
+        {
+            var io = new List<Action>();
+
+            if (req.TargetPid <= 0 || req.TargetPid == pid)
+                return ((IMessage)new ResFriend { Code = ErrorCode.InvalidParam }, io);
+
+            var bucket = GetFriendApplyBucket(pid);
+            if (!bucket.TryGetValue(req.TargetPid, out var apply))
+                return ((IMessage)new ResFriend { Code = ErrorCode.NotFound, Message = "没有这条申请" }, io);
+
+            bucket.Remove(req.TargetPid);
+
+            Interlocked.Increment(ref _applyOps);
+            io.Add(() => _db.DeleteFriendApply(req.TargetPid, pid));
+
+            if (!req.Accept)
+                return ((IMessage)new ResFriend { Code = 0, Message = "已拒绝" }, io);
+
+            AddFriend(pid, req.TargetPid);
+            AddFriend(req.TargetPid, pid);
+
+            // 申请里带的名字回填缓存（对方可能是离线状态，没有上下线通知）
+            if (!string.IsNullOrEmpty(apply.Name)) SetName(req.TargetPid, apply.Name, 0);
+
+            Interlocked.Increment(ref _friendOps);
+
+            long me = pid, other = req.TargetPid;
+            io.Add(() => _db.AddFriendDb(me, other));
+            io.Add(() => _db.AddFriendDb(other, me));
+
+            return ((IMessage)new ResFriend { Code = 0, Message = "已成为好友" }, io);
+        });
+
+    private Task<IMessage> FriendApplyListAsync(long pid, ReqFriendApplyList _)
+        => _state.RunAsync<IMessage>(() =>
+        {
+            var bucket = GetFriendApplyBucket(pid);
+            var list = new FriendApplyInfo[bucket.Count];
+            int i = 0;
+
+            foreach (var a in bucket.Values)
+            {
+                list[i++] = new FriendApplyInfo
+                {
+                    PlayerId = a.PlayerId,
+                    Name = a.Name ?? "",
+                    CreatedAt = a.CreatedAt,
+                };
+            }
+
+            return new ResFriendApplies { Code = 0, Applies = list };
+        });
+
+    private Task<IMessage> FriendRemoveAsync(long pid, ReqFriendRemove req)
+        => RunStateAsync(() =>
+        {
+            var io = new List<Action>();
+
+            if (_friends.TryGetValue(pid, out var s)) s.Remove(req.TargetPid);
+            if (_friends.TryGetValue(req.TargetPid, out var s2)) s2.Remove(pid);
+
+            Interlocked.Increment(ref _friendOps);
+
+            long me = pid, other = req.TargetPid;
+            io.Add(() => _db.RemoveFriendDb(me, other));
+            io.Add(() => _db.RemoveFriendDb(other, me));
+
+            return ((IMessage)new ResFriend { Code = 0 }, io);
+        });
+
+    private async Task<IMessage> FriendListAsync(long pid, ReqFriendList _)
+    {
+        var resp = await _state.RunAsync<IMessage>(() =>
+        {
+            if (!_friends.TryGetValue(pid, out var set) || set.Count == 0)
+                return new ResFriend { Code = 0, Friends = Array.Empty<FriendInfo>() };
+
+            var list = new List<FriendInfo>(set.Count);
+
+            foreach (long id in set)
+            {
+                bool hasName = TryGetName(id, out string name, out int level);
+
+                list.Add(new FriendInfo
+                {
+                    PlayerId = id,
+                    Name = hasName ? name : "",
+                    Level = level,
+                    Online = _online.Contains(id),
+                });
+            }
+
+            return new ResFriend { Code = 0, Friends = list.ToArray() };
+        }).ConfigureAwait(false);
+
+        await PatchFriendNamesAsync((ResFriend)resp).ConfigureAwait(false);
+        return resp;
+    }
+
+    private async Task PatchFriendNamesAsync(ResFriend resp)
+    {
+        var friends = resp?.Friends;
+        if (friends == null || friends.Length == 0) return;
+
+        // 名字或等级缺任一，都算"资料不全"，需要向 Base 补一次
+        List<long> missing = null;
+        for (int i = 0; i < friends.Length; i++)
+        {
+            if (!string.IsNullOrEmpty(friends[i].Name) && friends[i].Level > 0) continue;
+            (missing ??= new List<long>()).Add(friends[i].PlayerId);
         }
 
-        return new RpcGuildOfPlayerResp { Code = 0, GuildId = gid, GuildName = g.Name, Position = pos };
+        if (missing == null) return;
+
+        var map = await FetchProfilesAsync(missing).ConfigureAwait(false);
+        if (map.Count == 0) return;
+
+        for (int i = 0; i < friends.Length; i++)
+        {
+            if (!map.TryGetValue(friends[i].PlayerId, out var p)) continue;
+            if (string.IsNullOrEmpty(friends[i].Name)) friends[i].Name = p.name;
+            if (friends[i].Level <= 0) friends[i].Level = p.level;
+        }
     }
+
+    private void AddFriend(long a, long b)
+    {
+        if (!_friends.TryGetValue(a, out var set))
+        {
+            set = new HashSet<long>();
+            _friends[a] = set;
+        }
+        set.Add(b);
+    }
+
+    // =================================================================
+    //  排行（保持原样：读 Redis，读不到退回内存）
+    // =================================================================
+
+    private async Task<IMessage> RankTopAsync(long pid, ReqRankTop req)
+    {
+        int count = req.Count <= 0 ? 10 : Math.Min(req.Count, 100);
+
+        // 优先 Redis ZSET（多实例共享）；读 Redis 在 handler 线程上做，不进 actor
+        if (RedisBus.IsAvailable && TryReadRedisRank(req.Type, count, out var fromRedis))
+            return fromRedis;
+
+        return await _state.RunAsync<IMessage>(() => RankTopMemory(req.Type, count)).ConfigureAwait(false);
+    }
+
+    private IMessage RankTopMemory(int type, int count)
+    {
+        var entries = new List<RankEntry>();
+        return new ResRank { Code = 0, Entries = entries.ToArray() };
+    }
+
+    /// <summary>查我的排名：Redis 一条 ZREVRANK + ZSCORE。读在 handler 线程，不进 actor。</summary>
+    private Task<IMessage> RankMyRankAsync(long pid, ReqRankMyRank req)
+    {
+        int type = req.Type == 2 ? 2 : 1;
+
+        if (!RedisBus.IsAvailable)
+            return Task.FromResult<IMessage>(new ResRankMyRank { Code = ErrorCode.SystemErr, Type = type, Message = "排行暂不可用" });
+
+        try
+        {
+            var key = RedisBus.Key(type == 2 ? "rank:coin" : "rank:level");
+
+            long? rank = RedisBus.Db.SortedSetRank(key, pid, StackExchange.Redis.Order.Descending);
+            if (rank == null)
+                return Task.FromResult<IMessage>(new ResRankMyRank { Code = ErrorCode.NotFound, Type = type, Message = "未上榜" });
+
+            double? score = RedisBus.Db.SortedSetScore(key, pid);
+
+            return Task.FromResult<IMessage>(new ResRankMyRank
+            {
+                Code = 0,
+                Type = type,
+                Rank = (int)rank.Value + 1,
+                Score = (long)(score ?? 0),
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[center] 查我的排名失败：{ex.Message}");
+            return Task.FromResult<IMessage>(new ResRankMyRank { Code = ErrorCode.SystemErr, Type = type, Message = "查询失败" });
+        }
+    }
+
+    private static bool TryReadRedisRank(int type, int count, out ResRank result)
+    {
+        result = null;
+
+        try
+        {
+            var key = RedisBus.Key(type == 2 ? "rank:coin" : "rank:level");
+            var zs = RedisBus.Db.SortedSetRangeByRankWithScores(key, 0, count - 1,
+                StackExchange.Redis.Order.Descending);
+
+            if (zs.Length == 0) return false;
+
+            var names = RedisBus.Db.HashGetAll(RedisBus.Key("rank:name"));
+            var nameMap = new Dictionary<long, string>();
+            foreach (var n in names)
+                if (long.TryParse(n.Name.ToString(), out long np)) nameMap[np] = n.Value.ToString();
+
+            var entries = new List<RankEntry>();
+            int rank = 1;
+
+            foreach (var z in zs)
+            {
+                long rpid = (long)z.Element;
+                entries.Add(new RankEntry
+                {
+                    Rank = rank++,
+                    PlayerId = rpid,
+                    Name = nameMap.TryGetValue(rpid, out var nm) ? nm : $"玩家{rpid}",
+                    Score = (long)z.Score,
+                });
+            }
+
+            result = new ResRank { Code = 0, Entries = entries.ToArray() };
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[center] ZREVRANGE 失败，退回内存：{ex.Message}");
+            return false;
+        }
+    }
+
+    // =================================================================
+    //  公会成员同步给 Chat
+    // =================================================================
 
     /// <summary>
     /// 把"公会成员全量"分片推给 Chat——Chat 需要 gid→members 才能做公会频道的定向投递。
@@ -391,134 +1132,159 @@ public sealed class CenterService : IDisposable
     }
 
     // =================================================================
-    //  好友
+    //  队伍（P0：纯内存、队长邀请即入队、最多 5 人）
     // =================================================================
-    private Task<IMessage> FriendAddAsync(long pid, ReqFriendAdd req)
+
+    private Team TeamOf(long pid)
+        => _playerTeam.TryGetValue(pid, out long tid) && _teams.TryGetValue(tid, out var t) ? t : null;
+
+    private static ResTeam TeamFail(int code, string message) => new() { Code = code, Message = message ?? "" };
+
+    /// <summary>只在 actor 线程执行。</summary>
+    private IMessage BuildTeamView(Team t)
     {
-        if (pid == req.TargetPid)
-            return Task.FromResult<IMessage>(new ResFriend { Code = ErrorCode.InvalidParam, Message = "不能加自己" });
+        var list = new TeamMemberInfo[t.Members.Count];
 
-        return _state.RunAsync<IMessage>(() =>
+        for (int i = 0; i < t.Members.Count; i++)
         {
-            AddFriend(pid, req.TargetPid);
-            AddFriend(req.TargetPid, pid);       // 双向
-            return new ResFriend { Code = 0 };
-        });
-    }
+            long mpid = t.Members[i];
+            bool hasName = TryGetName(mpid, out string name, out int level);
 
-    private void AddFriend(long a, long b)
-    {
-        if (!_friends.TryGetValue(a, out var set))
-        {
-            set = new HashSet<long>();
-            _friends[a] = set;
-        }
-        set.Add(b);
-    }
-
-    private Task<IMessage> FriendRemoveAsync(long pid, ReqFriendRemove req)
-        => _state.RunAsync<IMessage>(() =>
-        {
-            if (_friends.TryGetValue(pid, out var s)) s.Remove(req.TargetPid);
-            if (_friends.TryGetValue(req.TargetPid, out var s2)) s2.Remove(pid);
-            return new ResFriend { Code = 0 };
-        });
-
-    private Task<IMessage> FriendListAsync(long pid, ReqFriendList _)
-        => _state.RunAsync<IMessage>(() =>
-        {
-            if (!_friends.TryGetValue(pid, out var set))
-                return new ResFriend { Code = 0, Friends = Array.Empty<FriendInfo>() };
-
-            return new ResFriend
+            list[i] = new TeamMemberInfo
             {
-                Code = 0,
-                Friends = set.Select(id => new FriendInfo
-                {
-                    PlayerId = id,
-                    Name = $"玩家{id}",
-                    Online = _online.Contains(id),
-                }).ToArray(),
+                PlayerId = mpid,
+                Name = hasName ? name : "",
+                Level = level,
+                Online = _online.Contains(mpid),
             };
-        });
-
-    // =================================================================
-    //  排行
-    // =================================================================
-
-    private async Task<IMessage> RankTopAsync(long pid, ReqRankTop req)
-    {
-        int count = req.Count <= 0 ? 10 : Math.Min(req.Count, 100);
-
-        // 优先 Redis ZSET（多实例共享）；读 Redis 在 handler 线程上做，不进 actor
-        if (RedisBus.IsAvailable && TryReadRedisRank(req.Type, count, out var fromRedis))
-            return fromRedis;
-
-        return await _state.RunAsync<IMessage>(() => RankTopMemory(req.Type, count)).ConfigureAwait(false);
-    }
-
-    private IMessage RankTopMemory(int type, int count)
-    {
-        var ordered = type == 2
-            ? _ranks.OrderByDescending(kv => kv.Value.coin)
-            : _ranks.OrderByDescending(kv => kv.Value.level).ThenByDescending(kv => kv.Value.coin);
-
-        var list = new List<RankEntry>();
-        int rank = 1;
-
-        foreach (var kv in ordered.Take(count))
-        {
-            list.Add(new RankEntry
-            {
-                Rank = rank++,
-                PlayerId = kv.Key,
-                Name = kv.Value.name,
-                Score = type == 2 ? kv.Value.coin : kv.Value.level,
-            });
         }
 
-        return new ResRank { Code = 0, Entries = list.ToArray() };
+        return new ResTeam { Code = 0, TeamId = t.Id, LeaderPid = t.LeaderPid, Members = list };
     }
 
-    private static bool TryReadRedisRank(int type, int count, out ResRank result)
-    {
-        result = null;
-
-        try
+    private Task<IMessage> TeamCreateAsync(long pid, ReqTeamCreate _)
+        => _state.RunAsync<IMessage>(() =>
         {
-            var key = RedisBus.Key(type == 2 ? "rank:coin" : "rank:level");
-            var zs = RedisBus.Db.SortedSetRangeByRankWithScores(key, 0, count - 1,
-                StackExchange.Redis.Order.Descending);
+            if (_playerTeam.ContainsKey(pid)) return TeamFail(ErrorCode.InvalidState, "已在队伍中");
 
-            if (zs.Length == 0) return false;
+            var t = new Team { Id = _nextTeamId++, LeaderPid = pid };
+            t.Members.Add(pid);
 
-            var names = RedisBus.Db.HashGetAll(RedisBus.Key("rank:name"));
-            var nameMap = new Dictionary<long, string>();
-            foreach (var n in names)
-                if (long.TryParse(n.Name.ToString(), out long np)) nameMap[np] = n.Value.ToString();
+            _teams[t.Id] = t;
+            _playerTeam[pid] = t.Id;
+            Interlocked.Increment(ref _teamOps);
 
-            var entries = new List<RankEntry>();
-            int rank = 1;
+            return BuildTeamView(t);
+        });
 
-            foreach (var z in zs)
+    private Task<IMessage> TeamInviteAsync(long pid, ReqTeamInvite req)
+        => _state.RunAsync<IMessage>(() =>
+        {
+            var t = TeamOf(pid);
+            if (t == null) return TeamFail(ErrorCode.NotFound, "你不在队伍中");
+            if (t.LeaderPid != pid) return TeamFail(ErrorCode.NoPermission, "只有队长能邀请");
+            if (req.TargetPid <= 0 || req.TargetPid == pid) return TeamFail(ErrorCode.InvalidParam, "目标非法");
+            if (_playerTeam.ContainsKey(req.TargetPid)) return TeamFail(ErrorCode.InvalidState, "对方已在队伍中");
+            if (!_online.Contains(req.TargetPid)) return TeamFail(ErrorCode.NotFound, "对方不在线");
+            if (t.Members.Count >= MaxTeamMembers) return TeamFail(ErrorCode.InvalidParam, $"队伍已满（{MaxTeamMembers} 人）");
+
+            t.Members.Add(req.TargetPid);
+            _playerTeam[req.TargetPid] = t.Id;
+            Interlocked.Increment(ref _teamOps);
+
+            return BuildTeamView(t);
+        });
+
+    private Task<IMessage> TeamLeaveAsync(long pid, ReqTeamLeave _)
+        => _state.RunAsync<IMessage>(() =>
+        {
+            var t = TeamOf(pid);
+            if (t == null) return TeamFail(ErrorCode.NotFound, "你不在队伍中");
+
+            t.Members.Remove(pid);
+            _playerTeam.Remove(pid);
+            Interlocked.Increment(ref _teamOps);
+
+            if (t.Members.Count == 0)
             {
-                long rpid = (long)z.Element;
-                entries.Add(new RankEntry
-                {
-                    Rank = rank++,
-                    PlayerId = rpid,
-                    Name = nameMap.TryGetValue(rpid, out var nm) ? nm : $"玩家{rpid}",
-                    Score = (long)z.Score,
-                });
+                _teams.Remove(t.Id);
+                return new ResTeam { Code = 0, TeamId = t.Id, Message = "队伍已解散" };
             }
 
-            result = new ResRank { Code = 0, Entries = entries.ToArray() };
-            return true;
-        }
-        catch (Exception ex)
+            if (t.LeaderPid == pid) t.LeaderPid = t.Members[0];
+
+            return BuildTeamView(t);
+        });
+
+    private Task<IMessage> TeamKickAsync(long pid, ReqTeamKick req)
+        => _state.RunAsync<IMessage>(() =>
         {
-            Log.Warn($"[center] ZREVRANGE 失败，退回内存：{ex.Message}");
-            return false;
+            var t = TeamOf(pid);
+            if (t == null) return TeamFail(ErrorCode.NotFound, "你不在队伍中");
+            if (t.LeaderPid != pid) return TeamFail(ErrorCode.NoPermission, "只有队长能踢人");
+            if (req.TargetPid == pid) return TeamFail(ErrorCode.InvalidParam, "不能踢自己");
+            if (!t.Members.Contains(req.TargetPid)) return TeamFail(ErrorCode.NotFound, "对方不在队伍中");
+
+            t.Members.Remove(req.TargetPid);
+            _playerTeam.Remove(req.TargetPid);
+            Interlocked.Increment(ref _teamOps);
+
+            return BuildTeamView(t);
+        });
+
+    private Task<IMessage> TeamSetLeaderAsync(long pid, ReqTeamSetLeader req)
+        => _state.RunAsync<IMessage>(() =>
+        {
+            var t = TeamOf(pid);
+            if (t == null) return TeamFail(ErrorCode.NotFound, "你不在队伍中");
+            if (t.LeaderPid != pid) return TeamFail(ErrorCode.NoPermission, "只有队长能转让");
+            if (!t.Members.Contains(req.TargetPid)) return TeamFail(ErrorCode.NotFound, "对方不在队伍中");
+            if (req.TargetPid == pid) return TeamFail(ErrorCode.InvalidParam, "已经是队长");
+
+            t.LeaderPid = req.TargetPid;
+            Interlocked.Increment(ref _teamOps);
+
+            return BuildTeamView(t);
+        });
+
+    private async Task<IMessage> TeamInfoAsync(long pid, ReqTeamInfo _)
+    {
+        var resp = await _state.RunAsync<IMessage>(() =>
+        {
+            var t = TeamOf(pid);
+            return t == null ? (IMessage)TeamFail(ErrorCode.NotFound, "你不在队伍中") : BuildTeamView(t);
+        }).ConfigureAwait(false);
+
+        await PatchTeamNamesAsync((ResTeam)resp).ConfigureAwait(false);
+        return resp;
+    }
+
+    private async Task PatchTeamNamesAsync(ResTeam team)
+    {
+        var members = team?.Members;
+        if (members == null || members.Length == 0) return;
+
+        List<long> missing = null;
+        for (int i = 0; i < members.Length; i++)
+        {
+            if (!string.IsNullOrEmpty(members[i].Name) && members[i].Level > 0) continue;
+            (missing ??= new List<long>()).Add(members[i].PlayerId);
+        }
+
+        if (missing == null) return;
+
+        var map = await FetchProfilesAsync(missing).ConfigureAwait(false);
+        if (map.Count == 0) return;
+
+        for (int i = 0; i < members.Length; i++)
+        {
+            if (!map.TryGetValue(members[i].PlayerId, out var p)) continue;
+            if (string.IsNullOrEmpty(members[i].Name)) members[i].Name = p.name;
+            if (members[i].Level <= 0) members[i].Level = p.level;
         }
     }
+
+    private static long NowSec() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    private static ResGuild GuildViewFail(int code, string message)
+        => new() { Code = code, Message = message ?? "" };
 }

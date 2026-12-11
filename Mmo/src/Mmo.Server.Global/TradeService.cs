@@ -45,22 +45,59 @@ public sealed class TradeService : IDisposable
     private readonly GlobalDb _db;
     private readonly RpcServer _rpc;
 
+    /// <summary>落库失败次数（数值型资产操作失败必须可见）。</summary>
+    private long _dbFail;
+
+    private long _auctionOps;
+    private long _mailOps;
+
+    private readonly Timer _pruneTimer;
+
     public TradeService(string connectionString, int port)
     {
         _db = new GlobalDb(connectionString);
         _rpc = new RpcServer("trade", port);
         Register();
+
+        // ---- 启动加载：拍卖/邮件必须在重启后还在 ----
+        // 同时把 ID 起点设成 MAX(id)+1：之前固定从 1 开始，重启后会覆盖旧记录的主键。
+        long maxAuctionId = 0, maxMailId = 0;
+
+        foreach (var a in _db.LoadAuctions())
+        {
+            _auctions[a.Id] = a;
+            if (a.Id > maxAuctionId) maxAuctionId = a.Id;
+        }
+
+        foreach (var m in _db.LoadMails())
+        {
+            _mails[m.Id] = m;
+            if (m.Id > maxMailId) maxMailId = m.Id;
+        }
+
+        _nextAuctionId = maxAuctionId + 1;
+        _nextMailId = maxMailId + 1;
+
+        Log.Info($"[trade] 启动加载完成：拍卖 {_auctions.Count} 条（nextId={_nextAuctionId}）、" +
+                 $"邮件 {_mails.Count} 条（nextId={_nextMailId}）");
+
+        // 过期清理：只在内存里删，DB 行保留（排障用）
+        _pruneTimer = new Timer(_ => PruneExpired(), null, 60_000, 60_000);
     }
 
     public void Start() => _rpc.Start();
 
     public void Dispose()
     {
+        try { _pruneTimer?.Dispose(); } catch { }
         _rpc.Dispose();
         _state.Dispose();
     }
 
-    public string Stats => $"stateQ={_state.Depth}";
+    public string Stats =>
+        $"stateQ={_state.Depth} auctions={_auctions.Count} mails={_mails.Count} " +
+        $"auctionOps={Interlocked.Read(ref _auctionOps)} mailOps={Interlocked.Read(ref _mailOps)} " +
+        $"dbFail={Interlocked.Read(ref _dbFail)}";
 
     // =================================================================
     //  注册
@@ -76,6 +113,36 @@ public sealed class TradeService : IDisposable
         _rpc.Register(RpcMethod.MailList, env => GlobalRpc.HandleAsync<ReqMailList>(env, MailListAsync));
         _rpc.Register(RpcMethod.MailSend, env => GlobalRpc.HandleAsync<ReqMailSend>(env, MailSendAsync));
         _rpc.Register(RpcMethod.MailClaim, env => GlobalRpc.HandleAsync<ReqMailClaim>(env, MailClaimAsync));
+        _rpc.Register(RpcMethod.MailClaimAll, env => GlobalRpc.HandleAsync<ReqMailClaimAll>(env, MailClaimAllAsync));
+    }
+
+    /// <summary>过期清理（内存）：过期未领的邮件、已领 7 天的邮件、过期拍卖标记下架。</summary>
+    private void PruneExpired()
+    {
+        _state.Post(() =>
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            List<long> dead = null;
+
+            foreach (var kv in _mails)
+            {
+                var m = kv.Value;
+                bool expired = m.ExpireAt > 0 && m.ExpireAt < now;
+                bool claimedLongAgo = m.Status == 2 && m.CreatedAt > 0 && m.CreatedAt < now - 7 * 86400;
+                if (!expired && !claimedLongAgo) continue;
+                (dead ??= new List<long>()).Add(kv.Key);
+            }
+
+            if (dead != null)
+                for (int i = 0; i < dead.Count; i++) _mails.Remove(dead[i]);
+
+            foreach (var a in _auctions.Values)
+            {
+                if (a.Status == 0 && a.ExpireAt > 0 && a.ExpireAt < now) a.Status = 3;
+            }
+
+            if (dead != null) Log.Info($"[trade] 清理过期邮件 {dead.Count} 条（内存）");
+        });
     }
 
     /// <summary>actor 内改内存 → handler 线程同步落库 → 回包。</summary>
@@ -110,6 +177,18 @@ public sealed class TradeService : IDisposable
             Log.Error($"[trade] 调 Base {method} 失败", ex);
             return new RpcEnvelope { Code = ErrorCode.SystemErr };
         }
+    }
+
+    /// <summary>写拍卖（失败计数，不静默）。</summary>
+    private void SaveAuctionTracked(Auction a)
+    {
+        if (!_db.SaveAuction(a)) Interlocked.Increment(ref _dbFail);
+    }
+
+    /// <summary>写邮件（失败计数，不静默）。</summary>
+    private void SaveMailTracked(Mail m)
+    {
+        if (!_db.SaveMail(m)) Interlocked.Increment(ref _dbFail);
     }
 
     // =================================================================
@@ -179,7 +258,7 @@ public sealed class TradeService : IDisposable
             };
 
             _auctions[a.Id] = a;
-            io.Add(() => _db.SaveAuction(a.Clone()));
+            io.Add(() => SaveAuctionTracked(a.Clone()));
 
             return ((IMessage)new ResAuction { Code = 0, AuctionId = a.Id }, io);
         }).ConfigureAwait(false);
@@ -207,7 +286,7 @@ public sealed class TradeService : IDisposable
                     return ((IMessage)new ResAuction { Code = ErrorCode.InvalidParam, Message = "不能买自己的" }, io);
 
                 a.Status = 1;
-                io.Add(() => _db.SaveAuction(a.Clone()));
+                io.Add(() => SaveAuctionTracked(a.Clone()));
 
                 long income = a.Price - a.Price * TaxPercent / 100;
 
@@ -217,8 +296,8 @@ public sealed class TradeService : IDisposable
 
                 var c1 = mail1.Clone();
                 var c2 = mail2.Clone();
-                io.Add(() => _db.SaveMail(c1));
-                io.Add(() => _db.SaveMail(c2));
+                io.Add(() => SaveMailTracked(c1));
+                io.Add(() => SaveMailTracked(c2));
 
                 Log.Info($"[trade] auction {a.Id} sold: seller={a.SellerPid} buyer={pid} price={a.Price} tax={a.Price - income}");
 
@@ -243,12 +322,12 @@ public sealed class TradeService : IDisposable
             if (a.Status != 0) return ((IMessage)new ResAuction { Code = ErrorCode.AuctionSold }, io);
 
             a.Status = 2;
-            io.Add(() => _db.SaveAuction(a.Clone()));
+            io.Add(() => SaveAuctionTracked(a.Clone()));
 
             // 下架：把托管的东西寄回卖家
             var mail = NewMail(a.SellerPid, 0, "拍卖下架", "物品已退回", 0, a.Tid, a.Num, a.InstanceId);
             var mc = mail.Clone();
-            io.Add(() => _db.SaveMail(mc));
+            io.Add(() => SaveMailTracked(mc));
 
             return ((IMessage)new ResAuction { Code = 0, AuctionId = a.Id }, io);
         });
@@ -295,7 +374,7 @@ public sealed class TradeService : IDisposable
                 req.Content ?? "", req.Coin, 0, 0, 0);
 
             var mc = m.Clone();
-            io.Add(() => _db.SaveMail(mc));
+            io.Add(() => SaveMailTracked(mc));
 
             return ((IMessage)new ResMail { Code = 0, MailId = m.Id }, io);
         });
@@ -319,7 +398,7 @@ public sealed class TradeService : IDisposable
             var snapshot = m.Clone();
 
             return (ok: true, resp: (IMessage)null, coin: m.Coin, tid: m.ItemTid, num: m.ItemNum, mailId: m.Id,
-                    save: (Action)(() => _db.SaveMail(snapshot)));
+                    save: (Action)(() => SaveMailTracked(snapshot)));
         }).ConfigureAwait(false);
 
         if (!claim.ok) return claim.resp;
@@ -344,6 +423,61 @@ public sealed class TradeService : IDisposable
             ItemTid = claim.tid,
             ItemNum = claim.num,
         };
+    }
+
+    /// <summary>
+    /// 一键领取（最多 50 封）：先在这一步把所有邮件标记已领（一条 UPDATE），
+    /// 再在 actor 外统一发钱/发物（按 tid 聚合成少量 RPC）。
+    /// </summary>
+    private async Task<IMessage> MailClaimAllAsync(long pid, ReqMailClaimAll _)
+    {
+        var claim = await _state.RunAsync(() =>
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+            var picked = new List<Mail>();
+            foreach (var m in _mails.Values)
+            {
+                if (picked.Count >= 50) break;
+                if (m.ToPid != pid) continue;
+                if (m.Status == 2) continue;
+                if (m.ExpireAt > 0 && m.ExpireAt < now) continue;
+                picked.Add(m);
+            }
+
+            long coin = 0;
+            var items = new Dictionary<int, int>();
+            var ids = new long[picked.Count];
+
+            for (int i = 0; i < picked.Count; i++)
+            {
+                var m = picked[i];
+                ids[i] = m.Id;
+                m.Status = 2;
+
+                if (m.Coin > 0) coin += m.Coin;
+                if (m.ItemTid > 0 && m.ItemNum > 0)
+                    items[m.ItemTid] = (items.TryGetValue(m.ItemTid, out int n) ? n : 0) + m.ItemNum;
+            }
+
+            return (count: picked.Count, coin, items, ids);
+        }).ConfigureAwait(false);
+
+        if (claim.count == 0)
+            return new ResMail { Code = ErrorCode.Ok, ClaimedCount = 0, Message = "没有可领取的邮件" };
+
+        if (!_db.MarkMailsClaimed(pid, claim.ids)) Interlocked.Increment(ref _dbFail);
+        Interlocked.Add(ref _mailOps, claim.count);
+
+        if (claim.coin > 0)
+            CallBase(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = claim.coin, Reason = "mail_claim_all" }, pid);
+
+        foreach (var kv in claim.items)
+            CallBase(RpcMethod.AddItem, new RpcAddItemReq { Tid = kv.Key, Num = kv.Value, Reason = "mail_claim_all" }, pid);
+
+        Log.Info($"[trade] 一键领取 pid={pid} 邮件={claim.count} 金币={claim.coin} 物品种类={claim.items.Count}");
+
+        return new ResMail { Code = 0, ClaimedCount = claim.count, ClaimedCoin = claim.coin };
     }
 
     /// <summary>内部发信（拍卖成交/下架/系统补偿都走它）。只在 actor 线程执行。</summary>

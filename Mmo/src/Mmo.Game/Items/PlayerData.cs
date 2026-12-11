@@ -93,9 +93,13 @@ public sealed class PlayerData
         {
             var d = cfg?.Get(kv.Value.Tid);
             if (d == null) continue;
-            atk += d.Attack;
-            def += d.Defense;
-            hp += d.Hp;
+
+            // 强化加成：每级 +2 攻 / +1 防 / +10 血（P0 规则，配置化留给后面）
+            int s = kv.Value.Strengthen;
+
+            atk += d.Attack + s * 2;
+            def += d.Defense + s * 1;
+            hp += d.Hp + s * 10;
         }
 
         EquipAttack = atk;

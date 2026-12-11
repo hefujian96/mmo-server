@@ -75,6 +75,8 @@ internal static class Program
         await TestChat(a, b, gid);
         await TestRank(a);
         await TestMail(a, b);
+        await TestTeam(a, b);
+        await TestShop(a);
         await TestAuction(a, b);
 
         Console.WriteLine("==================================================");
@@ -131,24 +133,70 @@ internal static class Program
         Check("A 创建公会成功", create != null && create.Code == 0, $"code={create?.Code} {create?.Message}");
         long gid = create?.GuildId ?? 0;
         Check("返回了公会 id", gid > 0, $"gid={gid}");
+        Check("建会者自动成为会长", create?.LeaderPid == a.PlayerId, $"leader={create?.LeaderPid}");
 
         var info1 = await a.CallAsync<ResGuild>(Msg.ReqGuildInfo, new ReqGuildInfo { GuildId = gid });
         Check("A 查公会：1 名成员", info1?.Members?.Length == 1, $"members={info1?.Members?.Length}");
 
-        var join = await b.CallAsync<ResGuild>(Msg.ReqGuildJoin, new ReqGuildJoin { GuildId = gid });
-        Check("B 加入公会成功", join != null && join.Code == 0, $"code={join?.Code}");
+        // ---- 包 2：申请 → 审批 ----
+        var apply = await b.CallAsync<ResGuild>(Msg.ReqGuildJoin, new ReqGuildJoin { GuildId = gid });
+        Check("B 提交入会申请", apply != null && apply.Code == 0, $"code={apply?.Code} {apply?.Message}");
+
+        var infoAfterApply = await a.CallAsync<ResGuild>(Msg.ReqGuildInfo, new ReqGuildInfo { GuildId = gid });
+        Check("申请不会直接入会", infoAfterApply?.Members?.Length == 1, $"members={infoAfterApply?.Members?.Length}");
+
+        var applies = await a.CallAsync<ResGuildApplies>(Msg.ReqGuildApplyList, new ReqGuildApplyList());
+        Check("会长能看到申请列表",
+              applies?.Applies != null && applies.Applies.Any(x => x.PlayerId == b.PlayerId),
+              $"count={applies?.Applies?.Length}");
+
+        var approve = await a.CallAsync<ResGuild>(Msg.ReqGuildApprove, new ReqGuildApprove { PlayerId = b.PlayerId, Accept = true });
+        Check("会长审批通过", approve != null && approve.Code == 0, $"code={approve?.Code} {approve?.Message}");
 
         var info2 = await a.CallAsync<ResGuild>(Msg.ReqGuildInfo, new ReqGuildInfo { GuildId = gid });
-        Check("跨客户端可见：A 看到 2 名成员", info2?.Members?.Length == 2, $"members={info2?.Members?.Length}");
+        Check("审批后 2 名成员", info2?.Members?.Length == 2, $"members={info2?.Members?.Length}");
+        Check("成员名字不是占位符",
+              info2?.Members != null && info2.Members.All(m => !string.IsNullOrEmpty(m.Name) && m.Name != "成员" && m.Name != "会长"),
+              string.Join(",", (info2?.Members ?? Array.Empty<GuildMemberInfo>()).Select(m => m.Name)));
 
-        var dup = await b.CallAsync<ResGuild>(Msg.ReqGuildCreate, new ReqGuildCreate { Name = "另一个" + DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
-        Check("已在公会时不能再创建", dup != null && dup.Code == ErrorCode.AlreadyInGuild, $"code={dup?.Code}");
+        // B 现在是普通成员，没有审批权限（权限检查发生在"查申请"之前）
+        var approveDup = await b.CallAsync<ResGuild>(Msg.ReqGuildApprove, new ReqGuildApprove { PlayerId = a.PlayerId, Accept = true });
+        Check("普通成员不能审批", approveDup != null && approveDup.Code == ErrorCode.NoPermission, $"code={approveDup?.Code}");
 
-        var leave = await b.CallAsync<ResGuild>(Msg.ReqGuildLeave, new ReqGuildLeave());
-        Check("B 退出公会", leave != null && leave.Code == 0, $"code={leave?.Code}");
+        var creates = await b.CallAsync<ResGuild>(Msg.ReqGuildCreate, new ReqGuildCreate { Name = "另一个" + DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
+        Check("已在公会时不能再创建", creates != null && creates.Code == ErrorCode.AlreadyInGuild, $"code={creates?.Code}");
+
+        // ---- 包 2：公告 ----
+        var notice = await a.CallAsync<ResGuild>(Msg.ReqGuildSetNotice, new ReqGuildSetNotice { Content = "今晚八点集合" });
+        Check("会长改公告", notice != null && notice.Code == 0, $"code={notice?.Code}");
 
         var info3 = await a.CallAsync<ResGuild>(Msg.ReqGuildInfo, new ReqGuildInfo { GuildId = gid });
-        Check("退出后剩 1 人", info3?.Members?.Length == 1, $"members={info3?.Members?.Length}");
+        Check("公会信息带回公告", info3?.Notice == "今晚八点集合", $"notice='{info3?.Notice}'");
+        Check("公会信息带成员数", info3?.MemberCount == 2, $"cnt={info3?.MemberCount}");
+
+        // ---- 包 2：职位 / 转让 ----
+        var promote = await a.CallAsync<ResGuild>(Msg.ReqGuildSetPosition,
+            new ReqGuildSetPosition { TargetPid = b.PlayerId, Position = 1 });
+        Check("会长任命副会长", promote != null && promote.Code == 0, $"code={promote?.Code}");
+
+        var info4 = await a.CallAsync<ResGuild>(Msg.ReqGuildInfo, new ReqGuildInfo { GuildId = gid });
+        Check("B 的职位变成副会长",
+              info4?.Members != null && info4.Members.Any(m => m.PlayerId == b.PlayerId && m.Position == 1),
+              string.Join(",", (info4?.Members ?? Array.Empty<GuildMemberInfo>()).Select(m => $"{m.PlayerId}:{m.Position}")));
+
+        var promoteDenied = await b.CallAsync<ResGuild>(Msg.ReqGuildSetPosition,
+            new ReqGuildSetPosition { TargetPid = a.PlayerId, Position = 0 });
+        Check("副会长不能改职位", promoteDenied != null && promoteDenied.Code == ErrorCode.NoPermission, $"code={promoteDenied?.Code}");
+
+        // ---- 包 2：踢人 ----
+        var kickLeader = await b.CallAsync<ResGuild>(Msg.ReqGuildKick, new ReqGuildKick { TargetPid = a.PlayerId });
+        Check("不能踢会长", kickLeader != null && kickLeader.Code != 0, $"code={kickLeader?.Code}");
+
+        var kick = await a.CallAsync<ResGuild>(Msg.ReqGuildKick, new ReqGuildKick { TargetPid = b.PlayerId });
+        Check("会长踢人成功", kick != null && kick.Code == 0, $"code={kick?.Code} {kick?.Message}");
+
+        var info5 = await a.CallAsync<ResGuild>(Msg.ReqGuildInfo, new ReqGuildInfo { GuildId = gid });
+        Check("踢人后剩 1 人", info5?.Members?.Length == 1, $"members={info5?.Members?.Length}");
 
         Console.WriteLine();
         return gid;
@@ -160,22 +208,60 @@ internal static class Program
     {
         Console.WriteLine("【好友】");
 
-        var add = await a.CallAsync<ResFriend>(Msg.ReqFriendAdd, new ReqFriendAdd { TargetPid = b.PlayerId });
-        Check("A 加 B 为好友", add != null && add.Code == 0, $"code={add?.Code}");
+        // ---- 包 2：申请 → 同意 ----
+        var apply = await a.CallAsync<ResFriend>(Msg.ReqFriendAdd, new ReqFriendAdd { TargetPid = b.PlayerId });
+        Check("A 发送好友申请", apply != null && apply.Code == 0, $"code={apply?.Code} {apply?.Message}");
+
+        var la0 = await a.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
+        Check("申请不会直接成为好友", la0?.Friends == null || !la0.Friends.Any(f => f.PlayerId == b.PlayerId));
+
+        var applies = await b.CallAsync<ResFriendApplies>(Msg.ReqFriendApplyList, new ReqFriendApplyList());
+        Check("B 能看到好友申请",
+              applies?.Applies != null && applies.Applies.Any(x => x.PlayerId == a.PlayerId),
+              $"count={applies?.Applies?.Length}");
+
+        var approve = await b.CallAsync<ResFriend>(Msg.ReqFriendApprove, new ReqFriendApprove { TargetPid = a.PlayerId, Accept = true });
+        Check("B 同意好友申请", approve != null && approve.Code == 0, $"code={approve?.Code} {approve?.Message}");
 
         var la = await a.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
-        Check("A 的好友列表含 B", la?.Friends != null && la.Friends.Any(f => f.PlayerId == b.PlayerId),
+        Check("A 的好友列表含 B",
+              la?.Friends != null && la.Friends.Any(f => f.PlayerId == b.PlayerId),
               $"count={la?.Friends?.Length}");
+
+        var bInfo = la?.Friends?.FirstOrDefault(f => f.PlayerId == b.PlayerId);
+        Check("好友名字不是占位符",
+              bInfo != null && !string.IsNullOrEmpty(bInfo.Name) && !bInfo.Name.StartsWith("玩家"),
+              $"name='{bInfo?.Name}'");
+        Check("好友在线状态为真", bInfo != null && bInfo.Online, $"online={bInfo?.Online}");
+        Check("好友带等级", bInfo != null && bInfo.Level >= 1, $"level={bInfo?.Level}");
 
         var lb = await b.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
         Check("双向：B 的好友列表含 A", lb?.Friends != null && lb.Friends.Any(f => f.PlayerId == a.PlayerId),
               $"count={lb?.Friends?.Length}");
+
+        // ---- 拒绝流程 ----
+        if (Environment.GetEnvironmentVariable("GT_KEEP_FRIEND") == "1")
+        {
+            // 持久化验证：不删除，留给"重启 Center 后是否还在"的人工验证
+            Check("保留好友关系（GT_KEEP_FRIEND=1，用于验证重启加载）", true);
+            Console.WriteLine();
+            return;
+        }
 
         var rm = await a.CallAsync<ResFriend>(Msg.ReqFriendRemove, new ReqFriendRemove { TargetPid = b.PlayerId });
         Check("删除好友", rm != null && rm.Code == 0);
 
         var la2 = await a.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
         Check("删除后列表不含 B", la2?.Friends == null || !la2.Friends.Any(f => f.PlayerId == b.PlayerId));
+
+        var reapply = await a.CallAsync<ResFriend>(Msg.ReqFriendAdd, new ReqFriendAdd { TargetPid = b.PlayerId });
+        Check("再次申请", reapply != null && reapply.Code == 0, $"code={reapply?.Code}");
+
+        var reject = await b.CallAsync<ResFriend>(Msg.ReqFriendApprove, new ReqFriendApprove { TargetPid = a.PlayerId, Accept = false });
+        Check("B 拒绝申请", reject != null && reject.Code == 0, $"code={reject?.Code}");
+
+        var la3 = await a.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
+        Check("拒绝后仍不是好友", la3?.Friends == null || !la3.Friends.Any(f => f.PlayerId == b.PlayerId));
 
         Console.WriteLine();
     }
@@ -262,9 +348,12 @@ internal static class Program
               $"lines={privHist?.Lines?.Length} code={privHist?.Code}");
 
         // ---------------- 公会频道 ----------------
-        // TestGuild 的最后一步让 B 退出了公会；这里要验"同会成员互相可见"，先让 B 重新入会。
-        var rejoin = await b.CallAsync<ResGuild>(Msg.ReqGuildJoin, new ReqGuildJoin { GuildId = guildId });
-        Check("B 重新入会（公会频道前置）", rejoin != null && rejoin.Code == 0, $"code={rejoin?.Code}");
+        // TestGuild 最后把 B 踢出了公会；这里要验"同会成员互相可见"，先走一遍申请 + 审批。
+        var reapply = await b.CallAsync<ResGuild>(Msg.ReqGuildJoin, new ReqGuildJoin { GuildId = guildId });
+        var reagree = await a.CallAsync<ResGuild>(Msg.ReqGuildApprove, new ReqGuildApprove { PlayerId = b.PlayerId, Accept = true });
+        Check("B 重新入会（公会频道前置）",
+              reapply != null && reapply.Code == 0 && reagree != null && reagree.Code == 0,
+              $"apply={reapply?.Code} approve={reagree?.Code}");
 
         // Center → Chat 的公会成员同步是"事件驱动 + 版本兜底"，给同步留一点时间（真实客户端不会毫秒级抢发）。
         await Task.Delay(300);
@@ -458,6 +547,11 @@ internal static class Program
         var r2 = await a.CallAsync<ResRank>(Msg.ReqRankTop, new ReqRankTop { Type = 2, Count = 5 });
         Check("查询金币榜", r2 != null && r2.Code == 0, $"code={r2?.Code}");
 
+        var mine = await a.CallAsync<ResRankMyRank>(Msg.ReqRankMyRank, new ReqRankMyRank { Type = 1 });
+        Check("查我的等级排名", mine != null && mine.Code == 0 && mine.Rank >= 1,
+              $"code={mine?.Code} rank={mine?.Rank} score={mine?.Score}");
+        Check("我的排名分值等于等级", mine != null && mine.Score >= 1, $"score={mine?.Score}");
+
         Console.WriteLine();
     }
 
@@ -492,6 +586,137 @@ internal static class Program
 
         var other = await a.CallAsync<ResMail>(Msg.ReqMailClaim, new ReqMailClaim { MailId = mailId });
         Check("别人不能领（权限）", other != null && other.Code == ErrorCode.NoPermission, $"code={other?.Code}");
+
+        // ---- P0：一键领取 ----
+        await a.CallAsync<ResMail>(Msg.ReqMailSend, new ReqMailSend { ToPid = b.PlayerId, Title = "批量1", Coin = 3 });
+        await a.CallAsync<ResMail>(Msg.ReqMailSend, new ReqMailSend { ToPid = b.PlayerId, Title = "批量2", Coin = 7 });
+
+        var all = await b.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll());
+        Check("一键领取成功", all != null && all.Code == 0, $"code={all?.Code} {all?.Message}");
+        Check("一键领取封数 >= 2", all != null && all.ClaimedCount >= 2, $"count={all?.ClaimedCount}");
+        Check("一键领取金额 >= 10", all != null && all.ClaimedCoin >= 10, $"coin={all?.ClaimedCoin}");
+
+        var listAfter = await b.CallAsync<ResMail>(Msg.ReqMailList, new ReqMailList());
+        Check("领完后没有未领邮件",
+              listAfter?.Mails == null || listAfter.Mails.All(m => m.Status == 2),
+              $"mails={listAfter?.Mails?.Length}");
+
+        Console.WriteLine();
+    }
+
+    // ---------------------------------------------------------------- 队伍（P0）
+
+    private static async Task TestTeam(TestClient a, TestClient b)
+    {
+        Console.WriteLine("【队伍】");
+
+        var create = await a.CallAsync<ResTeam>(Msg.ReqTeamCreate, new ReqTeamCreate());
+        Check("A 创建队伍", create != null && create.Code == 0, $"code={create?.Code} {create?.Message}");
+        Check("A 是队长", create?.LeaderPid == a.PlayerId, $"leader={create?.LeaderPid}");
+
+        var dup = await a.CallAsync<ResTeam>(Msg.ReqTeamCreate, new ReqTeamCreate());
+        Check("不能重复建队", dup != null && dup.Code != 0, $"code={dup?.Code}");
+
+        var inviteDenied = await b.CallAsync<ResTeam>(Msg.ReqTeamInvite, new ReqTeamInvite { TargetPid = a.PlayerId });
+        Check("非队长不能邀请", inviteDenied != null && inviteDenied.Code != 0, $"code={inviteDenied?.Code}");
+
+        var invite = await a.CallAsync<ResTeam>(Msg.ReqTeamInvite, new ReqTeamInvite { TargetPid = b.PlayerId });
+        Check("队长邀请 B 入队", invite != null && invite.Code == 0, $"code={invite?.Code} {invite?.Message}");
+        Check("队伍 2 人", invite?.Members?.Length == 2, $"members={invite?.Members?.Length}");
+
+        var info = await b.CallAsync<ResTeam>(Msg.ReqTeamInfo, new ReqTeamInfo());
+        Check("B 能查到队伍",
+              info != null && info.Code == 0 && info.Members != null && info.Members.Length == 2,
+              $"members={info?.Members?.Length}");
+        Check("队伍成员带名字和等级",
+              info?.Members != null && info.Members.All(m => !string.IsNullOrEmpty(m.Name) && m.Level >= 1),
+              string.Join(",", (info?.Members ?? Array.Empty<TeamMemberInfo>()).Select(m => $"{m.Name}/{m.Level}")));
+
+        var transfer = await a.CallAsync<ResTeam>(Msg.ReqTeamSetLeader, new ReqTeamSetLeader { TargetPid = b.PlayerId });
+        Check("转让队长给 B", transfer != null && transfer.Code == 0 && transfer.LeaderPid == b.PlayerId,
+              $"code={transfer?.Code} leader={transfer?.LeaderPid}");
+
+        var kick = await b.CallAsync<ResTeam>(Msg.ReqTeamKick, new ReqTeamKick { TargetPid = a.PlayerId });
+        Check("B 踢掉 A", kick != null && kick.Code == 0 && kick.Members?.Length == 1,
+              $"code={kick?.Code} members={kick?.Members?.Length}");
+
+        var gone = await a.CallAsync<ResTeam>(Msg.ReqTeamInfo, new ReqTeamInfo());
+        Check("A 已不在队伍", gone != null && gone.Code != 0, $"code={gone?.Code}");
+
+        var leave = await b.CallAsync<ResTeam>(Msg.ReqTeamLeave, new ReqTeamLeave());
+        Check("B 离队后解散", leave != null && leave.Code == 0, $"code={leave?.Code} {leave?.Message}");
+
+        Console.WriteLine();
+    }
+
+    // ---------------------------------------------------------------- 商店 / 强化 / 签到（P0）
+
+    private static async Task TestShop(TestClient a)
+    {
+        Console.WriteLine("【商店/强化/签到】");
+
+        // 先给自己发一笔金币邮件（邮件系统自带 Coin 字段），保证买得起
+        var mail = await a.CallAsync<ResMail>(Msg.ReqMailSend,
+            new ReqMailSend { ToPid = a.PlayerId, Title = "测试金币", Coin = 2000 });
+        Check("给自己发金币邮件", mail != null && mail.Code == 0, $"code={mail?.Code}");
+
+        var claim = await a.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll());
+        Check("领取金币邮件", claim != null && claim.Code == 0, $"code={claim?.Code}");
+
+        // ---- 商店 ----
+        var list = await a.CallAsync<ResShop>(Msg.ReqShopList, new ReqShopList());
+        Check("商店列表非空",
+              list != null && list.Code == 0 && list.Items != null && list.Items.Length > 0,
+              $"items={list?.Items?.Length}");
+
+        var buy = await a.CallAsync<ResShopBuy>(Msg.ReqShopBuy, new ReqShopBuy { Tid = 5004, Num = 1 });
+        Check("购买成功", buy != null && buy.Code == 0 && buy.Num == 1, $"code={buy?.Code} {buy?.Message}");
+        Check("购买扣金币", buy != null && buy.Cost >= 300, $"cost={buy?.Cost} coin={buy?.Coin}");
+
+        var bag = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        var sword = bag?.Items?.FirstOrDefault(x => x.Tid == 5004);
+        Check("购买后物品进背包", sword != null, $"items={bag?.Items?.Length}");
+
+        // ---- 强化 ----
+        if (sword != null)
+        {
+            var up = await a.CallAsync<ResEquipStrengthen>(Msg.ReqEquipStrengthen,
+                new ReqEquipStrengthen { InstanceId = sword.InstanceId });
+            Check("强化 +1", up != null && up.Code == 0 && up.Strengthen == 1,
+                  $"code={up?.Code} level={up?.Strengthen} {up?.Message}");
+            Check("强化 +1 费用 100", up != null && up.Cost == 100, $"cost={up?.Cost}");
+
+            var up2 = await a.CallAsync<ResEquipStrengthen>(Msg.ReqEquipStrengthen,
+                new ReqEquipStrengthen { InstanceId = sword.InstanceId });
+            Check("强化 +2 且费用递增",
+                  up2 != null && up2.Code == 0 && up2.Strengthen == 2 && up2.Cost == 200,
+                  $"code={up2?.Code} level={up2?.Strengthen} cost={up2?.Cost}");
+
+            var bag2 = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+            var sword2 = bag2?.Items?.FirstOrDefault(x => x.InstanceId == sword.InstanceId);
+            Check("背包里能看到强化等级", sword2 != null && sword2.Strengthen == 2, $"strengthen={sword2?.Strengthen}");
+        }
+
+        // ---- 签到 ----
+        var sign = await a.CallAsync<ResSignIn>(Msg.ReqSignIn, new ReqSignIn());
+        Check("签到成功并发放奖励",
+              sign != null && sign.Code == 0 && sign.RewardCoin > 0,
+              $"code={sign?.Code} coin={sign?.RewardCoin} days={sign?.SignedDays} {sign?.Message}");
+
+        var sign2 = await a.CallAsync<ResSignIn>(Msg.ReqSignIn, new ReqSignIn());
+        Check("重复签到不重复发奖",
+              sign2 != null && sign2.Code == 0 && sign2.RewardCoin == 0,
+              $"coin={sign2?.RewardCoin} {sign2?.Message}");
+
+        // ---- 每日首登 ----
+        var login = await a.CallAsync<ResDailyLogin>(Msg.ReqDailyLogin, new ReqDailyLogin());
+        Check("首登奖励发放",
+              login != null && login.Code == 0 && login.Granted && login.RewardCoin > 0,
+              $"code={login?.Code} granted={login?.Granted} coin={login?.RewardCoin}");
+
+        var login2 = await a.CallAsync<ResDailyLogin>(Msg.ReqDailyLogin, new ReqDailyLogin());
+        Check("首登奖励一天只发一次", login2 != null && login2.Code == 0 && !login2.Granted,
+              $"granted={login2?.Granted} {login2?.Message}");
 
         Console.WriteLine();
     }
@@ -617,18 +842,38 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqGuildJoin] = Msg.ResGuildJoin,
         [Msg.ReqGuildLeave] = Msg.ResGuildLeave,
         [Msg.ReqGuildInfo] = Msg.ResGuildInfo,
+        [Msg.ReqGuildApprove] = Msg.ResGuildApprove,
+        [Msg.ReqGuildApplyList] = Msg.ResGuildApplyList,
+        [Msg.ReqGuildKick] = Msg.ResGuildKick,
+        [Msg.ReqGuildSetPosition] = Msg.ResGuildSetPosition,
+        [Msg.ReqGuildSetNotice] = Msg.ResGuildSetNotice,
         [Msg.ReqFriendAdd] = Msg.ResFriendAdd,
         [Msg.ReqFriendRemove] = Msg.ResFriendRemove,
         [Msg.ReqFriendList] = Msg.ResFriendList,
+        [Msg.ReqFriendApprove] = Msg.ResFriendApprove,
+        [Msg.ReqFriendApplyList] = Msg.ResFriendApplyList,
         [Msg.ReqChatSend] = Msg.ResChatSend,
         [Msg.ReqChatHistory] = Msg.ResChatHistory,
         [Msg.ReqChatBlock] = Msg.ResChatBlock,
         [Msg.ReqChatBlockList] = Msg.ResChatBlockList,
         [Msg.ReqPlayerProfile] = Msg.ResPlayerProfile,
         [Msg.ReqRankTop] = Msg.ResRankTop,
+        [Msg.ReqRankMyRank] = Msg.ResRankMyRank,
         [Msg.ReqMailList] = Msg.ResMailList,
         [Msg.ReqMailSend] = Msg.ResMailSend,
         [Msg.ReqMailClaim] = Msg.ResMailClaim,
+        [Msg.ReqMailClaimAll] = Msg.ResMailClaimAll,
+        [Msg.ReqTeamCreate] = Msg.ResTeamCreate,
+        [Msg.ReqTeamInvite] = Msg.ResTeamInvite,
+        [Msg.ReqTeamLeave] = Msg.ResTeamLeave,
+        [Msg.ReqTeamKick] = Msg.ResTeamKick,
+        [Msg.ReqTeamInfo] = Msg.ResTeamInfo,
+        [Msg.ReqTeamSetLeader] = Msg.ResTeamSetLeader,
+        [Msg.ReqShopList] = Msg.ResShopList,
+        [Msg.ReqShopBuy] = Msg.ResShopBuy,
+        [Msg.ReqEquipStrengthen] = Msg.ResEquipStrengthen,
+        [Msg.ReqSignIn] = Msg.ResSignIn,
+        [Msg.ReqDailyLogin] = Msg.ResDailyLogin,
         [Msg.ReqAuctionList] = Msg.ResAuctionList,
         [Msg.ReqAuctionSell] = Msg.ResAuctionSell,
         [Msg.ReqAuctionBuy] = Msg.ResAuctionBuy,
