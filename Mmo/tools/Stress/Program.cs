@@ -52,6 +52,26 @@ internal static class Program
     private static long _combatEvents;
     private static long _damageDealt;
 
+    /// <summary>
+    /// 聊天压测：每个 bot 每 N 秒发一条世界消息（0 = 关闭，走原来的 3% 社交分支）。
+    /// <para>
+    /// 为什么需要它：现状只有行为型 bot 的 3% 社交分支会发聊天，1800 人最多 ~15 条/秒，
+    /// 压不到"网关 fan-out"的极限。有了这个旋钮，聊天速率可以独立调：
+    /// <c>全服 R ≈ 每 bot 速率 × bot 数</c>。
+    /// </para>
+    /// </summary>
+    private static readonly int ChatEverySec = EnvInt("MMO_STRESS_CHAT", 0);
+
+    /// <summary>true = 账号名带时间戳（每轮全新账号；默认 false = 同前缀复用，便于多轮对比）。</summary>
+    private static readonly bool FreshAccounts = EnvInt("MMO_STRESS_FRESH", 0) == 1;
+
+    private static long _chatSent;
+    private static long _chatAcks;
+    private static long _chatPushes;
+
+    private static int EnvInt(string name, int fallback)
+        => int.TryParse(Environment.GetEnvironmentVariable(name), out int v) ? v : fallback;
+
     private static async Task<int> Main(string[] args)
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
@@ -216,6 +236,20 @@ internal static class Program
         Console.WriteLine($"  聚合状态包      {Interlocked.Read(ref _entityStateFrames)}（实体 {Interlocked.Read(ref _entityStateEntries)}）");
         Console.WriteLine($"  战斗表现包      {Interlocked.Read(ref _combatBatches)}（事件 {Interlocked.Read(ref _combatEvents)}）");
         Console.WriteLine($"  自己造成伤害    {Interlocked.Read(ref _damageDealt)}");
+
+        long chatSent = Interlocked.Read(ref _chatSent);
+        long chatAcks = Interlocked.Read(ref _chatAcks);
+        long chatPush = Interlocked.Read(ref _chatPushes);
+        long secs = Math.Max(1, seconds);
+
+        if (ChatEverySec > 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine($"  聊天发送        {chatSent}（{chatSent / secs}/s，每 bot 每 {ChatEverySec}s 一条）");
+            Console.WriteLine($"  聊天回执帧      {chatAcks}（{chatAcks / secs}/s）");
+            Console.WriteLine($"  聊天推送帧      {chatPush}（{chatPush / secs}/s，应 ≈ 全服世界消息速率 × 本 bot 存活时长）");
+        }
+
         Console.WriteLine($"  错误            {Interlocked.Read(ref _errors)}");
         Console.WriteLine("==========================================");
 
@@ -230,7 +264,8 @@ internal static class Program
                           $"stateEnts={Interlocked.Read(ref _entityStateEntries)} " +
                           $"combatBatches={Interlocked.Read(ref _combatBatches)} " +
                           $"combatEvents={Interlocked.Read(ref _combatEvents)} " +
-                          $"damageDealt={Interlocked.Read(ref _damageDealt)}");
+                          $"damageDealt={Interlocked.Read(ref _damageDealt)} " +
+                          $"chatSent={chatSent} chatAck={chatAcks} chatPush={chatPush}");
     }
 
     // =================================================================
@@ -371,7 +406,13 @@ internal static class Program
                 var sw = Stopwatch.StartNew();
 
                 // 1) HTTP 登录
-                string name = $"{_prefix}{_index}_{DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 100000}";
+                // 账号名默认**按 prefix+index 固定**：多轮压测复用同一批账号，
+                // 否则每轮都要新建 1000 个号，建号风暴会把 Base→Data 写批打崩、
+                // loginFail 污染结论（实测第二轮 1000 人时 550 个登录失败，场景负载只有 1/3）。
+                // 需要全新账号时设 MMO_STRESS_FRESH=1。
+                string name = FreshAccounts
+                    ? $"{_prefix}{_index}_{DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 100000}"
+                    : $"{_prefix}{_index}";
                 var loginResp = await Http.PostAsync($"http://127.0.0.1:{_httpPort}/login",
                     new StringContent(JsonSerializer.Serialize(new { name }), Encoding.UTF8, "application/json"),
                     _cts.Token).ConfigureAwait(false);
@@ -469,6 +510,8 @@ internal static class Program
                 }
 
                 // 5) 行为循环
+                if (ChatEverySec > 0) _ = Task.Run(ChatLoopAsync);
+
                 if (_fighter) await FighterLoopAsync().ConfigureAwait(false);
                 else await BehaviorLoopAsync().ConfigureAwait(false);
             }
@@ -478,6 +521,42 @@ internal static class Program
                 Interlocked.Increment(ref _connFail);
                 // 打出来才知道失败在哪一步（HTTP 登录 / TCP / 握手）
                 Console.Error.WriteLine($"[fail] {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 聊天压测循环：每 <see cref="ChatEverySec"/> 秒发一条世界消息（±20% 抖动错开同拍）。
+        /// <para>只发世界频道：它是唯一"每条消息要发给全服在线"的频道，是网关 fan-out 的最坏情况。</para>
+        /// </summary>
+        private async Task ChatLoopAsync()
+        {
+            int everyMs = Math.Max(100, ChatEverySec * 1000);
+
+            // 首条消息只抖 0~2s：如果按 everyMs 抖，bot 进图后的"第一条"会拖到测试末尾，
+            // 全服速率就压在爬坡期（实测 1000 bot / 20s 时只跑到预期的一半）。
+            try { await Task.Delay(_rng.Next(0, Math.Min(2000, everyMs)), _cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+
+            long seq = 0;
+
+            while (!_cts.IsCancellationRequested)
+            {
+                try
+                {
+                    await SendAsync(Msg.ReqChatSend, new ReqChatSend
+                    {
+                        Channel = 0,
+                        Content = $"c{_index}-{++seq}",
+                        ClientMsgId = seq,
+                    }).ConfigureAwait(false);
+
+                    Interlocked.Increment(ref _chatSent);
+
+                    int jitter = _rng.Next(-everyMs / 5, everyMs / 5 + 1);
+                    await Task.Delay(Math.Max(100, everyMs + jitter), _cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch { Interlocked.Increment(ref _errors); }
             }
         }
 
@@ -527,9 +606,12 @@ internal static class Program
                     }
                     else
                     {
-                        // 社交
-                        await SendAsync(Msg.ReqChatSend, new ReqChatSend { Channel = 0, Content = "stress hi" })
-                            .ConfigureAwait(false);
+                        // 社交：聊天压测模式（MMO_STRESS_CHAT>0）由独立 ChatLoop 负责，这里不再发，避免重复
+                        if (ChatEverySec <= 0)
+                        {
+                            await SendAsync(Msg.ReqChatSend, new ReqChatSend { Channel = 0, Content = "stress hi" })
+                                .ConfigureAwait(false);
+                        }
                         await Task.Delay(2000, _cts.Token).ConfigureAwait(false);
                     }
                 }
@@ -731,6 +813,10 @@ internal static class Program
             // 怪物状态包不解析内容，只计数：这是"场景推送真的到了客户端"的最直接证据
             if (header.MsgId == Msg.ResMonsterState)
                 Interlocked.Increment(ref _monsterStateFrames);
+
+            // 聊天：只按消息号计数，**不解析内容**（2000 bot × R 条/s 解析会拖垮压测机）
+            if (header.MsgId == Msg.ResChatMessage) Interlocked.Increment(ref _chatPushes);
+            else if (header.MsgId == Msg.ResChatSend) Interlocked.Increment(ref _chatAcks);
 
             if (header.MsgId == Msg.ResEntityStates)
                 Interlocked.Increment(ref _entityStateFrames);
