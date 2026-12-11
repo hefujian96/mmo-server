@@ -52,6 +52,8 @@ internal static class Program
         TestOrderedLanes();
         TestChatHistoryRing();
         TestChatDedupe();
+        TestChatRateBucket();
+        TestChatSensitiveFilter();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
@@ -344,6 +346,46 @@ internal static class Program
         // 重复 Add 同一个 id 不能把别人的额度挤掉
         w.Add(4, 999);
         Check("重复 Add 不覆盖已有序号", w.TryGet(4, out long id4b) && id4b == 400, $"id={id4b}");
+    }
+
+    /// <summary>令牌桶：突发容量、按秒补充、上限不超过容量。</summary>
+    private static void TestChatRateBucket()
+    {
+        Console.WriteLine("[聊天令牌桶限流]");
+
+        var b = new RateBucket(3, 1, nowMs: 1000);
+
+        Check("突发 3 条依次放行", b.TryTake(1000) && b.TryTake(1000) && b.TryTake(1000));
+        Check("第 4 条被拒", !b.TryTake(1000));
+
+        Check("1 秒后恢复 1 个令牌", b.TryTake(2000));
+        Check("同一秒内用完仍被拒", !b.TryTake(2000));
+
+        // 4 秒的补充量会被容量截断（3 个），不会无限攒
+        Check("攒 4 秒也只放行 3 个", b.TryTake(6000) && b.TryTake(6000) && b.TryTake(6000));
+        Check("容量封顶后第 4 个被拒", !b.TryTake(6000));
+    }
+
+    /// <summary>敏感词：替换成 *、忽略空格/符号/英文大小写、非命中不分配新串。</summary>
+    private static void TestChatSensitiveFilter()
+    {
+        Console.WriteLine("[聊天敏感词过滤]");
+
+        var f = SensitiveWordFilter.Build(new[] { "敏感词", "外挂", "bad" });
+
+        CheckEq("普通命中替换", "这是***", f.Apply("这是敏感词"));
+        CheckEq("带空格的分隔写法也能命中", "* * *", f.Apply("敏 感 词"));
+        // 原文里本来就是 * 的位置保持原样，所以结果是 5 个 *
+        CheckEq("词中间夹符号也能命中", "*****", f.Apply("敏*感*词"));
+        CheckEq("英文大小写不敏感", "this is ***", f.Apply("this is BAD"));
+        CheckEq("中英混排", "开**的 and ***",
+                f.Apply("开外挂的 and bad"));
+
+        string clean = "正常发言";
+        Check("未命中时原样返回（不分配新串）", ReferenceEquals(clean, f.Apply(clean)));
+
+        var empty = SensitiveWordFilter.Build(Array.Empty<string>());
+        Check("空词表直接放行", empty.IsEmpty && empty.Apply("敏感词") == "敏感词");
     }
 
     private static void Check(string name, bool ok, string detail = null)    {

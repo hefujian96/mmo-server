@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Mmo.Shared.Common;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
+using Mmo.Shared.Rpc;
 
 namespace Mmo.Tools.GlobalTest;
 
@@ -29,11 +30,16 @@ internal static class Program
 
     private static int _pass, _fail, _skip;
 
+    /// <summary>Chat 的 RPC 端口：治理接口（禁言/公告）在测试里直接调，不经过客户端协议。</summary>
+    private static int _chatPort = 7206;
+    private static RpcClient _chatRpc;
+
     private static async Task<int> Main(string[] args)
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
 
         int httpPort = args.Length > 0 ? int.Parse(args[0]) : 8080;
+        _chatPort = args.Length > 1 ? int.Parse(args[1]) : 7206;
         string tag = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
 
         Console.WriteLine("============== M4 全局服务端到端测试 ==============");
@@ -41,13 +47,28 @@ internal static class Program
         using var a = new TestClient("gta" + tag, httpPort);
         using var b = new TestClient("gtb" + tag, httpPort);
 
-        if (!await a.ConnectAsync() || !await b.ConnectAsync())
+        if (!await a.ConnectAsync())
         {
-            Console.WriteLine("[x] 客户端连接失败，服务端没起？");
+            Console.WriteLine("[x] 客户端 A 连接失败，服务端没起？");
             return 2;
         }
 
-        Console.WriteLine($"[*] A pid={a.PlayerId}  B pid={b.PlayerId}\n");
+        // 多网关验证：A 落到 /enter 分配的网关，B 强制指到**另一台**（开发部署约定：7001 / 7011）。
+        // 只有这样世界/公会/私聊才会真的跨网关：Chat 在线表里有两个网关、广播要发两份。
+        if (Environment.GetEnvironmentVariable("MMO_GT_SPLIT") == "1")
+        {
+            int other = a.GatewayPort == 7011 ? 7001 : 7011;
+            b.ForceGateway(a.GatewayHost, other);
+            Console.WriteLine($"[*] 多网关模式：B 强制连 {a.GatewayHost}:{other}");
+        }
+
+        if (!await b.ConnectAsync())
+        {
+            Console.WriteLine("[x] 客户端 B 连接失败");
+            return 2;
+        }
+
+        Console.WriteLine($"[*] A pid={a.PlayerId}@{a.GatewayPort}  B pid={b.PlayerId}@{b.GatewayPort}\n");
 
         long gid = await TestGuild(a, b);
         await TestFriend(a, b);
@@ -73,6 +94,31 @@ internal static class Program
     {
         _skip++;
         Console.WriteLine($"  [SKIP] {name}  → {why}");
+    }
+
+    /// <summary>直接调 Chat 的管理接口（禁言/公告），绕过客户端协议。</summary>
+    private static async Task<RpcEnvelope> ChatCallAsync(RpcMethod method, IMessage req, int timeoutMs = 3000)
+    {
+        _chatRpc ??= RpcClient.ForEndpoint("chat", "127.0.0.1", _chatPort);
+        return await _chatRpc.CallAsync(method, req, timeoutMs);
+    }
+
+    /// <summary>
+    /// 发聊天消息的测试助手：**被限流就等一会儿重试**。
+    /// <para>这样测试不依赖部署的限流配置（开发环境宽松、生产收紧都能跑）。</para>
+    /// </summary>
+    private static async Task<ResChatSend> SendChatAsync(TestClient c, ReqChatSend req, int retries = 8)
+    {
+        ResChatSend last = null;
+
+        for (int i = 0; i <= retries; i++)
+        {
+            last = await c.CallAsync<ResChatSend>(Msg.ReqChatSend, req);
+            if (last == null || last.Code != ErrorCode.ChatTooFast) return last;
+            await Task.Delay(300);
+        }
+
+        return last;
     }
 
     // ---------------------------------------------------------------- 公会
@@ -146,7 +192,7 @@ internal static class Program
         // ---------------- 世界频道 ----------------
         string text = "hello-" + Guid.NewGuid().ToString("N").Substring(0, 6);
 
-        var send = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+        var send = await SendChatAsync(a,
             new ReqChatSend { Channel = ChatChannel.World, Content = text, ClientMsgId = 1001 });
 
         Check("A 发世界消息（回执）", send != null && send.Code == 0, $"code={send?.Code} {send?.Message}");
@@ -178,10 +224,10 @@ internal static class Program
 
         // ---------------- 幂等去重 ----------------
         b.DrainChat();
-        var dup1 = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+        var dup1 = await SendChatAsync(a,
             new ReqChatSend { Channel = ChatChannel.World, Content = text + "-dup", ClientMsgId = 1003 });
         var firstCopy = await b.WaitChatAsync(m => m.Content == text + "-dup");
-        var dup2 = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+        var dup2 = await SendChatAsync(a,
             new ReqChatSend { Channel = ChatChannel.World, Content = text + "-dup", ClientMsgId = 1003 });
         var secondCopy = await b.WaitChatAsync(m => m.Content == text + "-dup", 400);
 
@@ -193,7 +239,7 @@ internal static class Program
 
         // ---------------- 私聊 ----------------
         b.DrainChat();
-        var priv = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+        var priv = await SendChatAsync(a,
             new ReqChatSend { Channel = ChatChannel.Private, TargetPid = b.PlayerId, Content = "私聊-" + text, ClientMsgId = 1004 });
 
         Check("A 发私聊（回执）", priv != null && priv.Code == 0, $"code={priv?.Code} {priv?.Message}");
@@ -203,7 +249,7 @@ internal static class Program
         Check("私聊带 TargetPid", gotPriv != null && gotPriv.TargetPid == b.PlayerId,
               $"target={gotPriv?.TargetPid} expect={b.PlayerId}");
 
-        var offline = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+        var offline = await SendChatAsync(a,
             new ReqChatSend { Channel = ChatChannel.Private, TargetPid = 99999999, Content = "x", ClientMsgId = 1005 });
         Check("私聊离线的目标被拒", offline != null && offline.Code == ErrorCode.ChatTargetOffline,
               $"code={offline?.Code}");
@@ -224,7 +270,7 @@ internal static class Program
         await Task.Delay(300);
 
         b.DrainChat();
-        var guild = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+        var guild = await SendChatAsync(a,
             new ReqChatSend { Channel = ChatChannel.Guild, Content = "公会-" + text, ClientMsgId = 1006 });
 
         Check("A 发公会消息（回执）", guild != null && guild.Code == 0, $"code={guild?.Code} {guild?.Message}");
@@ -236,7 +282,7 @@ internal static class Program
 
         // ---------------- 场景频道 ----------------
         b.DrainChat();
-        var scene = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+        var scene = await SendChatAsync(a,
             new ReqChatSend { Channel = ChatChannel.Scene, Content = "场景-" + text, ClientMsgId = 1007 });
 
         Check("A 发场景消息（回执）", scene != null && scene.Code == 0, $"code={scene?.Code} {scene?.Message}");
@@ -262,7 +308,142 @@ internal static class Program
               profile != null && profile.Level >= 1 && profile.GuildId > 0,
               $"level={profile?.Level} job={profile?.Job} gid={profile?.GuildId}");
 
+        // ---------------- P1 治理 ----------------
+        await TestChatGovernance(a, b, text);
+
         Console.WriteLine();
+    }
+
+    // ---------------------------------------------------------------- 聊天治理（P1）
+
+    private static async Task TestChatGovernance(TestClient a, TestClient b, string tag)
+    {
+        // ---------------- 令牌桶限流 ----------------
+        await Task.Delay(1200);   // 让 A 的令牌桶回满
+
+        int tooFast = 0;
+        for (int i = 0; i < 12; i++)
+        {
+            var r = await a.CallAsync<ResChatSend>(Msg.ReqChatSend, new ReqChatSend
+            {
+                Channel = ChatChannel.World,
+                Content = "burst-" + i,
+                ClientMsgId = 2000 + i,
+            });
+
+            if (r?.Code == ErrorCode.ChatTooFast) tooFast++;
+        }
+
+        Check("令牌桶限流：连发会被拒", tooFast > 0, $"tooFast={tooFast}/12");
+
+        // ---------------- 敏感词 ----------------
+        b.DrainChat();
+
+        var sw = await SendChatAsync(a, new ReqChatSend
+        {
+            Channel = ChatChannel.World,
+            Content = "这是敏感词测试" + tag,
+            ClientMsgId = 2100,
+        });
+
+        Check("含敏感词的消息不拒发（只替换）", sw != null && sw.Code == 0, $"code={sw?.Code} {sw?.Message}");
+
+        var gotSw = await b.WaitChatAsync(m => m.Channel == ChatChannel.World && m.Content.Contains("***"));
+        Check("敏感词被替换成 *（需 Configs/chat.json 的 BannedWords 含“敏感词”）", gotSw != null, "2s 内未收到替换后的消息");
+        Check("推送里不含敏感词原文", gotSw != null && !gotSw.Content.Contains("敏感词"), $"content={gotSw?.Content}");
+
+        // ---------------- 禁言 ----------------
+        var mute = await ChatCallAsync(RpcMethod.ChatMute, new RpcChatMute { PlayerId = a.PlayerId, Seconds = 3, Reason = "全局测试" });
+        var muteResp = RpcCodec.Deserialize<RpcChatMuteResp>(mute.Payload);
+        Check("管理接口：禁言成功", mute.Code == 0 && muteResp.Code == 0 && muteResp.UntilUnixMs > 0,
+              $"code={mute.Code}/{muteResp.Code} until={muteResp.UntilUnixMs}");
+
+        var muted = await a.CallAsync<ResChatSend>(Msg.ReqChatSend, new ReqChatSend
+        {
+            Channel = ChatChannel.World,
+            Content = "muted-" + tag,
+            ClientMsgId = 2200,
+        });
+        Check("禁言期间发言被拒", muted?.Code == ErrorCode.ChatMuted, $"code={muted?.Code} {muted?.Message}");
+
+        var unmute = await ChatCallAsync(RpcMethod.ChatMute, new RpcChatMute { PlayerId = a.PlayerId, Seconds = 0 });
+        Check("管理接口：解禁成功", unmute.Code == 0, $"code={unmute.Code}");
+
+        var afterUnmute = await SendChatAsync(a, new ReqChatSend
+        {
+            Channel = ChatChannel.World,
+            Content = "unmuted-" + tag,
+            ClientMsgId = 2201,
+        });
+        Check("解禁后可以发言", afterUnmute?.Code == 0, $"code={afterUnmute?.Code} {afterUnmute?.Message}");
+
+        // ---------------- 黑名单 ----------------
+        var block = await b.CallAsync<ResChatBlock>(Msg.ReqChatBlock, new ReqChatBlock { TargetPid = a.PlayerId, Block = true });
+        Check("B 拉黑 A", block != null && block.Code == 0 && block.Blocked, $"code={block?.Code} {block?.Message}");
+
+        var list = await b.CallAsync<ResChatBlockList>(Msg.ReqChatBlockList, new ReqChatBlockList());
+        Check("黑名单列表里能查到 A",
+              list?.TargetPids != null && list.TargetPids.Contains(a.PlayerId),
+              $"pids={string.Join(",", list?.TargetPids ?? Array.Empty<long>())}");
+
+        var blocked = await a.CallAsync<ResChatSend>(Msg.ReqChatSend, new ReqChatSend
+        {
+            Channel = ChatChannel.Private,
+            TargetPid = b.PlayerId,
+            Content = "blocked-" + tag,
+            ClientMsgId = 2300,
+        });
+        Check("被拉黑后私聊被拒", blocked?.Code == ErrorCode.ChatBlocked, $"code={blocked?.Code} {blocked?.Message}");
+
+        var unblock = await b.CallAsync<ResChatBlock>(Msg.ReqChatBlock, new ReqChatBlock { TargetPid = a.PlayerId, Block = false });
+        Check("B 解除拉黑", unblock != null && unblock.Code == 0 && !unblock.Blocked, $"code={unblock?.Code}");
+
+        var afterUnblock = await SendChatAsync(a, new ReqChatSend
+        {
+            Channel = ChatChannel.Private,
+            TargetPid = b.PlayerId,
+            Content = "unblocked-" + tag,
+            ClientMsgId = 2301,
+        });
+        Check("解除拉黑后私聊恢复", afterUnblock?.Code == 0, $"code={afterUnblock?.Code} {afterUnblock?.Message}");
+
+        // ---------------- 系统公告 ----------------
+        a.DrainChat();
+        b.DrainChat();
+
+        string announce = "全服公告-" + tag;
+        var ann = await ChatCallAsync(RpcMethod.ChatAnnounce, new RpcChatAnnounce { Content = announce });
+        Check("管理接口：发公告成功", ann.Code == 0, $"code={ann.Code}");
+
+        var ga = await a.WaitChatAsync(m => m.Channel == ChatChannel.System && m.Content == announce);
+        var gb = await b.WaitChatAsync(m => m.Channel == ChatChannel.System && m.Content == announce);
+
+        Check("公告投递到所有在线玩家", ga != null && gb != null, $"A={ga != null} B={gb != null}");
+        Check("公告发送者为系统（pid=0）", ga?.From != null && ga.From.PlayerId == 0, $"pid={ga?.From?.PlayerId}");
+
+        var sysHist = await b.CallAsync<ResChatHistory>(Msg.ReqChatHistory,
+            new ReqChatHistory { Channel = ChatChannel.System, Count = 10 });
+        Check("公告历史可查",
+              sysHist?.Lines != null && sysHist.Lines.Any(l => l.Content == announce),
+              $"lines={sysHist?.Lines?.Length}");
+
+        // ---------------- @提及 ----------------
+        b.DrainChat();
+
+        var mention = await SendChatAsync(a, new ReqChatSend
+        {
+            Channel = ChatChannel.World,
+            Content = "at-" + tag,
+            ClientMsgId = 2400,
+            MentionPids = new[] { b.PlayerId, 99999999 },   // 第二个不在线，应被丢弃
+        });
+
+        Check("@提及发送成功", mention != null && mention.Code == 0, $"code={mention?.Code} {mention?.Message}");
+
+        var gotMention = await b.WaitChatAsync(m => m.Content == "at-" + tag);
+        Check("@提及只保留在线目标",
+              gotMention?.MentionPids != null && gotMention.MentionPids.Length == 1 && gotMention.MentionPids[0] == b.PlayerId,
+              $"mentions={string.Join(",", gotMention?.MentionPids ?? Array.Empty<long>())}");
     }
 
     // ---------------------------------------------------------------- 排行
@@ -441,6 +622,8 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqFriendList] = Msg.ResFriendList,
         [Msg.ReqChatSend] = Msg.ResChatSend,
         [Msg.ReqChatHistory] = Msg.ResChatHistory,
+        [Msg.ReqChatBlock] = Msg.ResChatBlock,
+        [Msg.ReqChatBlockList] = Msg.ResChatBlockList,
         [Msg.ReqPlayerProfile] = Msg.ResPlayerProfile,
         [Msg.ReqRankTop] = Msg.ResRankTop,
         [Msg.ReqMailList] = Msg.ResMailList,
@@ -490,6 +673,20 @@ internal sealed class TestClient : IDisposable
     public long PlayerId { get; private set; }
     public string Name => _name;
 
+    /// <summary>这次实际连上的网关地址（多网关测试要据此把另一个客户端指到另一台）。</summary>
+    public string GatewayHost { get; private set; }
+    public int GatewayPort { get; private set; }
+
+    private string _forceHost;
+    private int _forcePort;
+
+    /// <summary>绕过 /enter 的负载均衡，强制连指定网关（多网关验证用）。</summary>
+    public void ForceGateway(string host, int port)
+    {
+        _forceHost = host;
+        _forcePort = port;
+    }
+
     public TestClient(string name, int httpPort)
     {
         _name = name;
@@ -510,6 +707,16 @@ internal sealed class TestClient : IDisposable
         using var enterDoc = JsonDocument.Parse(await enterResp.Content.ReadAsStringAsync());
         string host = enterDoc.RootElement.GetProperty("host").GetString();
         int port = enterDoc.RootElement.GetProperty("port").GetInt32();
+
+        GatewayHost = host;
+        GatewayPort = port;
+
+        if (_forceHost != null)
+        {
+            host = _forceHost;
+            port = _forcePort;
+            GatewayPort = port;
+        }
 
         _tcp = new TcpClient();
         await _tcp.ConnectAsync(host, port);

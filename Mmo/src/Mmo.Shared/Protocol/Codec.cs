@@ -98,6 +98,10 @@ public sealed class MessageRegistry
         r.Add(Msg.ResChatHistory, typeof(ResChatHistory));
         r.Add(Msg.ResChatMessage, typeof(ResChatMessage));
         r.Add(Msg.ResChatBatch, typeof(ResChatBatch));
+        r.Add(Msg.ReqChatBlock, typeof(ReqChatBlock));
+        r.Add(Msg.ResChatBlock, typeof(ResChatBlock));
+        r.Add(Msg.ReqChatBlockList, typeof(ReqChatBlockList));
+        r.Add(Msg.ResChatBlockList, typeof(ResChatBlockList));
 
         r.Add(Msg.ReqPlayerProfile, typeof(ReqPlayerProfile));
         r.Add(Msg.ResPlayerProfile, typeof(ResPlayerProfile));

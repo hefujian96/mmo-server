@@ -46,19 +46,33 @@ public sealed class ChatConfig
     /// <summary>出口队列深度：满了就丢弃并计数（聊天宁可丢也不堵 actor）。</summary>
     public int EgressQueue { get; set; } = 8192;
 
-    // ---- P1 治理参数（先占位，P1 阶段启用）----
+    // ---- P1 治理参数 ----
 
-    /// <summary>每玩家令牌桶：容量 = 每秒补充数。</summary>
+    /// <summary>每玩家令牌桶：每秒补充数（生产建议 1 条/2~3 秒）。</summary>
     public int PlayerMsgsPerSec { get; set; } = 2;
 
-    /// <summary>世界频道全服每秒上限（超过直接丢弃并计数）。</summary>
-    public int WorldMsgsPerSec { get; set; } = 5;
+    /// <summary>每玩家令牌桶的突发容量（一次连发多少条不被拒）。</summary>
+    public int PlayerMsgBurst { get; set; } = 3;
 
-    /// <summary>禁言默认时长（秒），P1 管理接口用。</summary>
-    public int DefaultMuteSeconds { get; set; } = 300;
+    /// <summary>世界频道全服每秒上限（超过直接拒绝并计数）。</summary>
+    public int WorldMsgsPerSec { get; set; } = 20;
 
-    /// <summary>敏感词表，P1 启用。</summary>
+    /// <summary>单次禁言的最大时长（秒），防止误操作把玩家永久禁言。</summary>
+    public int MaxMuteSeconds { get; set; } = 7 * 86400;
+
+    /// <summary>每个玩家最多拉黑多少人。</summary>
+    public int MaxBlockPerPlayer { get; set; } = 200;
+
+    /// <summary>单条消息最多保留多少个 @ 目标。</summary>
+    public int MaxMention { get; set; } = 10;
+
+    /// <summary>系统公告的发送者名字。</summary>
+    public string SystemSenderName { get; set; } = "系统";
+
+    /// <summary>敏感词表（命中后替换成 *，不拒发）。</summary>
     public string[] BannedWords { get; set; } = Array.Empty<string>();
+
+    public SensitiveWordFilter CreateFilter() => SensitiveWordFilter.Build(BannedWords);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -204,6 +218,157 @@ public sealed class MessageRing
 
         if (returned <= 0 || end - returned <= 0) return 0;
         return _lines[end - returned].ServerMsgId;
+    }
+}
+
+/// <summary>
+/// 令牌桶限流。
+/// <para>
+/// 为什么不用"上次发言时间 + 固定间隔"：玩家连续点两次发送会被误伤（网络抖动/重发），
+/// 令牌桶允许"攒着的额度一次性用掉"，手感正常，同时把长期速率钉死。
+/// </para>
+/// </summary>
+public sealed class RateBucket
+{
+    private readonly double _capacity;
+    private readonly double _perSec;
+
+    private double _tokens;
+    private long _lastMs;
+
+    public RateBucket(int capacity, double perSec, long nowMs = 0)
+    {
+        _capacity = Math.Max(1, capacity);
+        _perSec = Math.Max(0.01, perSec);
+        _tokens = _capacity;
+        _lastMs = nowMs > 0 ? nowMs : Environment.TickCount64;
+    }
+
+    public long LastMs => _lastMs;
+
+    /// <summary>取一个令牌。nowMs 只给单测注入时钟用（0 = 用系统时钟）。</summary>
+    public bool TryTake(long nowMs = 0)
+    {
+        long now = nowMs > 0 ? nowMs : Environment.TickCount64;
+        long elapsed = now - _lastMs;
+
+        if (elapsed > 0)
+        {
+            _lastMs = now;
+            _tokens = Math.Min(_capacity, _tokens + elapsed / 1000.0 * _perSec);
+        }
+
+        if (_tokens < 1.0) return false;
+
+        _tokens -= 1.0;
+        return true;
+    }
+}
+
+/// <summary>
+/// 敏感词过滤：命中即**替换成 `*`**（不拒发），所以历史消息和推送里都不会留原文。
+///
+/// <para>
+/// 匹配前先把文本"压紧"（去掉空格/Tab/常见分隔符，英文转小写），
+/// 这样"敏 感 词"、"敏*感*词"、"Sensitive" 这些绕过写法也能命中；
+/// 替换时按"压紧串 → 原文下标"的映射回填原字符串。
+/// </para>
+/// <para>
+/// 性能：按首字符建索引，只比较首字符相同的词；单条消息 200 字符量级，成本可忽略。
+/// </para>
+/// </summary>
+public sealed class SensitiveWordFilter
+{
+    private readonly Dictionary<char, List<string>> _byFirst = new();
+
+    private SensitiveWordFilter() { }
+
+    public bool IsEmpty => _byFirst.Count == 0;
+
+    public static SensitiveWordFilter Build(IEnumerable<string> words)
+    {
+        var f = new SensitiveWordFilter();
+        if (words == null) return f;
+
+        foreach (var raw in words)
+        {
+            var compact = Compact(raw, out _);
+            if (compact.Length == 0) continue;
+
+            char first = compact[0];
+            if (!f._byFirst.TryGetValue(first, out var list))
+            {
+                list = new List<string>();
+                f._byFirst[first] = list;
+            }
+
+            if (!list.Contains(compact)) list.Add(compact);
+        }
+
+        return f;
+    }
+
+    /// <summary>把命中位置替换成 `*`；没有命中时原样返回（不分配新串）。</summary>
+    public string Apply(string text)
+    {
+        if (string.IsNullOrEmpty(text) || IsEmpty) return text;
+
+        var compact = Compact(text, out var map);
+        if (compact.Length == 0) return text;
+
+        bool[] masked = null;
+
+        for (int i = 0; i < compact.Length; i++)
+        {
+            if (!_byFirst.TryGetValue(compact[i], out var words)) continue;
+
+            for (int w = 0; w < words.Count; w++)
+            {
+                var word = words[w];
+                if (i + word.Length > compact.Length) continue;
+                if (string.CompareOrdinal(compact, i, word, 0, word.Length) != 0) continue;
+
+                masked ??= new bool[text.Length];
+                for (int k = 0; k < word.Length; k++) masked[map[i + k]] = true;
+            }
+        }
+
+        if (masked == null) return text;
+
+        var chars = text.ToCharArray();
+        for (int i = 0; i < chars.Length; i++)
+            if (masked[i]) chars[i] = '*';
+
+        return new string(chars);
+    }
+
+    /// <summary>压紧文本：只保留字母/数字/汉字，英文转小写；map 记录每个压紧字符在原文的下标。</summary>
+    private static string Compact(string src, out int[] map)
+    {
+        if (string.IsNullOrEmpty(src))
+        {
+            map = Array.Empty<int>();
+            return "";
+        }
+
+        var buf = new char[src.Length];
+        var idx = new int[src.Length];
+        int n = 0;
+
+        for (int i = 0; i < src.Length; i++)
+        {
+            char c = src[i];
+
+            if (char.IsLetterOrDigit(c))
+            {
+                buf[n] = char.ToLowerInvariant(c);
+                idx[n] = i;
+                n++;
+            }
+        }
+
+        map = idx;
+        return new string(buf, 0, n);
     }
 }
 

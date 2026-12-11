@@ -38,6 +38,8 @@ public sealed partial class GatewayService
         // ---- Chat ----
         [Msg.ReqChatSend]    = new() { Service = "chat", Method = RpcMethod.ChatSend,    ResponseMsgId = Msg.ResChatSend,    ResponseType = typeof(ResChatSend) },
         [Msg.ReqChatHistory] = new() { Service = "chat", Method = RpcMethod.ChatHistory, ResponseMsgId = Msg.ResChatHistory, ResponseType = typeof(ResChatHistory), Idempotent = true },
+        [Msg.ReqChatBlock]   = new() { Service = "chat", Method = RpcMethod.ChatBlock,   ResponseMsgId = Msg.ResChatBlock,   ResponseType = typeof(ResChatBlock) },
+        [Msg.ReqChatBlockList] = new() { Service = "chat", Method = RpcMethod.ChatBlockList, ResponseMsgId = Msg.ResChatBlockList, ResponseType = typeof(ResChatBlockList), Idempotent = true },
 
         // ---- 好友 ----
         [Msg.ReqFriendAdd]    = new() { Service = "center", Method = RpcMethod.FriendAdd,    ResponseMsgId = Msg.ResFriendAdd,    ResponseType = typeof(ResFriend) },

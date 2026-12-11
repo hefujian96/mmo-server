@@ -70,11 +70,31 @@ public sealed class ChatService : IDisposable
 
     private readonly Dictionary<long, DedupeWindow> _dedupe = new();
 
+    // ---------------------------------------------------------------- P1 治理状态
+
+    /// <summary>系统公告历史（频道 4）。</summary>
+    private readonly MessageRing _system;
+
+    private readonly SensitiveWordFilter _filter;
+
+    /// <summary>世界频道全服速率上限。</summary>
+    private readonly RateBucket _worldRate;
+
+    /// <summary>每玩家令牌桶（发言限流）。</summary>
+    private readonly Dictionary<long, RateBucket> _rate = new();
+
+    /// <summary>禁言：pid → 到期时间（Unix 毫秒，0 表示没有）。</summary>
+    private readonly Dictionary<long, long> _muteUntil = new();
+
+    /// <summary>黑名单：pid → 被自己拉黑的人。</summary>
+    private readonly Dictionary<long, HashSet<long>> _blocks = new();
+
     private long _nextMsgId;
 
     // ---------------------------------------------------------------- 可见统计（volatile）
 
     private volatile int _routeCount;
+    private volatile int _gatewayCount;
     private volatile int _guildMemberCount;
     private long _guildVersion;
     private long _msgsWorld;
@@ -84,6 +104,14 @@ public sealed class ChatService : IDisposable
     private long _rejected;
     private long _dedupeHits;
     private long _profileRefreshes;
+    private long _msgsSystem;
+    private long _throttled;
+    private long _mutedRejects;
+    private long _filtered;
+    private long _blockedRejects;
+    private long _announcements;
+
+    private volatile int _mutedCount;
 
     private readonly Timer _sweepTimer;
     private readonly Timer _statsTimer;
@@ -102,6 +130,9 @@ public sealed class ChatService : IDisposable
         _nextMsgId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000;
 
         _world = new MessageRing(_cfg.MaxHistoryPerChannel);
+        _system = new MessageRing(_cfg.MaxHistoryPerChannel);
+        _filter = _cfg.CreateFilter();
+        _worldRate = new RateBucket(_cfg.WorldMsgsPerSec, _cfg.WorldMsgsPerSec);
         _egress = new ChatEgress(_cfg.EgressQueue);
 
         _rpc = new RpcServer("chat", port);
@@ -109,6 +140,9 @@ public sealed class ChatService : IDisposable
 
         _sweepTimer = new Timer(_ => Sweep(), null, 30_000, 30_000);
         _statsTimer = new Timer(_ => LogStats(), null, 10_000, 10_000);
+
+        if (!_filter.IsEmpty)
+            Log.Info($"[chat] 敏感词表已加载（{_cfg.BannedWords.Length} 个词，命中替换为 *）");
     }
 
     public void Start()
@@ -130,10 +164,14 @@ public sealed class ChatService : IDisposable
     }
 
     public string Stats =>
-        $"online={_routeCount} guildMembers={_guildMemberCount} guildVer={Interlocked.Read(ref _guildVersion)} " +
+        $"online={_routeCount} gateways={_gatewayCount} guildMembers={_guildMemberCount} guildVer={Interlocked.Read(ref _guildVersion)} " +
         $"world={Interlocked.Read(ref _msgsWorld)} scene={Interlocked.Read(ref _msgsScene)} " +
         $"guild={Interlocked.Read(ref _msgsGuild)} private={Interlocked.Read(ref _msgsPrivate)} " +
+        $"system={Interlocked.Read(ref _msgsSystem)} " +
         $"reject={Interlocked.Read(ref _rejected)} dedupe={Interlocked.Read(ref _dedupeHits)} " +
+        $"throttle={Interlocked.Read(ref _throttled)} mutedReject={Interlocked.Read(ref _mutedRejects)} " +
+        $"mutedNow={_mutedCount} filtered={Interlocked.Read(ref _filtered)} " +
+        $"blockReject={Interlocked.Read(ref _blockedRejects)} announce={Interlocked.Read(ref _announcements)} " +
         $"profileRefresh={Interlocked.Read(ref _profileRefreshes)} " +
         $"actorQ={_state.Depth} egress[{_egress.Stats}]";
 
@@ -152,6 +190,125 @@ public sealed class ChatService : IDisposable
 
         // Center → Chat：公会成员全量分片。
         _rpc.Register(RpcMethod.ChatGuildSync, HandleGuildSync);
+
+        // P1 治理
+        _rpc.Register(RpcMethod.ChatBlock, env => GlobalRpc.HandleAsync<ReqChatBlock>(env, ChatBlockAsync));
+        _rpc.Register(RpcMethod.ChatBlockList, env => GlobalRpc.HandleAsync<ReqChatBlockList>(env, ChatBlockListAsync));
+        _rpc.Register(RpcMethod.ChatMute, HandleMute);
+        _rpc.Register(RpcMethod.ChatAnnounce, HandleAnnounce);
+    }
+
+    // =================================================================
+    //  P1 治理：黑名单 / 禁言 / 系统公告
+    // =================================================================
+
+    private Task<IMessage> ChatBlockAsync(long pid, ReqChatBlock req)
+        => _state.RunAsync<IMessage>(() => ApplyBlock(pid, req));
+
+    /// <summary>只在 actor 线程执行：拉黑/解除，限制每人最多拉黑 N 个。</summary>
+    private IMessage ApplyBlock(long pid, ReqChatBlock req)
+    {
+        if (pid <= 0) return new ResChatBlock { Code = ErrorCode.NotAuthed };
+        if (req.TargetPid <= 0 || req.TargetPid == pid)
+            return new ResChatBlock { Code = ErrorCode.InvalidParam, TargetPid = req.TargetPid, Message = "目标无效" };
+
+        if (req.Block)
+        {
+            if (!_blocks.TryGetValue(pid, out var set))
+            {
+                set = new HashSet<long>();
+                _blocks[pid] = set;
+            }
+
+            if (set.Count >= _cfg.MaxBlockPerPlayer && !set.Contains(req.TargetPid))
+                return new ResChatBlock { Code = ErrorCode.InvalidParam, TargetPid = req.TargetPid, Message = "黑名单已满" };
+
+            set.Add(req.TargetPid);
+        }
+        else if (_blocks.TryGetValue(pid, out var cur))
+        {
+            cur.Remove(req.TargetPid);
+            if (cur.Count == 0) _blocks.Remove(pid);
+        }
+
+        return new ResChatBlock { Code = 0, TargetPid = req.TargetPid, Blocked = req.Block };
+    }
+
+    private Task<IMessage> ChatBlockListAsync(long pid, ReqChatBlockList _)
+        => _state.RunAsync<IMessage>(() =>
+        {
+            if (!_blocks.TryGetValue(pid, out var set) || set.Count == 0)
+                return new ResChatBlockList { Code = 0, TargetPids = Array.Empty<long>() };
+
+            var arr = new long[set.Count];
+            set.CopyTo(arr);
+            return new ResChatBlockList { Code = 0, TargetPids = arr };
+        });
+
+    /// <summary>管理接口：禁言/解禁。`Seconds &lt;= 0` 表示解除。</summary>
+    private RpcEnvelope HandleMute(RpcEnvelope env)
+    {
+        var req = RpcCodec.Deserialize<RpcChatMute>(env.Payload);
+        if (req == null || req.PlayerId <= 0)
+            return new RpcEnvelope { Code = 0, Payload = RpcCodec.Serialize(new RpcChatMuteResp { Code = ErrorCode.InvalidParam }) };
+
+        int seconds = req.Seconds <= 0 ? 0 : Math.Min(req.Seconds, _cfg.MaxMuteSeconds);
+        long until = seconds <= 0 ? 0 : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + seconds * 1000L;
+
+        _state.Post(() =>
+        {
+            if (until <= 0) _muteUntil.Remove(req.PlayerId);
+            else _muteUntil[req.PlayerId] = until;
+            _mutedCount = _muteUntil.Count;
+        });
+
+        Log.Info($"[chat] 禁言 player={req.PlayerId} seconds={seconds} reason={req.Reason}");
+
+        return new RpcEnvelope
+        {
+            Code = 0,
+            Payload = RpcCodec.Serialize(new RpcChatMuteResp
+            {
+                Code = 0,
+                PlayerId = req.PlayerId,
+                UntilUnixMs = until,
+            }),
+        };
+    }
+
+    /// <summary>管理接口：发系统公告（频道 4，发送者固定为"系统"）。</summary>
+    private RpcEnvelope HandleAnnounce(RpcEnvelope env)
+    {
+        var req = RpcCodec.Deserialize<RpcChatAnnounce>(env.Payload);
+        string text = req?.Content?.Trim();
+
+        if (string.IsNullOrEmpty(text))
+            return new RpcEnvelope { Code = 0, Payload = RpcCodec.Serialize(new RpcAck { Code = ErrorCode.InvalidParam }) };
+
+        if (!_filter.IsEmpty) text = _filter.Apply(text);
+        if (text.Length > _cfg.MaxContentLength) text = text.Substring(0, _cfg.MaxContentLength);
+
+        _state.Post(() => AppendAnnounce(text));
+        return new RpcEnvelope { Code = 0, Payload = RpcCodec.Serialize(new RpcAck()) };
+    }
+
+    /// <summary>只在 actor 线程执行：写系统历史 + 广播给所有网关。</summary>
+    private void AppendAnnounce(string text)
+    {
+        var msg = new ChatMsgBody
+        {
+            ServerMsgId = _nextMsgId++,
+            Channel = ChatChannel.System,
+            From = new PlayerBrief { PlayerId = 0, Name = _cfg.SystemSenderName },
+            Content = text,
+            CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+        };
+
+        _system.Add(msg);
+        _msgsSystem++;
+        _announcements++;
+
+        _egress.Post(new ChatDelivery { Msg = msg, Broadcast = SnapshotGateways() });
     }
 
     private RpcEnvelope HandleRoute(RpcEnvelope env)
@@ -173,8 +330,7 @@ public sealed class ChatService : IDisposable
     private RpcEnvelope HandleLeave(RpcEnvelope env)
     {
         var req = RpcCodec.Deserialize<RpcChatLeave>(env.Payload);
-        if (req.PlayerId > 0) _state.Post(() => ApplyLeave(req.PlayerId, req.Host, req.Port));
-        return new RpcEnvelope { Code = 0 };
+        if (req.PlayerId > 0) _state.Post(() => ApplyLeave(req.PlayerId, req.Host, req.Port));        return new RpcEnvelope { Code = 0 };
     }
 
     private RpcEnvelope HandleGuildSync(RpcEnvelope env)
@@ -230,6 +386,7 @@ public sealed class ChatService : IDisposable
         _routeCount = _routes.Count;
         if (e.Host.Length > 0) ReleaseGateway(e.Host, e.Port);
         _dedupe.Remove(pid);
+        _rate.Remove(pid);
     }
 
     private void AddGateway(string host, int port)
@@ -241,6 +398,7 @@ public sealed class ChatService : IDisposable
             _gateways[key] = g;
         }
         g.Count++;
+        _gatewayCount = _gateways.Count;
     }
 
     private void ReleaseGateway(string host, int port)
@@ -250,6 +408,7 @@ public sealed class ChatService : IDisposable
 
         g.Count--;
         if (g.Count <= 0) _gateways.Remove(key);
+        _gatewayCount = _gateways.Count;
     }
 
     private ChatEndpoint[] SnapshotGateways()
@@ -279,12 +438,28 @@ public sealed class ChatService : IDisposable
             return Ack(ErrorCode.InvalidParam, req.ClientMsgId, 0, "内容为空");
 
         string content = req.Content.Trim();
+
+        // 敏感词替换在 actor 外做（纯 CPU），actor 里只处理状态。
+        if (!_filter.IsEmpty)
+        {
+            string filtered = _filter.Apply(content);
+            if (!ReferenceEquals(filtered, content) && filtered != content)
+            {
+                Interlocked.Increment(ref _filtered);
+                content = filtered;
+            }
+        }
+
         if (content.Length > _cfg.MaxContentLength) content = content.Substring(0, _cfg.MaxContentLength);
 
-        if (req.Channel > ChatChannel.Private)
+        if (req.Channel > ChatChannel.System)
             return Ack(ErrorCode.InvalidParam, req.ClientMsgId, 0, "未知频道");
 
-        var plan = await _state.RunAsync(() => PlanSend(pid, req.Channel, req.TargetPid, content, req.ClientMsgId))
+        // 系统公告只能由服务端发
+        if (req.Channel == ChatChannel.System)
+            return Ack(ErrorCode.NoPermission, req.ClientMsgId, 0, "系统频道不可发言");
+
+        var plan = await _state.RunAsync(() => PlanSend(pid, req.Channel, req.TargetPid, content, req.ClientMsgId, req.MentionPids))
                                .ConfigureAwait(false);
 
         if (plan.Delivery != null) _egress.Post(plan.Delivery);
@@ -303,12 +478,27 @@ public sealed class ChatService : IDisposable
     }
 
     /// <summary>只在 actor 线程执行：校验 → 写历史 → 生成投递计划。</summary>
-    private SendPlan PlanSend(long pid, byte channel, long targetPid, string content, long clientMsgId)
+    private SendPlan PlanSend(long pid, byte channel, long targetPid, string content, long clientMsgId, long[] mentionPids)
     {
         if (!_routes.TryGetValue(pid, out var me))
         {
             Interlocked.Increment(ref _rejected);
             return new SendPlan { Resp = Ack(ErrorCode.InvalidState, clientMsgId, 0, "不在线") };
+        }
+
+        // ---- P1：禁言 ----
+        long nowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (_muteUntil.TryGetValue(pid, out long until))
+        {
+            if (until > nowUnixMs)
+            {
+                Interlocked.Increment(ref _mutedRejects);
+                long left = Math.Max(1, (until - nowUnixMs) / 1000);
+                return new SendPlan { Resp = Ack(ErrorCode.ChatMuted, clientMsgId, 0, $"禁言中，剩余 {left} 秒") };
+            }
+
+            _muteUntil.Remove(pid);
+            _mutedCount = _muteUntil.Count;
         }
 
         // 客户端重发（网络抖动）→ 直接回上次的序号，不重复写历史/投递。
@@ -356,7 +546,29 @@ public sealed class ChatService : IDisposable
                     Interlocked.Increment(ref _rejected);
                     return new SendPlan { Resp = Ack(ErrorCode.ChatTargetOffline, clientMsgId, 0, "对方不在线") };
                 }
+
+                // 对方把我拉黑了：私聊直接拒（频道消息不做服务端逐人过滤，成本是 O(消息×观察者)）
+                if (_blocks.TryGetValue(targetPid, out var blocked) && blocked.Contains(pid))
+                {
+                    Interlocked.Increment(ref _blockedRejects);
+                    return new SendPlan { Resp = Ack(ErrorCode.ChatBlocked, clientMsgId, 0, "对方设置了消息屏蔽") };
+                }
                 break;
+        }
+
+        // ---- P1：令牌桶限流（每玩家）----
+        var bucket = GetRate(pid);
+        if (!bucket.TryTake())
+        {
+            Interlocked.Increment(ref _throttled);
+            return new SendPlan { Resp = Ack(ErrorCode.ChatTooFast, clientMsgId, 0, "发言太快，请稍后") };
+        }
+
+        // ---- P1：世界频道全服上限 ----
+        if (channel == ChatChannel.World && !_worldRate.TryTake())
+        {
+            Interlocked.Increment(ref _throttled);
+            return new SendPlan { Resp = Ack(ErrorCode.ChatTooFast, clientMsgId, 0, "世界频道太火爆，请稍后") };
         }
 
         long nowMs = Environment.TickCount64;
@@ -376,6 +588,7 @@ public sealed class ChatService : IDisposable
             SceneKey = sceneKey,
             GuildId = gid,
             TargetPid = channel == ChatChannel.Private ? targetPid : 0,
+            MentionPids = FilterMentions(pid, targetPid, channel, mentionPids),
         };
 
         // ---- 写历史 ----
@@ -501,6 +714,41 @@ public sealed class ChatService : IDisposable
         return w;
     }
 
+    private RateBucket GetRate(long pid)
+    {
+        if (!_rate.TryGetValue(pid, out var b))
+        {
+            b = new RateBucket(_cfg.PlayerMsgBurst, _cfg.PlayerMsgsPerSec);
+            _rate[pid] = b;
+        }
+        return b;
+    }
+
+    /// <summary>
+    /// @提及：只保留**在线**的、非自己的、限量 N 个。
+    /// <para>私聊里只保留目标本人（@ 别人的私聊消息对方看不到）。</para>
+    /// </summary>
+    private long[] FilterMentions(long pid, long targetPid, byte channel, long[] requested)
+    {
+        if (requested == null || requested.Length == 0) return null;
+
+        List<long> kept = null;
+
+        for (int i = 0; i < requested.Length; i++)
+        {
+            long mp = requested[i];
+            if (mp <= 0 || mp == pid) continue;
+            if (channel == ChatChannel.Private && mp != targetPid) continue;
+            if (!_routes.ContainsKey(mp)) continue;
+
+            kept ??= new List<long>(Math.Min(requested.Length, _cfg.MaxMention));
+            if (kept.Count >= _cfg.MaxMention) break;
+            if (!kept.Contains(mp)) kept.Add(mp);
+        }
+
+        return kept?.ToArray();
+    }
+
     private static IMessage Ack(int code, long clientMsgId, long serverMsgId, string message)
         => new ResChatSend { Code = code, ClientMsgId = clientMsgId, ServerMsgId = serverMsgId, Message = message ?? "" };
 
@@ -523,6 +771,7 @@ public sealed class ChatService : IDisposable
             ChatChannel.Scene => PeekSceneRing(ResolveSceneScope(pid, req.ScopeId), nowMs),
             ChatChannel.Guild => PeekGuildRing(ResolveGuildScope(pid, req.ScopeId), nowMs),
             ChatChannel.Private => PeekPrivateRing(pid, req.ScopeId, nowMs),
+            ChatChannel.System => _system,
             _ => null,
         };
 
@@ -773,7 +1022,7 @@ public sealed class ChatService : IDisposable
                 Log.Warn($"[chat] 路由 TTL 清理 {dead.Count} 个（网关未上报离开）");
             }
 
-            // 2) 去重窗口：只为在线玩家保留
+            // 2) 去重窗口 / 限流桶：只为在线玩家保留
             if (_dedupe.Count > _routes.Count)
             {
                 List<long> gone = null;
@@ -783,9 +1032,50 @@ public sealed class ChatService : IDisposable
                 if (gone != null)
                     for (int i = 0; i < gone.Count; i++) _dedupe.Remove(gone[i]);
             }
+
+            if (_rate.Count > _routes.Count)
+            {
+                List<long> gone = null;
+                foreach (var pid in _rate.Keys)
+                    if (!_routes.ContainsKey(pid)) (gone ??= new List<long>()).Add(pid);
+
+                if (gone != null)
+                    for (int i = 0; i < gone.Count; i++) _rate.Remove(gone[i]);
+            }
+
+            // 3) 过期禁言
+            if (_muteUntil.Count > 0)
+            {
+                long nowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                List<long> expired = null;
+
+                foreach (var kv in _muteUntil)
+                    if (kv.Value <= nowUnixMs) (expired ??= new List<long>()).Add(kv.Key);
+
+                if (expired != null)
+                {
+                    for (int i = 0; i < expired.Count; i++) _muteUntil.Remove(expired[i]);
+                    _mutedCount = _muteUntil.Count;
+                }
+            }
+
+            // 4) 黑名单：数量过大时丢弃**离线玩家**的偏好（内存有界优先；P2 落库后不会再丢）
+            const int blockCap = 20_000;
+            if (_blocks.Count > blockCap)
+            {
+                List<long> gone = null;
+                foreach (var pid in _blocks.Keys)
+                    if (!_routes.ContainsKey(pid)) (gone ??= new List<long>()).Add(pid);
+
+                if (gone != null)
+                {
+                    for (int i = 0; i < gone.Count; i++) _blocks.Remove(gone[i]);
+                    Log.Warn($"[chat] 黑名单条目过多，清理离线玩家 {gone.Count} 个");
+                }
+            }
         });
 
-        // 3) 公会成员长时间没同步成功 → 再要一次
+        // 5) 公会成员长时间没同步成功 → 再要一次
         long nowMs = Environment.TickCount64;
         if (nowMs - _lastGuildSyncMs > GuildSyncAskIntervalMs) AskGuildSync();
     }

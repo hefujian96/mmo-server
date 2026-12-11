@@ -156,6 +156,18 @@ public enum RpcMethod : int
     /// <summary>Center → Chat：公会成员全量同步的一个分片。</summary>
     ChatGuildSync = 606,
 
+    /// <summary>网关 → Chat：拉黑/解除拉黑（客户端操作）。</summary>
+    ChatBlock = 607,
+
+    /// <summary>管理 → Chat：禁言/解除禁言。</summary>
+    ChatMute = 608,
+
+    /// <summary>管理 → Chat：发系统公告（频道 4）。</summary>
+    ChatAnnounce = 609,
+
+    /// <summary>网关 → Chat：查自己的黑名单。</summary>
+    ChatBlockList = 610,
+
     // ---- Line（场景分片/线路由服务）----
     /// <summary>场景进程注册/续约：SceneKey、MapId、LineId、Host、Port、Capacity。</summary>
     LineRegister = 7001,

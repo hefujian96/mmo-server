@@ -87,6 +87,12 @@ public sealed class ReqChatSend : IMessage
 
     /// <summary>客户端消息 id：重发时用它做幂等去重，回执里原样带回。</summary>
     [ProtoMember(4)] public long ClientMsgId { get; set; }
+
+    /// <summary>
+    /// @提及的目标（显式传 pid，服务端只保留在线的、限量）。
+    /// <para>不在内容里做 "@名字" 解析：名字可以重复/改名，解析出来的 pid 不可信。</para>
+    /// </summary>
+    [ProtoMember(5)] public long[] MentionPids { get; set; }
 }
 
 /// <summary>发送回执。**只带序号**——消息体统一走 <see cref="ResChatMessage"/> 推送。</summary>
@@ -144,6 +150,39 @@ public sealed class ResChatHistory : IMessage
     [ProtoMember(3)] public long NextBeforeMsgId { get; set; }
 
     [ProtoMember(4)] public string Message { get; set; } = "";
+}
+
+/// <summary>拉黑 / 解除拉黑。</summary>
+[ProtoContract]
+public sealed class ReqChatBlock : IMessage
+{
+    [ProtoMember(1)] public long TargetPid { get; set; }
+
+    /// <summary>true = 拉黑，false = 解除。</summary>
+    [ProtoMember(2)] public bool Block { get; set; }
+}
+
+[ProtoContract]
+public sealed class ResChatBlock : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public long TargetPid { get; set; }
+    [ProtoMember(3)] public bool Blocked { get; set; }
+    [ProtoMember(4)] public string Message { get; set; } = "";
+}
+
+/// <summary>查自己的黑名单（重登后恢复设置用）。</summary>
+[ProtoContract]
+public sealed class ReqChatBlockList : IMessage
+{
+}
+
+[ProtoContract]
+public sealed class ResChatBlockList : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public long[] TargetPids { get; set; }
+    [ProtoMember(3)] public string Message { get; set; } = "";
 }
 
 // =====================================================================
@@ -294,4 +333,39 @@ public sealed class RpcGuildOfPlayerResp : IMessage
     [ProtoMember(2)] public long GuildId { get; set; }
     [ProtoMember(3)] public string GuildName { get; set; } = "";
     [ProtoMember(4)] public byte Position { get; set; }
+}
+
+// =====================================================================
+//  聊天治理：管理接口（内部 RPC，只有内网能调；P2 再包一层管理工具/HTTP）
+// =====================================================================
+
+/// <summary>禁言 / 解除禁言。`Seconds &lt;= 0` 表示解除。</summary>
+[ProtoContract]
+public sealed class RpcChatMute : IMessage
+{
+    [ProtoMember(1)] public long PlayerId { get; set; }
+
+    /// <summary>禁言时长（秒）；0 或负数 = 解除。</summary>
+    [ProtoMember(2)] public int Seconds { get; set; }
+
+    [ProtoMember(3)] public string Reason { get; set; } = "";
+}
+
+[ProtoContract]
+public sealed class RpcChatMuteResp : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public long PlayerId { get; set; }
+
+    /// <summary>解除禁言时为 0；否则为到期时间（Unix 毫秒）。</summary>
+    [ProtoMember(3)] public long UntilUnixMs { get; set; }
+
+    [ProtoMember(4)] public string Message { get; set; } = "";
+}
+
+/// <summary>发一条系统公告（频道 4）。</summary>
+[ProtoContract]
+public sealed class RpcChatAnnounce : IMessage
+{
+    [ProtoMember(1)] public string Content { get; set; } = "";
 }

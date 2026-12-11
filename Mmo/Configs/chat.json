@@ -23,9 +23,27 @@
   "// 投递出口队列深度：满了丢弃并计数（宁可丢消息也不堵 actor）": "",
   "EgressQueue": 8192,
 
-  "// ---- P1 治理参数（协议已留，启用后生效）----": "",
-  "PlayerMsgsPerSec": 2,
-  "WorldMsgsPerSec": 5,
-  "DefaultMuteSeconds": 300,
-  "BannedWords": []
+  "// ---- P1 治理 ----": "",
+
+  "// 每玩家限流：每秒补充数 + 突发容量（生产建议 1 条 / 2~3 秒、突发 2~3）": "",
+  "PlayerMsgsPerSec": 4,
+  "PlayerMsgBurst": 6,
+
+  "// 世界频道全服每秒上限（生产按 R<=5 收敛；开发环境放宽便于测试）": "",
+  "WorldMsgsPerSec": 20,
+
+  "// 单次禁言最大时长（秒），防止误操作永久禁言": "",
+  "MaxMuteSeconds": 604800,
+
+  "// 每人最多拉黑多少人": "",
+  "MaxBlockPerPlayer": 200,
+
+  "// 单条消息最多保留多少个 @ 目标": "",
+  "MaxMention": 10,
+
+  "// 系统公告的发送者名字（频道 4）": "",
+  "SystemSenderName": "系统",
+
+  "// 敏感词表：命中后替换成 *（不拒发）；匹配忽略空格/符号/英文大小写": "",
+  "BannedWords": ["敏感词", "外挂"]
 }

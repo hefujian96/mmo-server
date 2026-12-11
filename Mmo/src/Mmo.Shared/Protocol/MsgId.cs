@@ -87,6 +87,10 @@ public static class GlobalCmd
     public const ushort ResChatHistory = 103;
     public const ushort ResChatMessage = 104;   // 实时推送（服务端 → 客户端）
     public const ushort ResChatBatch = 105;     // 批量推送（预留）
+    public const ushort ReqChatBlock = 106;     // 拉黑/解除
+    public const ushort ResChatBlock = 107;
+    public const ushort ReqChatBlockList = 108; // 查自己的黑名单
+    public const ushort ResChatBlockList = 109;
 
     // Social：好友 100~199，公会 200~299
     public const ushort ReqFriendAdd = 100;
@@ -221,6 +225,10 @@ public static class Msg
     public static readonly uint ResChatHistory = MsgId.Make(Module.Chat, GlobalCmd.ResChatHistory);
     public static readonly uint ResChatMessage = MsgId.Make(Module.Chat, GlobalCmd.ResChatMessage);
     public static readonly uint ResChatBatch = MsgId.Make(Module.Chat, GlobalCmd.ResChatBatch);
+    public static readonly uint ReqChatBlock = MsgId.Make(Module.Chat, GlobalCmd.ReqChatBlock);
+    public static readonly uint ResChatBlock = MsgId.Make(Module.Chat, GlobalCmd.ResChatBlock);
+    public static readonly uint ReqChatBlockList = MsgId.Make(Module.Chat, GlobalCmd.ReqChatBlockList);
+    public static readonly uint ResChatBlockList = MsgId.Make(Module.Chat, GlobalCmd.ResChatBlockList);
 
     public static readonly uint ReqFriendAdd = MsgId.Make(Module.Social, GlobalCmd.ReqFriendAdd);
     public static readonly uint ResFriendAdd = MsgId.Make(Module.Social, GlobalCmd.ResFriendAdd);
