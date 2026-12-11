@@ -72,6 +72,12 @@ public enum RpcMethod : int
     GuildLeave = 104,
     GuildInfo = 105,
 
+    /// <summary>查某个玩家所在公会（资料页用）。</summary>
+    GuildOfPlayer = 106,
+
+    /// <summary>Chat → Center：请求重推公会的全量成员快照（分片）。</summary>
+    GuildSyncAll = 107,
+
     // ---- Center: 好友 ----
     FriendAdd = 201,
     FriendRemove = 202,
@@ -110,6 +116,9 @@ public enum RpcMethod : int
     /// <summary>托管：从背包原子扣走一件物品，返回 tid/num（拍卖上架用）。</summary>
     EscrowItem = 1013,
 
+    /// <summary>取玩家基础资料（离线可查；聊天刷新等级 / 资料页共用）。</summary>
+    PlayerProfile = 1014,
+
     // ---- Scene----
     EnterScene = 2001,
     LeaveScene = 2002,
@@ -134,6 +143,18 @@ public enum RpcMethod : int
     // ---- Chat ----
     ChatSend = 601,
     ChatHistory = 602,
+
+    /// <summary>网关 → Chat：登记在线/路由（选角、进图各一次；也用于批量续约）。</summary>
+    ChatRoute = 603,
+
+    /// <summary>网关 → Chat：玩家下线/被踢，清路由。</summary>
+    ChatLeave = 604,
+
+    /// <summary>Chat → 网关：一条频道事件（世界/场景），网关本地过滤后 fan-out。</summary>
+    ChatBroadcast = 605,
+
+    /// <summary>Center → Chat：公会成员全量同步的一个分片。</summary>
+    ChatGuildSync = 606,
 
     // ---- Line（场景分片/线路由服务）----
     /// <summary>场景进程注册/续约：SceneKey、MapId、LineId、Host、Port、Capacity。</summary>

@@ -90,6 +90,15 @@ public sealed class Session
     public long PlayerId;
     public Net.TcpConnection Conn;
 
+    /// <summary>角色名（选角成功后写入）。聊天路由要带上它——Chat 用这名字给消息打发送者快照。</summary>
+    public string Name = "";
+
+    /// <summary>角色等级（选角时写入；聊天里显示，过期由 Chat 向 Base 刷新）。</summary>
+    public int Level = 1;
+
+    /// <summary>资料查询限流：每玩家每秒 1 次，防止点名字刷爆 Base/Center。</summary>
+    public readonly TokenBucket ProfileLimiter = new(2, 1);
+
     /// <summary>消息串行邮箱。</summary>
     public readonly SessionMailbox Mailbox = new();
 

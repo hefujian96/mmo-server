@@ -31,11 +31,22 @@ public sealed class GatewayPushServer : IDisposable
     private long _bytes;
     private long _maxBytes;
 
-    public GatewayPushServer(int port, Action<long, uint, byte[], int> deliver)
+    public GatewayPushServer(int port, Action<long, uint, byte[], int> deliver, Action<ChatBroadcastEvt> onChatBroadcast = null)
     {
         _deliver = deliver;
         _server = new RpcServer("gatewayrpc", port);
         _server.Register(RpcMethod.GatewayPush, HandlePush);
+
+        // 聊天频道事件：世界/场景**不逐人推**，Chat 只发一条，由网关本地过滤广播。
+        if (onChatBroadcast != null)
+        {
+            _server.Register(RpcMethod.ChatBroadcast, env =>
+            {
+                var evt = RpcCodec.Deserialize<ChatBroadcastEvt>(env.Payload);
+                if (evt?.Msg != null) onChatBroadcast(evt);
+                return new RpcEnvelope { Code = 0 };
+            });
+        }
     }
 
     public void Start() => _server.Start();

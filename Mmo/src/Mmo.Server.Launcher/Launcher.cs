@@ -84,9 +84,11 @@ public sealed class Launcher
         // ---- 网关 ----
         _gateway = new GatewayService(_cfg.GatewayPort, _authService, new BaseRpcClient(), _sceneRouter);
 
-        // ---- 场景反向推送入口 ----
+        // ---- 场景反向推送入口 + 聊天频道事件入口 ----
+        // 两者共用 7002：都是"服务端 → 这台网关"的内部 RPC，只是处理器不同。
         _pushServer = new GatewayPushServer(_cfg.GatewayRpcPort,
-            (pid, msgId, body, bodyLen) => _gateway.PushRaw(pid, msgId, body, bodyLen));
+            (pid, msgId, body, bodyLen) => _gateway.PushRaw(pid, msgId, body, bodyLen),
+            evt => _gateway.OnChatBroadcast(evt));
         _pushServer.Start();
 
         // 网关注册表：报自己的**游戏端口**和连接数，/enter 会选最闲的一台
@@ -218,6 +220,7 @@ public sealed class Launcher
                      $"gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} " +
                      $"gcPauseMs={GC.GetTotalPauseDuration().TotalMilliseconds:F0} heapMB={GC.GetTotalMemory(false) >> 20}");
             Log.Info($"[stats] sessions={_gateway.Sessions.Count} 推送[{_pushServer.Stats}] moveIn={_gateway.MoveIn} moveOut={_gateway.MoveOut}");
+            Log.Info($"[stats] 聊天[{_gateway.ChatStats}]");
             Log.Info($"[stats] {Metrics.Snapshot()}");
         }
     }

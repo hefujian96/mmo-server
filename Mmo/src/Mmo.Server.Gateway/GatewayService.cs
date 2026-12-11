@@ -64,6 +64,10 @@ public sealed partial class GatewayService : IClientDownlink
     public async Task StartAsync(CancellationToken ct)
     {
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        // 聊天频道事件的广播 worker（编码一次 + 本地过滤下发）
+        StartChatFanout();
+
         _ = Task.Run(() => SweeperLoopAsync(_cts.Token));
         await _server.RunAsync(_cts.Token).ConfigureAwait(false);
     }
@@ -141,6 +145,10 @@ public sealed partial class GatewayService : IClientDownlink
 
             case var _ when msgId == Msg.ReqSelectPlayer:
                 await HandleSelectPlayerAsync(session, (ReqSelectPlayer)msg).ConfigureAwait(false);
+                return;
+
+            case var _ when msgId == Msg.ReqPlayerProfile:
+                await HandlePlayerProfileAsync(session, (ReqPlayerProfile)msg).ConfigureAwait(false);
                 return;
 
             case var _ when msgId == Msg.ReqEnterScene:
@@ -325,6 +333,10 @@ public sealed partial class GatewayService : IClientDownlink
                 _sessions.Remove(old);
             }
 
+            // 聊天展示要"名字 + 等级"，选角响应里正好有：存到会话上，随 ChatRoute 上报。
+            session.Name = r.Player?.Name ?? "";
+            session.Level = r.Player?.Level ?? 1;
+
             Send(session, Msg.ResSelectPlayer, new ResSelectPlayer
             {
                 Code = ErrorCode.Ok,
@@ -334,6 +346,9 @@ public sealed partial class GatewayService : IClientDownlink
                 Mp = r.Mp,
                 MaxMp = r.MaxMp,
             });
+
+            // 登记聊天路由：选角后就能聊（不需要先进场景），进图成功会再报一次补 SceneKey。
+            await SendChatRouteAsync(session).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -449,6 +464,9 @@ public sealed partial class GatewayService : IClientDownlink
             }
 
             entered = true;
+
+            // SceneKey 变了：补报一次聊天路由（场景频道按 SceneKey 过滤）。
+            await SendChatRouteAsync(session).ConfigureAwait(false);
 
             if (reenter)
                 Log.Info($"[gateway] re-enter(幂等) player={session.PlayerId} scene={r.SceneId} world={r.WorldId}");
@@ -763,6 +781,10 @@ public sealed partial class GatewayService : IClientDownlink
             {
                 if (s.Conn != null && s.Conn.IsClosed) Kick(s, ErrorCode.Ok, null);
             }
+
+            // 3) 聊天路由周期续约（5 分钟一次；Chat 重启后靠它补回在线表）
+            try { await RenewChatRoutesAsync().ConfigureAwait(false); }
+            catch (Exception ex) { Log.Warn($"[gateway] 聊天路由续约失败：{ex.Message}"); }
         }
     }
 
@@ -781,6 +803,11 @@ public sealed partial class GatewayService : IClientDownlink
         {
             try { if (s.SceneHost != null) _scenes.For(s.SceneHost, s.ScenePort).LeaveScene(s.PlayerId, LeaveReason.Disconnect, s.SceneKey); } catch { }
             try { _base.MarkOffline(s.PlayerId); } catch { }
+
+            // 顶号场景：新会话已经接管这个 pid，不能再发 ChatLeave，
+            // 否则会把刚登记的新路由删掉（那玩家之后收不到任何频道消息）。
+            var current = _sessions.GetByPlayer(s.PlayerId);
+            if (current == null || current == s) SendChatLeave(s);
         }
 
         _sessions.Remove(s);

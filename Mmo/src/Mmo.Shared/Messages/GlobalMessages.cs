@@ -212,36 +212,5 @@ public sealed class ResMail : IMessage
 }
 
 // ---------------- 聊天 ----------------
+// 聊天协议已独立到 ChatMessages.cs（四频道 + 路由 + 资料查询）。
 
-[ProtoContract]
-public sealed class ReqChatSend : IMessage
-{
-    [ProtoMember(1)] public byte Channel { get; set; }   // 0 世界 1 场景 2 公会 3 私聊
-    [ProtoMember(2)] public long TargetPid { get; set; }
-    [ProtoMember(3)] public string Content { get; set; }
-}
-
-[ProtoContract]
-public sealed class ReqChatHistory : IMessage
-{
-    [ProtoMember(1)] public byte Channel { get; set; }
-    [ProtoMember(2)] public int Count { get; set; }
-}
-
-[ProtoContract]
-public sealed class ChatLine
-{
-    [ProtoMember(1)] public long FromPid { get; set; }
-    [ProtoMember(2)] public string FromName { get; set; }
-    [ProtoMember(3)] public byte Channel { get; set; }
-    [ProtoMember(4)] public string Content { get; set; }
-    [ProtoMember(5)] public long CreatedAt { get; set; }
-}
-
-[ProtoContract]
-public sealed class ResChat : IMessage
-{
-    [ProtoMember(1)] public int Code { get; set; }
-    [ProtoMember(2)] public ChatLine[] Lines { get; set; }
-    [ProtoMember(3)] public string Message { get; set; }
-}

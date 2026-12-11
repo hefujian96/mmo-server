@@ -275,6 +275,25 @@ internal static class Program
             _assets.Unload(pid);
             return Ok(new RpcAck());
         });
+
+        // 玩家资料：离线也能查（缓存 → MySQL）。
+        // 资料页（点名字看资料）和聊天里"名字/等级快照"的刷新都走这一个接口。
+        _rpc.Register(RpcMethod.PlayerProfile, async env =>
+        {
+            var req = RpcCodec.Deserialize<RpcProfileReq>(env.Payload);
+            var p = await _base.GetProfileAsync(req.TargetPid).ConfigureAwait(false);
+            if (p == null) return Ok(new RpcProfileResp { Code = ErrorCode.PlayerNotFound });
+
+            return Ok(new RpcProfileResp
+            {
+                Code = ErrorCode.Ok,
+                PlayerId = p.PlayerId,
+                Name = p.Name,
+                Level = p.Level,
+                Job = p.Job,
+                MapId = p.MapId,
+            });
+        });
     }
 
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };

@@ -1,0 +1,31 @@
+{
+  "// 聊天系统配置（Chat 进程启动时读取；改完需要重启 Chat 生效）": "",
+  "// 历史条数": "",
+  "MaxHistoryPerChannel": 200,
+
+  "// 单条消息最大字符数，超出截断": "",
+  "MaxContentLength": 200,
+
+  "// 在线路由 TTL：网关正常下线会显式 ChatLeave，这里只是网关进程崩了的兜底": "",
+  "RouteTtlMs": 600000,
+
+  "// 路由里的名字/等级多久算过期（过期后异步向 Base 刷新，本次消息仍用旧值）": "",
+  "ProfileRefreshMs": 30000,
+
+  "// 每玩家记住多少个 ClientMsgId 用于重发去重": "",
+  "ClientMsgWindow": 32,
+
+  "// 各频道历史 scope 上限（超出按最久未用淘汰）": "",
+  "MaxSceneScopes": 512,
+  "MaxGuildScopes": 2048,
+  "MaxPrivateScopes": 4096,
+
+  "// 投递出口队列深度：满了丢弃并计数（宁可丢消息也不堵 actor）": "",
+  "EgressQueue": 8192,
+
+  "// ---- P1 治理参数（协议已留，启用后生效）----": "",
+  "PlayerMsgsPerSec": 2,
+  "WorldMsgsPerSec": 5,
+  "DefaultMuteSeconds": 300,
+  "BannedWords": []
+}

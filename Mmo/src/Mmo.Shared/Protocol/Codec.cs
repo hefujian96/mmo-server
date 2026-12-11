@@ -93,9 +93,14 @@ public sealed class MessageRegistry
 
         // ---- 全局 ----
         r.Add(Msg.ReqChatSend, typeof(ReqChatSend));
-        r.Add(Msg.ResChatSend, typeof(ResChat));
+        r.Add(Msg.ResChatSend, typeof(ResChatSend));
         r.Add(Msg.ReqChatHistory, typeof(ReqChatHistory));
-        r.Add(Msg.ResChatHistory, typeof(ResChat));
+        r.Add(Msg.ResChatHistory, typeof(ResChatHistory));
+        r.Add(Msg.ResChatMessage, typeof(ResChatMessage));
+        r.Add(Msg.ResChatBatch, typeof(ResChatBatch));
+
+        r.Add(Msg.ReqPlayerProfile, typeof(ReqPlayerProfile));
+        r.Add(Msg.ResPlayerProfile, typeof(ResPlayerProfile));
 
         r.Add(Msg.ReqFriendAdd, typeof(ReqFriendAdd));
         r.Add(Msg.ResFriendAdd, typeof(ResFriend));

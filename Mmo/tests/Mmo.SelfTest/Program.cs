@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using Mmo.Core.Actor;
 using Mmo.Core.Timing;
 using Mmo.Game.Combat;
 using Mmo.Game.Items;
 using Mmo.Game.World;
+using Mmo.Server.Global;
 using Mmo.Shared.Common;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
@@ -48,6 +50,8 @@ internal static class Program
         TestStatePacketWriter();
         TestLongObjectMap();
         TestOrderedLanes();
+        TestChatHistoryRing();
+        TestChatDedupe();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
@@ -283,8 +287,66 @@ internal static class Program
         }
     }
 
-    private static void Check(string name, bool ok, string detail = null)
+    // ---------------------------------------------------------------- 聊天
+
+    /// <summary>
+    /// 聊天历史是环形 + 游标分页：游标写错会"翻页丢消息/重复消息"，必须断言。
+    /// </summary>
+    private static void TestChatHistoryRing()
     {
+        Console.WriteLine("[聊天历史环形/分页]");
+
+        var ring = new MessageRing(5);
+
+        // 塞 8 条，只保留最近 5 条（4..8）
+        for (int i = 1; i <= 8; i++) ring.Add(new ChatMsgBody { ServerMsgId = i, Content = "m" + i });
+
+        CheckEq("超过上限后只保留最近 5 条", 5, ring.Count);
+
+        var page = ring.Snapshot(3, 0);
+        Check("取最近 3 条（升序）",
+              page.Length == 3 && page[0].ServerMsgId == 6 && page[2].ServerMsgId == 8,
+              $"len={page.Length} first={page.FirstOrDefault()?.ServerMsgId} last={page.LastOrDefault()?.ServerMsgId}");
+
+        CheckEq("首页游标指向本页最老一条", 6L, ring.NextCursor(page.Length, 0));
+
+        var page2 = ring.Snapshot(3, 7);
+        Check("BeforeMsgId 之前的 3 条",
+              page2.Length == 3 && page2[0].ServerMsgId == 4 && page2[2].ServerMsgId == 6,
+              $"len={page2.Length} first={page2.FirstOrDefault()?.ServerMsgId}");
+
+        CheckEq("已是最后一页时游标为 0", 0L, ring.NextCursor(page2.Length, 7));
+
+        var page3 = ring.Snapshot(10, 5);
+        Check("翻到最老一页只剩 1 条", page3.Length == 1 && page3[0].ServerMsgId == 4,
+              $"len={page3.Length}");
+        CheckEq("最老一页游标为 0", 0L, ring.NextCursor(page3.Length, 5));
+    }
+
+    /// <summary>ClientMsgId 去重窗口：重发必须命中，超过窗口的最旧 id 必须被淘汰。</summary>
+    private static void TestChatDedupe()
+    {
+        Console.WriteLine("[聊天消息幂等去重]");
+
+        var w = new DedupeWindow(3);
+
+        w.Add(1, 100);
+        w.Add(2, 200);
+        w.Add(3, 300);
+
+        Check("窗口内命中且返回同一个 ServerMsgId",
+              w.TryGet(2, out long id) && id == 200, $"id={id}");
+
+        w.Add(4, 400);
+        Check("超过窗口后最旧的 id 被淘汰", !w.TryGet(1, out _));
+        Check("新 id 仍在窗口里", w.TryGet(4, out long id4) && id4 == 400, $"id={id4}");
+
+        // 重复 Add 同一个 id 不能把别人的额度挤掉
+        w.Add(4, 999);
+        Check("重复 Add 不覆盖已有序号", w.TryGet(4, out long id4b) && id4b == 400, $"id={id4b}");
+    }
+
+    private static void Check(string name, bool ok, string detail = null)    {
         if (ok)
         {
             _pass++;

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Mmo.Core.Diagnostics;
 using Mmo.Shared.Common;
@@ -35,6 +36,23 @@ public sealed class CenterService : IDisposable
 
     private long _nextGuildId = 1;
 
+    /// <summary>
+    /// 公会数据版本：任何成员变化都 +1。
+    /// Chat 靠它判断"要不要重推全量"，同时也用于识别分片属于哪一轮同步。
+    /// </summary>
+    private long _guildVersion = 1;
+
+    /// <summary>最近一次成功推给 Chat 的版本。</summary>
+    private long _lastPushedVersion;
+
+    /// <summary>正在推全量（防止定时器和触发同时推）。</summary>
+    private int _guildSyncPushing;
+
+    /// <summary>公会成员全量同步的单片大小（按条数；单片 ≈ 2000×14B ≈ 28KB，安全落在 60KB 信封内）。</summary>
+    private const int GuildSyncChunkSize = 2000;
+
+    private Timer _guildSyncTimer;
+
     /// <summary>内存状态线程（禁止 I/O）。</summary>
     private readonly SingleThreadActor _state = new("center-state");
 
@@ -53,15 +71,27 @@ public sealed class CenterService : IDisposable
         _nextGuildId = next;
     }
 
-    public void Start() => _rpc.Start();
+    public void Start()
+    {
+        _rpc.Start();
+
+        // 公会成员全量同步给 Chat：变化后立刻推一次（版本号变化才推），
+        // 另加一个 10s 的兜底定时器（漏推/重连自愈）。
+        _guildSyncTimer = new Timer(_ =>
+        {
+            if (Volatile.Read(ref _guildVersion) == Interlocked.Read(ref _lastPushedVersion)) return;
+            _ = PushGuildSyncAsync();
+        }, null, 10_000, 10_000);
+    }
 
     public void Dispose()
     {
+        try { _guildSyncTimer?.Dispose(); } catch { }
         _rpc.Dispose();
         _state.Dispose();
     }
 
-    public string Stats => $"stateQ={_state.Depth}";
+    public string Stats => $"stateQ={_state.Depth} guilds={_guilds.Count} ver={Volatile.Read(ref _guildVersion)}";
 
     // =================================================================
     //  注册
@@ -74,11 +104,29 @@ public sealed class CenterService : IDisposable
         _rpc.Register(RpcMethod.GuildLeave, env => GlobalRpc.HandleAsync<ReqGuildLeave>(env, GuildLeaveAsync));
         _rpc.Register(RpcMethod.GuildInfo, env => GlobalRpc.HandleAsync<ReqGuildInfo>(env, GuildInfoAsync));
 
+        // 资料页：查某个玩家所在公会
+        _rpc.Register(RpcMethod.GuildOfPlayer, async env =>
+        {
+            var req = RpcCodec.Deserialize<RpcGuildOfPlayerReq>(env.Payload);
+            var resp = await _state.RunAsync(() => BuildGuildOfPlayer(req.TargetPid)).ConfigureAwait(false);
+            return new RpcEnvelope { Code = 0, Payload = RpcCodec.Serialize(resp) };
+        });
+
+        // Chat 请求重推公会成员全量（Chat 启动时触发一次）
+        _rpc.Register(RpcMethod.GuildSyncAll, HandleGuildSyncAll);
+
         _rpc.Register(RpcMethod.FriendAdd, env => GlobalRpc.HandleAsync<ReqFriendAdd>(env, FriendAddAsync));
         _rpc.Register(RpcMethod.FriendRemove, env => GlobalRpc.HandleAsync<ReqFriendRemove>(env, FriendRemoveAsync));
         _rpc.Register(RpcMethod.FriendList, env => GlobalRpc.HandleAsync<ReqFriendList>(env, FriendListAsync));
 
         _rpc.Register(RpcMethod.RankTop, env => GlobalRpc.HandleAsync<ReqRankTop>(env, RankTopAsync));
+    }
+
+    /// <summary>Chat 请求重推公会成员全量：立刻返回，推送在后台做（不阻塞 Chat 的启动流程）。</summary>
+    private RpcEnvelope HandleGuildSyncAll(RpcEnvelope env)
+    {
+        _ = PushGuildSyncAsync();
+        return new RpcEnvelope { Code = 0 };
     }
 
     /// <summary>
@@ -97,6 +145,16 @@ public sealed class CenterService : IDisposable
 
         return resp;
     }
+
+    /// <summary>
+    /// 公会成员变更后**立刻**把全量重推给 Chat。
+    /// <para>
+    /// 为什么不能只靠定时器：Chat 需要 gid→members 才能做公会频道的定向投递，
+    /// 玩家刚入会就想说话，等 10~60s 才生效体验很差（测试里会直接失败）。
+    /// </para>
+    /// <para>PushGuildSyncAsync 自带"同一时刻只推一份"的保护，这里可以放心 fire-and-forget。</para>
+    /// </summary>
+    private void ScheduleGuildSync() => _ = PushGuildSyncAsync();
 
     // =================================================================
     //  在线状态（好友列表用）
@@ -131,8 +189,9 @@ public sealed class CenterService : IDisposable
     //  公会
     // =================================================================
 
-    private Task<IMessage> GuildCreateAsync(long pid, ReqGuildCreate req)
-        => RunStateAsync(() =>
+    private async Task<IMessage> GuildCreateAsync(long pid, ReqGuildCreate req)
+    {
+        var resp = await RunStateAsync(() =>
         {
             var io = new List<Action>();
 
@@ -155,13 +214,19 @@ public sealed class CenterService : IDisposable
 
             _guilds[g.Id] = g;
             _playerGuild[pid] = g.Id;
+            _guildVersion++;
             io.Add(() => _db.SaveGuild(g.Clone()));
 
             return (new ResGuild { Code = 0, GuildId = g.Id, Name = g.Name, Level = g.Level, LeaderPid = pid }, io);
-        });
+        }).ConfigureAwait(false);
 
-    private Task<IMessage> GuildJoinAsync(long pid, ReqGuildJoin req)
-        => RunStateAsync(() =>
+        if (((ResGuild)resp).Code == 0) ScheduleGuildSync();
+        return resp;
+    }
+
+    private async Task<IMessage> GuildJoinAsync(long pid, ReqGuildJoin req)
+    {
+        var resp = await RunStateAsync(() =>
         {
             var io = new List<Action>();
 
@@ -171,13 +236,19 @@ public sealed class CenterService : IDisposable
             // 简化：直接加入（guild_apply 表存在，申请/审批流程未实现）
             g.Members.Add(new GuildMember { PlayerId = pid, Name = "成员", Position = 0 });
             _playerGuild[pid] = g.Id;
+            _guildVersion++;
             io.Add(() => _db.SaveGuild(g.Clone()));
 
             return (new ResGuild { Code = 0, GuildId = g.Id, Name = g.Name, Level = g.Level }, io);
-        });
+        }).ConfigureAwait(false);
 
-    private Task<IMessage> GuildLeaveAsync(long pid, ReqGuildLeave _)
-        => RunStateAsync(() =>
+        if (((ResGuild)resp).Code == 0) ScheduleGuildSync();
+        return resp;
+    }
+
+    private async Task<IMessage> GuildLeaveAsync(long pid, ReqGuildLeave _)
+    {
+        var resp = await RunStateAsync(() =>
         {
             var io = new List<Action>();
 
@@ -186,6 +257,7 @@ public sealed class CenterService : IDisposable
 
             g.Members.RemoveAll(m => m.PlayerId == pid);
             _playerGuild.Remove(pid);
+            _guildVersion++;
 
             if (g.LeaderPid == pid)
             {
@@ -202,7 +274,11 @@ public sealed class CenterService : IDisposable
 
             io.Add(() => _db.SaveGuild(g.Clone()));
             return (new ResGuild { Code = 0, GuildId = gid }, io);
-        });
+        }).ConfigureAwait(false);
+
+        if (((ResGuild)resp).Code == 0) ScheduleGuildSync();
+        return resp;
+    }
 
     private Task<IMessage> GuildInfoAsync(long pid, ReqGuildInfo req)
         => _state.RunAsync<IMessage>(() =>
@@ -232,9 +308,91 @@ public sealed class CenterService : IDisposable
         });
 
     // =================================================================
-    //  好友
+    //  公会成员同步给 Chat
     // =================================================================
 
+    /// <summary>某个玩家所在公会（资料页用）。</summary>
+    private IMessage BuildGuildOfPlayer(long targetPid)
+    {
+        if (targetPid <= 0) return new RpcGuildOfPlayerResp { Code = ErrorCode.InvalidParam };
+
+        if (!_playerGuild.TryGetValue(targetPid, out long gid) || !_guilds.TryGetValue(gid, out var g))
+            return new RpcGuildOfPlayerResp { Code = ErrorCode.GuildNotFound };
+
+        byte pos = 0;
+        for (int i = 0; i < g.Members.Count; i++)
+        {
+            if (g.Members[i].PlayerId != targetPid) continue;
+            pos = g.Members[i].Position;
+            break;
+        }
+
+        return new RpcGuildOfPlayerResp { Code = 0, GuildId = gid, GuildName = g.Name, Position = pos };
+    }
+
+    /// <summary>
+    /// 把"公会成员全量"分片推给 Chat——Chat 需要 gid→members 才能做公会频道的定向投递。
+    /// <para>
+    /// 为什么推**全量**而不是增量：成员变更是低频事件，全量省掉"漏一条增量就永久错"的风险；
+    /// 分片是因为单次 RPC 的 payload 硬上限 60KB（2000 条 ≈ 28KB）。
+    /// </para>
+    /// </summary>
+    private async Task PushGuildSyncAsync()
+    {
+        if (Interlocked.Exchange(ref _guildSyncPushing, 1) != 0) return;
+
+        try
+        {
+            var (version, pairs) = await _state.RunAsync(() =>
+            {
+                var list = new List<GuildMemberPair>(_playerGuild.Count);
+                foreach (var kv in _playerGuild)
+                    list.Add(new GuildMemberPair { GuildId = kv.Value, PlayerId = kv.Key });
+                return (_guildVersion, list);
+            }).ConfigureAwait(false);
+
+            int chunkCount = Math.Max(1, (pairs.Count + GuildSyncChunkSize - 1) / GuildSyncChunkSize);
+            var client = RpcClient.For("chat");
+
+            for (int i = 0; i < chunkCount; i++)
+            {
+                int start = i * GuildSyncChunkSize;
+                int len = Math.Min(GuildSyncChunkSize, pairs.Count - start);
+
+                var arr = new GuildMemberPair[Math.Max(0, len)];
+                if (len > 0) pairs.CopyTo(start, arr, 0, len);
+
+                var chunk = new RpcGuildSyncChunk
+                {
+                    Version = version,
+                    ChunkIndex = i,
+                    ChunkCount = chunkCount,
+                    Pairs = arr,
+                };
+
+                if (!await client.PostAsync(RpcMethod.ChatGuildSync, chunk).ConfigureAwait(false))
+                {
+                    Log.Warn($"[center] 公会同步推送给 Chat 失败（第 {i + 1}/{chunkCount} 片），下次重试");
+                    return;
+                }
+            }
+
+            Interlocked.Exchange(ref _lastPushedVersion, version);
+            Log.Info($"[center] 公会成员全量已推给 Chat：ver={version} pairs={pairs.Count} chunks={chunkCount}");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[center] 公会同步异常：{ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _guildSyncPushing, 0);
+        }
+    }
+
+    // =================================================================
+    //  好友
+    // =================================================================
     private Task<IMessage> FriendAddAsync(long pid, ReqFriendAdd req)
     {
         if (pid == req.TargetPid)

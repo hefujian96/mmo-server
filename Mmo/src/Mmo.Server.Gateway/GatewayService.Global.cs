@@ -36,8 +36,8 @@ public sealed partial class GatewayService
     private static readonly Dictionary<uint, GlobalRoute> GatewayGlobalMap = new()
     {
         // ---- Chat ----
-        [Msg.ReqChatSend]    = new() { Service = "chat", Method = RpcMethod.ChatSend,    ResponseMsgId = Msg.ResChatSend,    ResponseType = typeof(ResChat) },
-        [Msg.ReqChatHistory] = new() { Service = "chat", Method = RpcMethod.ChatHistory, ResponseMsgId = Msg.ResChatHistory, ResponseType = typeof(ResChat), Idempotent = true },
+        [Msg.ReqChatSend]    = new() { Service = "chat", Method = RpcMethod.ChatSend,    ResponseMsgId = Msg.ResChatSend,    ResponseType = typeof(ResChatSend) },
+        [Msg.ReqChatHistory] = new() { Service = "chat", Method = RpcMethod.ChatHistory, ResponseMsgId = Msg.ResChatHistory, ResponseType = typeof(ResChatHistory), Idempotent = true },
 
         // ---- 好友 ----
         [Msg.ReqFriendAdd]    = new() { Service = "center", Method = RpcMethod.FriendAdd,    ResponseMsgId = Msg.ResFriendAdd,    ResponseType = typeof(ResFriend) },

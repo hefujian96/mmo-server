@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
+using Mmo.Core.Diagnostics;
 using Mmo.Shared.Common;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
@@ -10,121 +12,800 @@ using Mmo.Shared.Rpc;
 namespace Mmo.Server.Global;
 
 /// <summary>
-/// Chat 服务：**频道 + 历史**。
+/// Chat 服务：**频道 + 路由 + 投递**。
 ///
 /// <para>
-/// 线程模型：**单线程 actor**。频道状态（<see cref="_world"/> / <see cref="_byPlayer"/>）
-/// 只在 actor 线程上读写，所以不需要锁，且"世界频道顺序"天然确定。
-/// 这个服务没有任何 I/O，是固定线程模型最纯粹的适用场景。
+/// 线程模型：**单线程 actor**（<c>chat-state</c>）持有全部状态——
+/// 在线路由表、公会成员表、各频道环形历史、消息序号、去重窗口。
+/// 状态只在 actor 上读写，所以不需要锁，"世界频道顺序"天然确定。
 /// </para>
 ///
 /// <para>
-/// 纯内存（消息不落库），进程重启即丢——这是有意的：聊天是"即时消费"数据。
+/// <b>铁律：actor 里不做 I/O。</b>投递（发网关 RPC）、向 Base 刷新资料，全部在
+/// handler / <see cref="ChatEgress"/> 线程上做；actor 只产出"投递计划"。
+/// </para>
+///
+/// <para>
+/// 投递拓扑（10 万在线时方案 A 需要 ~18 核，方案 B 只要 ~2 核）：
+/// <list type="bullet">
+/// <item>世界 / 场景：Chat 只产出 **1 条频道事件**，每台网关各 1 份 → 网关本地 fan-out；</item>
+/// <item>公会 / 私聊：Chat 按 **目标 pid 定向**，交给网关已有的 <c>GatewayPush</c> 批次链路。</item>
+/// </list>
 /// </para>
 /// </summary>
 public sealed class ChatService : IDisposable
 {
-    private const int MaxHistory = 200;
-    private const int MaxContentLength = 200;
-
-    /// <summary>频道状态只在这个线程上读写，因此不需要锁。</summary>
+    private readonly ChatConfig _cfg;
     private readonly SingleThreadActor _state = new("chat-state");
-
-    private readonly List<ChatLineRec> _world = new();
-    private readonly Dictionary<long, List<ChatLineRec>> _byPlayer = new();
-
+    private readonly ChatEgress _egress;
     private readonly RpcServer _rpc;
 
-    public ChatService(int port)
+    // ---------------------------------------------------------------- actor 状态
+
+    private readonly Dictionary<long, ChatRouteEntry> _routes = new();
+    private readonly Dictionary<string, GatewayRef> _gateways = new();
+
+    /// <summary>世界频道历史。</summary>
+    private readonly MessageRing _world;
+
+    /// <summary>场景频道历史：SceneKey → 环形。</summary>
+    private readonly Dictionary<long, ScopeRing> _sceneRings = new();
+
+    /// <summary>公会频道历史：GuildId → 环形。</summary>
+    private readonly Dictionary<long, ScopeRing> _guildRings = new();
+
+    /// <summary>私聊历史：会话对（小 pid, 大 pid）→ 环形。</summary>
+    private readonly Dictionary<(long, long), ScopeRing> _privateRings = new();
+
+    /// <summary>公会成员关系（由 Center 全量同步）：pid → gid。</summary>
+    private readonly Dictionary<long, long> _pidGuild = new();
+
+    /// <summary>gid → 成员 pid 列表。</summary>
+    private readonly Dictionary<long, List<long>> _guildMembers = new();
+
+    /// <summary>本轮公会同步的分片暂存（收到最后一个分片才整表替换）。</summary>
+    private Dictionary<long, List<long>> _guildStaging = new();
+    private long _guildStagingVersion = -1;
+    private int _guildStagingChunks;
+
+    private readonly Dictionary<long, DedupeWindow> _dedupe = new();
+
+    private long _nextMsgId;
+
+    // ---------------------------------------------------------------- 可见统计（volatile）
+
+    private volatile int _routeCount;
+    private volatile int _guildMemberCount;
+    private long _guildVersion;
+    private long _msgsWorld;
+    private long _msgsScene;
+    private long _msgsGuild;
+    private long _msgsPrivate;
+    private long _rejected;
+    private long _dedupeHits;
+    private long _profileRefreshes;
+
+    private readonly Timer _sweepTimer;
+    private readonly Timer _statsTimer;
+
+    private long _lastGuildSyncMs;
+    private long _lastGuildAskMs;
+
+    private const int GuildSyncAskIntervalMs = 300_000;
+    private const int GuildChunkSize = 2000;
+
+    public ChatService(int port, ChatConfig cfg = null)
     {
+        _cfg = cfg ?? new ChatConfig();
+
+        // 序号从"毫秒时间戳 × 1000"起：进程重启后不会回退到旧 id（客户端按 id 排序/分页）。
+        _nextMsgId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000;
+
+        _world = new MessageRing(_cfg.MaxHistoryPerChannel);
+        _egress = new ChatEgress(_cfg.EgressQueue);
+
         _rpc = new RpcServer("chat", port);
         Register();
+
+        _sweepTimer = new Timer(_ => Sweep(), null, 30_000, 30_000);
+        _statsTimer = new Timer(_ => LogStats(), null, 10_000, 10_000);
     }
 
-    public void Start() => _rpc.Start();
+    public void Start()
+    {
+        _rpc.Start();
+
+        // 拉公会成员全量：Chat 需要 gid→members 才能做公会频道的定向投递。
+        // Center 不在线时这里静默失败，Sweep 会每 5 分钟重试一次（自愈）。
+        AskGuildSync();
+    }
 
     public void Dispose()
     {
-        _rpc.Dispose();
-        _state.Dispose();
+        try { _sweepTimer.Dispose(); } catch { }
+        try { _statsTimer.Dispose(); } catch { }
+        try { _rpc.Dispose(); } catch { }
+        try { _egress.Dispose(); } catch { }
+        try { _state.Dispose(); } catch { }
     }
 
-    public string Stats => $"queue={_state.Depth}";
+    public string Stats =>
+        $"online={_routeCount} guildMembers={_guildMemberCount} guildVer={Interlocked.Read(ref _guildVersion)} " +
+        $"world={Interlocked.Read(ref _msgsWorld)} scene={Interlocked.Read(ref _msgsScene)} " +
+        $"guild={Interlocked.Read(ref _msgsGuild)} private={Interlocked.Read(ref _msgsPrivate)} " +
+        $"reject={Interlocked.Read(ref _rejected)} dedupe={Interlocked.Read(ref _dedupeHits)} " +
+        $"profileRefresh={Interlocked.Read(ref _profileRefreshes)} " +
+        $"actorQ={_state.Depth} egress[{_egress.Stats}]";
+
+    // =================================================================
+    //  RPC 注册
+    // =================================================================
 
     private void Register()
     {
         _rpc.Register(RpcMethod.ChatSend, env => GlobalRpc.HandleAsync<ReqChatSend>(env, ChatSendAsync));
         _rpc.Register(RpcMethod.ChatHistory, env => GlobalRpc.HandleAsync<ReqChatHistory>(env, ChatHistoryAsync));
+
+        // 路由登记/续约/离开都是单向调用，处理完直接返回，不回包。
+        _rpc.Register(RpcMethod.ChatRoute, HandleRoute);
+        _rpc.Register(RpcMethod.ChatLeave, HandleLeave);
+
+        // Center → Chat：公会成员全量分片。
+        _rpc.Register(RpcMethod.ChatGuildSync, HandleGuildSync);
     }
 
-    private Task<IMessage> ChatSendAsync(long pid, ReqChatSend req)
+    private RpcEnvelope HandleRoute(RpcEnvelope env)
     {
-        if (string.IsNullOrWhiteSpace(req.Content))
-            return Task.FromResult<IMessage>(new ResChat { Code = ErrorCode.InvalidParam });
+        var req = RpcCodec.Deserialize<RpcChatRouteBatch>(env.Payload);
+        var entries = req?.Entries;
+        if (entries == null || entries.Length == 0) return new RpcEnvelope { Code = 0 };
 
-        if (req.Content.Length > MaxContentLength)
-            req.Content = req.Content.Substring(0, MaxContentLength);
-
-        return _state.RunAsync<IMessage>(() =>
+        // Post（不等待）：路由登记是"写操作 + 无返回"，用 RunAsync 会让网关多等一次调度。
+        // actor 队列是 FIFO，所以"先 route 再 send"的顺序仍然成立。
+        _state.Post(() =>
         {
-            AppendLine(pid, req);
-            return new ResChat { Code = 0 };
+            for (int i = 0; i < entries.Length; i++) ApplyRoute(entries[i]);
         });
+
+        return new RpcEnvelope { Code = 0 };
     }
+
+    private RpcEnvelope HandleLeave(RpcEnvelope env)
+    {
+        var req = RpcCodec.Deserialize<RpcChatLeave>(env.Payload);
+        if (req.PlayerId > 0) _state.Post(() => ApplyLeave(req.PlayerId, req.Host, req.Port));
+        return new RpcEnvelope { Code = 0 };
+    }
+
+    private RpcEnvelope HandleGuildSync(RpcEnvelope env)
+    {
+        var req = RpcCodec.Deserialize<RpcGuildSyncChunk>(env.Payload);
+        // 注意：空数组经 protobuf 序列化会变成 null。全服没有公会时 Center 推的就是
+        // "1 片、0 条"，这里不能因为 Pairs==null 就丢掉——否则 Chat 永远等不到最后一片。
+        if (req != null && req.ChunkCount > 0) _state.Post(() => ApplyGuildChunk(req));
+        return new RpcEnvelope { Code = 0 };
+    }
+
+    // =================================================================
+    //  在线路由（actor 内）
+    // =================================================================
+
+    private void ApplyRoute(RpcChatRoute r)
+    {
+        if (r == null || r.PlayerId <= 0 || string.IsNullOrEmpty(r.Host) || r.Port <= 0) return;
+
+        long now = Environment.TickCount64;
+
+        if (!_routes.TryGetValue(r.PlayerId, out var e))
+        {
+            e = new ChatRouteEntry { PlayerId = r.PlayerId };
+            _routes[r.PlayerId] = e;
+            _routeCount = _routes.Count;
+        }
+
+        if (e.Host != r.Host || e.Port != r.Port)
+        {
+            if (e.Host.Length > 0) ReleaseGateway(e.Host, e.Port);
+            e.Host = r.Host;
+            e.Port = r.Port;
+            AddGateway(e.Host, e.Port);
+        }
+
+        e.SceneKey = r.SceneKey;
+        e.Name = r.Name ?? "";
+        e.Level = r.Level;
+        e.LastSeenMs = now;
+        e.ProfileAtMs = now;      // 网关上报的就是它刚查出来的值
+    }
+
+    private void ApplyLeave(long pid, string host = null, int port = 0)
+    {
+        if (!_routes.TryGetValue(pid, out var e)) return;
+
+        // 顶号场景：旧网关的 Leave 可能晚于新网关的 Route 到达。
+        // 只删"来自同一台网关"的路由，否则会把刚登记的新路由删掉。
+        if (!string.IsNullOrEmpty(host) && port > 0 && (e.Host != host || e.Port != port)) return;
+
+        _routes.Remove(pid);
+        _routeCount = _routes.Count;
+        if (e.Host.Length > 0) ReleaseGateway(e.Host, e.Port);
+        _dedupe.Remove(pid);
+    }
+
+    private void AddGateway(string host, int port)
+    {
+        string key = host + ":" + port;
+        if (!_gateways.TryGetValue(key, out var g))
+        {
+            g = new GatewayRef { Host = host, Port = port };
+            _gateways[key] = g;
+        }
+        g.Count++;
+    }
+
+    private void ReleaseGateway(string host, int port)
+    {
+        string key = host + ":" + port;
+        if (!_gateways.TryGetValue(key, out var g)) return;
+
+        g.Count--;
+        if (g.Count <= 0) _gateways.Remove(key);
+    }
+
+    private ChatEndpoint[] SnapshotGateways()
+    {
+        var list = new ChatEndpoint[_gateways.Count];
+        int i = 0;
+        foreach (var g in _gateways.Values) list[i++] = new ChatEndpoint(g.Host, g.Port);
+        return list;
+    }
+
+    private bool TryEndpoint(string host, int port, out ChatEndpoint ep)
+    {
+        ep = new ChatEndpoint(host, port);
+        return !string.IsNullOrEmpty(host) && port > 0;
+    }
+
+    // =================================================================
+    //  发送
+    // =================================================================
+
+    private async Task<IMessage> ChatSendAsync(long pid, ReqChatSend req)
+    {
+        if (pid <= 0) return Ack(ErrorCode.NotAuthed, req.ClientMsgId, 0, "未鉴权");
+        if (req == null) return Ack(ErrorCode.InvalidParam, 0, 0, "空请求");
+
+        if (string.IsNullOrWhiteSpace(req.Content))
+            return Ack(ErrorCode.InvalidParam, req.ClientMsgId, 0, "内容为空");
+
+        string content = req.Content.Trim();
+        if (content.Length > _cfg.MaxContentLength) content = content.Substring(0, _cfg.MaxContentLength);
+
+        if (req.Channel > ChatChannel.Private)
+            return Ack(ErrorCode.InvalidParam, req.ClientMsgId, 0, "未知频道");
+
+        var plan = await _state.RunAsync(() => PlanSend(pid, req.Channel, req.TargetPid, content, req.ClientMsgId))
+                               .ConfigureAwait(false);
+
+        if (plan.Delivery != null) _egress.Post(plan.Delivery);
+
+        // 名字/等级过期：异步刷新，**本次消息仍用旧值**（聊天不能等 Base）。
+        if (plan.RefreshPid > 0) _ = RefreshProfileAsync(plan.RefreshPid);
+
+        return plan.Resp;
+    }
+
+    private struct SendPlan
+    {
+        public IMessage Resp;
+        public ChatDelivery Delivery;
+        public long RefreshPid;
+    }
+
+    /// <summary>只在 actor 线程执行：校验 → 写历史 → 生成投递计划。</summary>
+    private SendPlan PlanSend(long pid, byte channel, long targetPid, string content, long clientMsgId)
+    {
+        if (!_routes.TryGetValue(pid, out var me))
+        {
+            Interlocked.Increment(ref _rejected);
+            return new SendPlan { Resp = Ack(ErrorCode.InvalidState, clientMsgId, 0, "不在线") };
+        }
+
+        // 客户端重发（网络抖动）→ 直接回上次的序号，不重复写历史/投递。
+        var window = GetDedupe(pid);
+        if (clientMsgId != 0 && window.TryGet(clientMsgId, out long existed))
+        {
+            Interlocked.Increment(ref _dedupeHits);
+            return new SendPlan { Resp = Ack(ErrorCode.Ok, clientMsgId, existed, "") };
+        }
+
+        long gid = 0;
+        long sceneKey = 0;
+        ChatMsgBody msg;
+
+        switch (channel)
+        {
+            case ChatChannel.World:
+                break;
+
+            case ChatChannel.Scene:
+                if (me.SceneKey == 0)
+                {
+                    Interlocked.Increment(ref _rejected);
+                    return new SendPlan { Resp = Ack(ErrorCode.ChatNotInScene, clientMsgId, 0, "不在场景") };
+                }
+                sceneKey = me.SceneKey;
+                break;
+
+            case ChatChannel.Guild:
+                if (!_pidGuild.TryGetValue(pid, out gid) || gid == 0)
+                {
+                    Interlocked.Increment(ref _rejected);
+                    return new SendPlan { Resp = Ack(ErrorCode.ChatNoGuild, clientMsgId, 0, "没有公会") };
+                }
+                break;
+
+            case ChatChannel.Private:
+                if (targetPid <= 0 || targetPid == pid)
+                {
+                    Interlocked.Increment(ref _rejected);
+                    return new SendPlan { Resp = Ack(ErrorCode.InvalidParam, clientMsgId, 0, "目标无效") };
+                }
+                if (!_routes.ContainsKey(targetPid))
+                {
+                    Interlocked.Increment(ref _rejected);
+                    return new SendPlan { Resp = Ack(ErrorCode.ChatTargetOffline, clientMsgId, 0, "对方不在线") };
+                }
+                break;
+        }
+
+        long nowMs = Environment.TickCount64;
+
+        msg = new ChatMsgBody
+        {
+            ServerMsgId = _nextMsgId++,
+            Channel = channel,
+            From = new PlayerBrief
+            {
+                PlayerId = pid,
+                Name = me.Name,
+                Level = me.Level,
+            },
+            Content = content,
+            CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            SceneKey = sceneKey,
+            GuildId = gid,
+            TargetPid = channel == ChatChannel.Private ? targetPid : 0,
+        };
+
+        // ---- 写历史 ----
+        switch (channel)
+        {
+            case ChatChannel.World:
+                _world.Add(msg);
+                _msgsWorld++;
+                break;
+            case ChatChannel.Scene:
+                GetSceneRing(sceneKey, nowMs).Add(msg);
+                _msgsScene++;
+                break;
+            case ChatChannel.Guild:
+                GetGuildRing(gid, nowMs).Add(msg);
+                _msgsGuild++;
+                break;
+            case ChatChannel.Private:
+                GetPrivateRing(pid, targetPid, nowMs).Add(msg);
+                _msgsPrivate++;
+                break;
+        }
+
+        window.Add(clientMsgId, msg.ServerMsgId);
+
+        // ---- 生成投递计划 ----
+        var delivery = new ChatDelivery { Msg = msg };
+
+        if (channel == ChatChannel.World || channel == ChatChannel.Scene)
+        {
+            delivery.Broadcast = SnapshotGateways();
+        }
+        else if (channel == ChatChannel.Guild)
+        {
+            delivery.Targets = BuildGuildTargets(gid, pid);
+        }
+        else
+        {
+            delivery.Targets = BuildPrivateTargets(pid, targetPid);
+        }
+
+        // 资料过期就带出去，让 handler 异步刷新
+        long refreshPid = 0;
+        if (!me.RefreshPending && nowMs - me.ProfileAtMs > _cfg.ProfileRefreshMs)
+        {
+            me.RefreshPending = true;
+            refreshPid = pid;
+        }
+
+        return new SendPlan
+        {
+            Resp = Ack(ErrorCode.Ok, clientMsgId, msg.ServerMsgId, ""),
+            Delivery = delivery,
+            RefreshPid = refreshPid,
+        };
+    }
+
+    /// <summary>公会频道：成员里**在线**的那些，按网关分组。</summary>
+    private List<(ChatEndpoint, List<long>)> BuildGuildTargets(long gid, long self)
+    {
+        if (!_guildMembers.TryGetValue(gid, out var members) || members.Count == 0) return null;
+
+        var buckets = new Dictionary<string, (ChatEndpoint ep, List<long> pids)>();
+
+        for (int i = 0; i < members.Count; i++)
+        {
+            long mpid = members[i];
+            if (!_routes.TryGetValue(mpid, out var r)) continue;      // 离线：不投递
+            if (!TryEndpoint(r.Host, r.Port, out var ep)) continue;
+
+            string key = ep.Key;
+            if (!buckets.TryGetValue(key, out var b))
+            {
+                b = (ep, new List<long>());
+                buckets[key] = b;
+            }
+            b.pids.Add(mpid);
+        }
+
+        if (buckets.Count == 0) return null;
+
+        var list = new List<(ChatEndpoint, List<long>)>(buckets.Count);
+        foreach (var b in buckets.Values) list.Add((b.ep, b.pids));
+        return list;
+    }
+
+    /// <summary>私聊：目标 + 自己（自己的其它端也要看到这条）。</summary>
+    private List<(ChatEndpoint, List<long>)> BuildPrivateTargets(long self, long target)
+    {
+        var buckets = new Dictionary<string, (ChatEndpoint ep, List<long> pids)>();
+
+        AddTarget(buckets, target);
+        AddTarget(buckets, self);
+
+        if (buckets.Count == 0) return null;
+
+        var list = new List<(ChatEndpoint, List<long>)>(buckets.Count);
+        foreach (var b in buckets.Values) list.Add((b.ep, b.pids));
+        return list;
+    }
+
+    private void AddTarget(Dictionary<string, (ChatEndpoint ep, List<long> pids)> buckets, long pid)
+    {
+        if (!_routes.TryGetValue(pid, out var r)) return;
+        if (!TryEndpoint(r.Host, r.Port, out var ep)) return;
+
+        string key = ep.Key;
+        if (!buckets.TryGetValue(key, out var b))
+        {
+            b = (ep, new List<long>());
+            buckets[key] = b;
+        }
+        b.pids.Add(pid);
+    }
+
+    private DedupeWindow GetDedupe(long pid)
+    {
+        if (!_dedupe.TryGetValue(pid, out var w))
+        {
+            w = new DedupeWindow(_cfg.ClientMsgWindow);
+            _dedupe[pid] = w;
+        }
+        return w;
+    }
+
+    private static IMessage Ack(int code, long clientMsgId, long serverMsgId, string message)
+        => new ResChatSend { Code = code, ClientMsgId = clientMsgId, ServerMsgId = serverMsgId, Message = message ?? "" };
+
+    // =================================================================
+    //  历史
+    // =================================================================
 
     private Task<IMessage> ChatHistoryAsync(long pid, ReqChatHistory req)
         => _state.RunAsync<IMessage>(() => BuildHistory(pid, req));
 
     /// <summary>只在 actor 线程执行。</summary>
-    private void AppendLine(long pid, ReqChatSend req)
-    {
-        var line = new ChatLineRec
-        {
-            FromPid = pid,
-            FromName = $"玩家{pid}",
-            Channel = req.Channel,
-            Content = req.Content,
-            CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-        };
-
-        if (req.Channel == 0)
-        {
-            _world.Add(line);
-            if (_world.Count > MaxHistory) _world.RemoveAt(0);
-        }
-        else
-        {
-            if (!_byPlayer.TryGetValue(pid, out var list))
-            {
-                list = new List<ChatLineRec>();
-                _byPlayer[pid] = list;
-            }
-
-            list.Add(line);
-            if (list.Count > MaxHistory) list.RemoveAt(0);
-        }
-    }
-
-    /// <summary>只在 actor 线程执行。</summary>
     private IMessage BuildHistory(long pid, ReqChatHistory req)
     {
         int count = req.Count <= 0 ? 20 : Math.Min(req.Count, 100);
+        long nowMs = Environment.TickCount64;
 
-        var src = req.Channel == 0
-            ? _world
-            : (_byPlayer.TryGetValue(pid, out var l) ? l : new List<ChatLineRec>());
+        MessageRing ring = req.Channel switch
+        {
+            ChatChannel.World => _world,
+            ChatChannel.Scene => PeekSceneRing(ResolveSceneScope(pid, req.ScopeId), nowMs),
+            ChatChannel.Guild => PeekGuildRing(ResolveGuildScope(pid, req.ScopeId), nowMs),
+            ChatChannel.Private => PeekPrivateRing(pid, req.ScopeId, nowMs),
+            _ => null,
+        };
 
-        var lines = src.Skip(Math.Max(0, src.Count - count))
-            .Select(x => new ChatLine
+        if (ring == null)
+            return new ResChatHistory { Code = 0, Lines = Array.Empty<ChatMsgBody>(), NextBeforeMsgId = 0 };
+
+        var lines = ring.Snapshot(count, req.BeforeMsgId);
+        long next = ring.NextCursor(lines.Length, req.BeforeMsgId);
+
+        return new ResChatHistory { Code = 0, Lines = lines, NextBeforeMsgId = next };
+    }
+
+    private long ResolveSceneScope(long pid, long scopeId)
+    {
+        if (scopeId != 0) return scopeId;
+        return _routes.TryGetValue(pid, out var r) ? r.SceneKey : 0;
+    }
+
+    private long ResolveGuildScope(long pid, long scopeId)
+    {
+        if (scopeId != 0) return scopeId;
+        return _pidGuild.TryGetValue(pid, out long gid) ? gid : 0;
+    }
+
+    private MessageRing PeekSceneRing(long sceneKey, long nowMs)
+    {
+        if (sceneKey == 0 || !_sceneRings.TryGetValue(sceneKey, out var s)) return null;
+        s.LastUsedMs = nowMs;
+        return s.Ring;
+    }
+
+    private MessageRing GetSceneRing(long sceneKey, long nowMs)
+    {
+        if (!_sceneRings.TryGetValue(sceneKey, out var s))
+        {
+            Evict(_sceneRings, _cfg.MaxSceneScopes, x => x.LastUsedMs);
+            s = new ScopeRing(_cfg.MaxHistoryPerChannel, nowMs);
+            _sceneRings[sceneKey] = s;
+        }
+
+        s.LastUsedMs = nowMs;
+        return s.Ring;
+    }
+
+    private MessageRing PeekGuildRing(long gid, long nowMs)
+    {
+        if (gid == 0 || !_guildRings.TryGetValue(gid, out var s)) return null;
+        s.LastUsedMs = nowMs;
+        return s.Ring;
+    }
+
+    private MessageRing GetGuildRing(long gid, long nowMs)
+    {
+        if (!_guildRings.TryGetValue(gid, out var s))
+        {
+            Evict(_guildRings, _cfg.MaxGuildScopes, x => x.LastUsedMs);
+            s = new ScopeRing(_cfg.MaxHistoryPerChannel, nowMs);
+            _guildRings[gid] = s;
+        }
+
+        s.LastUsedMs = nowMs;
+        return s.Ring;
+    }
+
+    private static (long, long) PairKey(long a, long b) => a < b ? (a, b) : (b, a);
+
+    private MessageRing PeekPrivateRing(long self, long peer, long nowMs)
+    {
+        if (peer <= 0) return null;
+        var key = PairKey(self, peer);
+        if (!_privateRings.TryGetValue(key, out var s)) return null;
+        s.LastUsedMs = nowMs;
+        return s.Ring;
+    }
+
+    private MessageRing GetPrivateRing(long self, long peer, long nowMs)
+    {
+        var key = PairKey(self, peer);
+        if (!_privateRings.TryGetValue(key, out var s))
+        {
+            Evict(_privateRings, _cfg.MaxPrivateScopes, x => x.LastUsedMs);
+            s = new ScopeRing(_cfg.MaxHistoryPerChannel, nowMs);
+            _privateRings[key] = s;
+        }
+
+        s.LastUsedMs = nowMs;
+        return s.Ring;
+    }
+
+    /// <summary>scope 数量超上限时淘汰最久未使用的一个。</summary>
+    private static void Evict<TKey, TVal>(Dictionary<TKey, TVal> map, int cap, Func<TVal, long> ageOf)
+    {
+        if (map.Count < cap) return;
+
+        TKey victim = default!;
+        long oldest = long.MaxValue;
+        bool found = false;
+
+        foreach (var kv in map)
+        {
+            long age = ageOf(kv.Value);
+            if (age >= oldest) continue;
+            oldest = age;
+            victim = kv.Key;
+            found = true;
+        }
+
+        if (found) map.Remove(victim);
+    }
+
+    // =================================================================
+    //  公会成员同步（Center → Chat）
+    // =================================================================
+
+    private void ApplyGuildChunk(RpcGuildSyncChunk chunk)
+    {
+        // 版本变了：丢弃上一轮没拼完的分片，重新开始。
+        if (chunk.Version != _guildStagingVersion)
+        {
+            _guildStaging = new Dictionary<long, List<long>>();
+            _guildStagingVersion = chunk.Version;
+            _guildStagingChunks = 0;
+        }
+
+        var pairs = chunk.Pairs;
+        for (int i = 0; i < (pairs?.Length ?? 0); i++)
+        {
+            var p = pairs[i];
+            if (p == null || p.GuildId <= 0 || p.PlayerId <= 0) continue;
+
+            if (!_guildStaging.TryGetValue(p.GuildId, out var list))
             {
-                FromPid = x.FromPid,
-                FromName = x.FromName,
-                Channel = x.Channel,
-                Content = x.Content,
-                CreatedAt = x.CreatedAt,
-            })
-            .ToArray();
+                list = new List<long>();
+                _guildStaging[p.GuildId] = list;
+            }
+            list.Add(p.PlayerId);
+        }
 
-        return new ResChat { Code = 0, Lines = lines };
+        _guildStagingChunks++;
+
+        // 最后一个分片到了才整表替换：避免"同步到一半"时公会频道丢人/多人。
+        if (_guildStagingChunks < chunk.ChunkCount) return;
+
+        _guildMembers.Clear();
+        _pidGuild.Clear();
+
+        int total = 0;
+        foreach (var kv in _guildStaging)
+        {
+            _guildMembers[kv.Key] = kv.Value;
+            total += kv.Value.Count;
+            for (int i = 0; i < kv.Value.Count; i++) _pidGuild[kv.Value[i]] = kv.Key;
+        }
+
+        _guildStaging = new Dictionary<long, List<long>>();
+        Interlocked.Exchange(ref _guildVersion, chunk.Version);
+        _guildMemberCount = total;
+        _lastGuildSyncMs = Environment.TickCount64;
+
+        Log.Info($"[chat] 公会成员同步完成 ver={chunk.Version} guilds={_guildMembers.Count} members={total}");
+    }
+
+    /// <summary>让 Center 重推一次公会全量（启动时 / 长时间没同步时）。</summary>
+    private void AskGuildSync()
+    {
+        long now = Environment.TickCount64;
+        if (now - _lastGuildAskMs < 10_000) return;
+        _lastGuildAskMs = now;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var ok = await RpcClient.For("center")
+                    .PostAsync(RpcMethod.GuildSyncAll, new RpcGuildSyncNow()).ConfigureAwait(false);
+                if (!ok) Log.Warn("[chat] 请求公会同步失败（Center 未就绪？）");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[chat] 请求公会同步异常：{ex.Message}");
+            }
+        });
+    }
+
+    // =================================================================
+    //  资料刷新（等级会变，名字/等级快照需要保鲜）
+    // =================================================================
+
+    /// <summary>向 Base 取一次玩家基础资料，回来后在 actor 上更新（不阻塞发送）。</summary>
+    private async Task RefreshProfileAsync(long pid)
+    {
+        try
+        {
+            var resp = await RpcClient.For("base")
+                .CallAsync(RpcMethod.PlayerProfile, new RpcProfileReq { TargetPid = pid }, 2000)
+                .ConfigureAwait(false);
+
+            if (resp.Code != 0) return;
+
+            var profile = RpcCodec.Deserialize<RpcProfileResp>(resp.Payload);
+            if (profile == null || profile.Code != 0) return;
+
+            Interlocked.Increment(ref _profileRefreshes);
+            _state.Post(() => ApplyProfile(pid, profile));
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"[chat] 刷新资料失败 pid={pid}: {ex.Message}");
+        }
+        finally
+        {
+            _state.Post(() =>
+            {
+                if (_routes.TryGetValue(pid, out var e)) e.RefreshPending = false;
+            });
+        }
+    }
+
+    private void ApplyProfile(long pid, RpcProfileResp profile)
+    {
+        if (!_routes.TryGetValue(pid, out var e)) return;
+        e.Name = profile.Name ?? "";
+        e.Level = profile.Level;
+        e.ProfileAtMs = Environment.TickCount64;
+    }
+
+    // =================================================================
+    //  定时任务
+    // =================================================================
+
+    private void Sweep()
+    {
+        _state.Post(() =>
+        {
+            long now = Environment.TickCount64;
+
+            // 1) 路由 TTL：网关崩了没来得及 Leave 的兜底
+            List<long> dead = null;
+            foreach (var kv in _routes)
+            {
+                if (now - kv.Value.LastSeenMs <= _cfg.RouteTtlMs) continue;
+                (dead ??= new List<long>()).Add(kv.Key);
+            }
+
+            if (dead != null)
+            {
+                for (int i = 0; i < dead.Count; i++) ApplyLeave(dead[i]);
+                Log.Warn($"[chat] 路由 TTL 清理 {dead.Count} 个（网关未上报离开）");
+            }
+
+            // 2) 去重窗口：只为在线玩家保留
+            if (_dedupe.Count > _routes.Count)
+            {
+                List<long> gone = null;
+                foreach (var pid in _dedupe.Keys)
+                    if (!_routes.ContainsKey(pid)) (gone ??= new List<long>()).Add(pid);
+
+                if (gone != null)
+                    for (int i = 0; i < gone.Count; i++) _dedupe.Remove(gone[i]);
+            }
+        });
+
+        // 3) 公会成员长时间没同步成功 → 再要一次
+        long nowMs = Environment.TickCount64;
+        if (nowMs - _lastGuildSyncMs > GuildSyncAskIntervalMs) AskGuildSync();
+    }
+
+    private void LogStats()
+    {
+        // 统计要读 actor 状态（历史条数/scope 数），所以投回 actor 执行——
+        // 从定时器线程直接读 Dictionary.Count 是数据竞争。
+        _state.Post(() =>
+        {
+            try
+            {
+                Log.Info($"[chat] {Stats} " +
+                         $"hist[world={_world.Count} scenes={_sceneRings.Count} " +
+                         $"guilds={_guildRings.Count} private={_privateRings.Count}]");
+            }
+            catch (Exception ex)
+            {
+                Log.Debug($"[chat] stats 失败：{ex.Message}");
+            }
+        });
     }
 }

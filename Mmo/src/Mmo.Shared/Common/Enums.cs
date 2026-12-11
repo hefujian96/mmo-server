@@ -48,6 +48,14 @@ public static class ErrorCode
     public const int NotEnoughCoin = 6004;
     public const int AuctionSold = 6005;
     public const int MailAlreadyClaimed = 6006;
+
+    // ---- 聊天 ----
+    public const int ChatMuted = 7001;
+    public const int ChatTargetOffline = 7002;
+    public const int ChatNoGuild = 7003;
+    public const int ChatNotInScene = 7004;
+    public const int ChatTooFast = 7005;
+    public const int ChatBlocked = 7006;
 }
 
 

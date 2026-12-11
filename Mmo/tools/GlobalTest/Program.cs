@@ -49,9 +49,9 @@ internal static class Program
 
         Console.WriteLine($"[*] A pid={a.PlayerId}  B pid={b.PlayerId}\n");
 
-        await TestGuild(a, b);
+        long gid = await TestGuild(a, b);
         await TestFriend(a, b);
-        await TestChat(a, b);
+        await TestChat(a, b, gid);
         await TestRank(a);
         await TestMail(a, b);
         await TestAuction(a, b);
@@ -77,7 +77,7 @@ internal static class Program
 
     // ---------------------------------------------------------------- 公会
 
-    private static async Task TestGuild(TestClient a, TestClient b)
+    private static async Task<long> TestGuild(TestClient a, TestClient b)
     {
         Console.WriteLine("【公会】");
 
@@ -105,6 +105,7 @@ internal static class Program
         Check("退出后剩 1 人", info3?.Members?.Length == 1, $"members={info3?.Members?.Length}");
 
         Console.WriteLine();
+        return gid;
     }
 
     // ---------------------------------------------------------------- 好友
@@ -135,22 +136,131 @@ internal static class Program
 
     // ---------------------------------------------------------------- 聊天
 
-    private static async Task TestChat(TestClient a, TestClient b)
+    private static async Task TestChat(TestClient a, TestClient b, long guildId)
     {
         Console.WriteLine("【聊天】");
 
+        a.DrainChat();
+        b.DrainChat();
+
+        // ---------------- 世界频道 ----------------
         string text = "hello-" + Guid.NewGuid().ToString("N").Substring(0, 6);
 
-        var send = await a.CallAsync<ResChat>(Msg.ReqChatSend, new ReqChatSend { Channel = 0, Content = text });
-        Check("A 发世界消息", send != null && send.Code == 0, $"code={send?.Code}");
+        var send = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+            new ReqChatSend { Channel = ChatChannel.World, Content = text, ClientMsgId = 1001 });
 
-        var hist = await b.CallAsync<ResChat>(Msg.ReqChatHistory, new ReqChatHistory { Channel = 0, Count = 20 });
-        Check("跨客户端可见：B 能看到这条消息",
-              hist?.Lines != null && hist.Lines.Any(l => l.Content == text),
-              $"lines={hist?.Lines?.Length}");
+        Check("A 发世界消息（回执）", send != null && send.Code == 0, $"code={send?.Code} {send?.Message}");
+        Check("回执带回 ServerMsgId", send?.ServerMsgId > 0, $"msgId={send?.ServerMsgId}");
 
-        var empty = await a.CallAsync<ResChat>(Msg.ReqChatSend, new ReqChatSend { Channel = 0, Content = "  " });
+        var gotB = await b.WaitChatAsync(m => m.Channel == ChatChannel.World && m.Content == text);
+        Check("世界频道实时投递：B 收到", gotB != null, "2s 内未收到推送");
+        Check("推送带发送者快照（pid/名字/等级）",
+              gotB != null && gotB.From != null && gotB.From.PlayerId == a.PlayerId
+              && !string.IsNullOrEmpty(gotB.From.Name) && gotB.From.Level >= 1,
+              $"from={gotB?.From?.PlayerId}/{gotB?.From?.Name}/{gotB?.From?.Level}");
+        Check("ServerMsgId 与回执一致", gotB != null && gotB.ServerMsgId == send?.ServerMsgId,
+              $"push={gotB?.ServerMsgId} ack={send?.ServerMsgId}");
+
+        var gotSelf = await a.WaitChatAsync(m => m.Channel == ChatChannel.World && m.Content == text);
+        Check("发送者自己也收到广播", gotSelf != null, "自己的世界消息没回环");
+
+        // ---------------- 历史 ----------------
+        var hist = await b.CallAsync<ResChatHistory>(Msg.ReqChatHistory,
+            new ReqChatHistory { Channel = ChatChannel.World, Count = 20 });
+        Check("世界历史可查", hist != null && hist.Code == 0
+              && hist.Lines != null && hist.Lines.Any(l => l.Content == text),
+              $"lines={hist?.Lines?.Length} code={hist?.Code}");
+
+        // ---------------- 校验 ----------------
+        var empty = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+            new ReqChatSend { Channel = ChatChannel.World, Content = "  ", ClientMsgId = 1002 });
         Check("空消息被拒", empty != null && empty.Code != 0, $"code={empty?.Code}");
+
+        // ---------------- 幂等去重 ----------------
+        b.DrainChat();
+        var dup1 = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+            new ReqChatSend { Channel = ChatChannel.World, Content = text + "-dup", ClientMsgId = 1003 });
+        var firstCopy = await b.WaitChatAsync(m => m.Content == text + "-dup");
+        var dup2 = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+            new ReqChatSend { Channel = ChatChannel.World, Content = text + "-dup", ClientMsgId = 1003 });
+        var secondCopy = await b.WaitChatAsync(m => m.Content == text + "-dup", 400);
+
+        Check("同一 ClientMsgId 重发：回执同一个 ServerMsgId",
+              dup1?.ServerMsgId > 0 && dup1?.ServerMsgId == dup2?.ServerMsgId,
+              $"first={dup1?.ServerMsgId} second={dup2?.ServerMsgId}");
+        Check("同一 ClientMsgId 重发：只投递一次", firstCopy != null && secondCopy == null,
+              $"first={(firstCopy != null)} second={(secondCopy != null)}");
+
+        // ---------------- 私聊 ----------------
+        b.DrainChat();
+        var priv = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+            new ReqChatSend { Channel = ChatChannel.Private, TargetPid = b.PlayerId, Content = "私聊-" + text, ClientMsgId = 1004 });
+
+        Check("A 发私聊（回执）", priv != null && priv.Code == 0, $"code={priv?.Code} {priv?.Message}");
+
+        var gotPriv = await b.WaitChatAsync(m => m.Channel == ChatChannel.Private && m.Content == "私聊-" + text);
+        Check("私聊定向投递：B 收到", gotPriv != null, "2s 内未收到私聊");
+        Check("私聊带 TargetPid", gotPriv != null && gotPriv.TargetPid == b.PlayerId,
+              $"target={gotPriv?.TargetPid} expect={b.PlayerId}");
+
+        var offline = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+            new ReqChatSend { Channel = ChatChannel.Private, TargetPid = 99999999, Content = "x", ClientMsgId = 1005 });
+        Check("私聊离线的目标被拒", offline != null && offline.Code == ErrorCode.ChatTargetOffline,
+              $"code={offline?.Code}");
+
+        // 私聊历史（按对方 pid 当 scope）
+        var privHist = await b.CallAsync<ResChatHistory>(Msg.ReqChatHistory,
+            new ReqChatHistory { Channel = ChatChannel.Private, ScopeId = a.PlayerId, Count = 20 });
+        Check("私聊历史可查", privHist?.Lines != null
+              && privHist.Lines.Any(l => l.Content == "私聊-" + text),
+              $"lines={privHist?.Lines?.Length} code={privHist?.Code}");
+
+        // ---------------- 公会频道 ----------------
+        // TestGuild 的最后一步让 B 退出了公会；这里要验"同会成员互相可见"，先让 B 重新入会。
+        var rejoin = await b.CallAsync<ResGuild>(Msg.ReqGuildJoin, new ReqGuildJoin { GuildId = guildId });
+        Check("B 重新入会（公会频道前置）", rejoin != null && rejoin.Code == 0, $"code={rejoin?.Code}");
+
+        // Center → Chat 的公会成员同步是"事件驱动 + 版本兜底"，给同步留一点时间（真实客户端不会毫秒级抢发）。
+        await Task.Delay(300);
+
+        b.DrainChat();
+        var guild = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+            new ReqChatSend { Channel = ChatChannel.Guild, Content = "公会-" + text, ClientMsgId = 1006 });
+
+        Check("A 发公会消息（回执）", guild != null && guild.Code == 0, $"code={guild?.Code} {guild?.Message}");
+
+        var gotGuild = await b.WaitChatAsync(m => m.Channel == ChatChannel.Guild && m.Content == "公会-" + text);
+        Check("公会频道定向投递：同会成员 B 收到", gotGuild != null, "2s 内未收到公会消息");
+        Check("公会消息带 GuildId", gotGuild != null && gotGuild.GuildId == guildId,
+              $"gid={gotGuild?.GuildId} expect={guildId}");
+
+        // ---------------- 场景频道 ----------------
+        b.DrainChat();
+        var scene = await a.CallAsync<ResChatSend>(Msg.ReqChatSend,
+            new ReqChatSend { Channel = ChatChannel.Scene, Content = "场景-" + text, ClientMsgId = 1007 });
+
+        Check("A 发场景消息（回执）", scene != null && scene.Code == 0, $"code={scene?.Code} {scene?.Message}");
+
+        var gotScene = await b.WaitChatAsync(m => m.Channel == ChatChannel.Scene && m.Content == "场景-" + text);
+        Check("场景频道投递：同线 B 收到", gotScene != null, "2s 内未收到场景消息");
+
+        var sceneHist = await b.CallAsync<ResChatHistory>(Msg.ReqChatHistory,
+            new ReqChatHistory { Channel = ChatChannel.Scene, Count = 20 });
+        Check("场景历史按 SceneKey 隔离", sceneHist?.Lines != null
+              && sceneHist.Lines.Any(l => l.Content == "场景-" + text),
+              $"lines={sceneHist?.Lines?.Length}");
+
+        // ---------------- 资料页 ----------------
+        var profile = await b.CallAsync<ResPlayerProfile>(Msg.ReqPlayerProfile,
+            new ReqPlayerProfile { TargetPid = a.PlayerId });
+
+        Check("点名字看资料：查得到", profile != null && profile.Code == 0, $"code={profile?.Code} {profile?.Message}");
+        Check("资料里的名字与聊天快照一致",
+              profile != null && gotB != null && profile.Name == gotB.From.Name,
+              $"profile={profile?.Name} chat={gotB?.From?.Name}");
+        Check("资料带等级/职业/公会",
+              profile != null && profile.Level >= 1 && profile.GuildId > 0,
+              $"level={profile?.Level} job={profile?.Job} gid={profile?.GuildId}");
 
         Console.WriteLine();
     }
@@ -331,6 +441,7 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqFriendList] = Msg.ResFriendList,
         [Msg.ReqChatSend] = Msg.ResChatSend,
         [Msg.ReqChatHistory] = Msg.ResChatHistory,
+        [Msg.ReqPlayerProfile] = Msg.ResPlayerProfile,
         [Msg.ReqRankTop] = Msg.ResRankTop,
         [Msg.ReqMailList] = Msg.ResMailList,
         [Msg.ReqMailSend] = Msg.ResMailSend,
@@ -343,6 +454,34 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqDebugGrantItem] = Msg.ResDebugGrantItem,
     };
     private readonly ConcurrentDictionary<long, (byte kind, float x, float z)> _things = new();
+
+    /// <summary>收到的聊天推送（ResChatMessage）。</summary>
+    private readonly ConcurrentQueue<ChatMsgBody> _chat = new();
+
+    /// <summary>丢弃已收到的聊天推送（每个用例开始前清一次）。</summary>
+    public void DrainChat()
+    {
+        while (_chat.TryDequeue(out _)) { }
+    }
+
+    /// <summary>等一条满足条件的聊天推送；超时返回 null。</summary>
+    public async Task<ChatMsgBody> WaitChatAsync(Func<ChatMsgBody, bool> match, int timeoutMs = 2000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+
+        while (DateTime.UtcNow < deadline)
+        {
+            if (_chat.TryDequeue(out var msg))
+            {
+                if (match(msg)) return msg;
+                continue;
+            }
+
+            await Task.Delay(20);
+        }
+
+        return null;
+    }
 
     private long _worldId;
     private float _x, _z;
@@ -509,6 +648,10 @@ internal sealed class TestClient : IDisposable
 
             case ResDeath m:
                 _things.TryRemove(m.WorldId, out _);
+                break;
+
+            case ResChatMessage m when m.Msg != null:
+                _chat.Enqueue(m.Msg);
                 break;
         }
     }

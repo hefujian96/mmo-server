@@ -128,8 +128,14 @@ public sealed class BaseService : IBaseService
         };
     }
 
-    public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId)
-    {
+    /// <summary>
+    /// 取玩家基础资料（**离线可查**：缓存 → MySQL）。
+    /// <para>两个调用方：① 资料页（点名字看资料）；② 聊天刷新"名字/等级快照"。</para>
+    /// </summary>
+    public async Task<PlayerRecord> GetProfileAsync(long playerId)
+        => await LoadPlayerAsync(playerId).ConfigureAwait(false);
+
+    public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId)    {
         var p = await LoadPlayerAsync(playerId).ConfigureAwait(false);
         if (p == null) return null;
 

@@ -44,6 +44,12 @@ public sealed class SceneRouter
         _pushPort = pushPort;
     }
 
+    /// <summary>本机的推送地址（聊天/场景共用这一条回推通道）。</summary>
+    public string PushHost => _pushHost;
+
+    /// <summary>本机的推送端口（即网关 RPC 端口，Chat 事件和场景推送都发这里）。</summary>
+    public int PushPort => _pushPort;
+
     /// <summary>拿到（或创建）指向某个场景进程的客户端。</summary>
     public SceneRpcClient For(string host, int port)
         => _clients.GetOrAdd(host + ":" + port,

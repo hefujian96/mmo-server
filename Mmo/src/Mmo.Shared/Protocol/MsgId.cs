@@ -52,6 +52,8 @@ public static class PlayerCmd
     public const ushort ResEnterScene = 105;
     public const ushort ResPlayerVitals = 106;
     public const ushort ResExpGain = 107;
+    public const ushort ReqPlayerProfile = 108;   // 点名字看资料
+    public const ushort ResPlayerProfile = 109;
 }
 
 /// <summary>Scene 模块命令号。</summary>
@@ -83,6 +85,8 @@ public static class GlobalCmd
     public const ushort ResChatSend = 101;
     public const ushort ReqChatHistory = 102;
     public const ushort ResChatHistory = 103;
+    public const ushort ResChatMessage = 104;   // 实时推送（服务端 → 客户端）
+    public const ushort ResChatBatch = 105;     // 批量推送（预留）
 
     // Social：好友 100~199，公会 200~299
     public const ushort ReqFriendAdd = 100;
@@ -192,6 +196,8 @@ public static class Msg
     public static readonly uint ResEnterScene = MsgId.Make(Module.Player, PlayerCmd.ResEnterScene);
     public static readonly uint ResPlayerVitals = MsgId.Make(Module.Player, PlayerCmd.ResPlayerVitals);
     public static readonly uint ResExpGain = MsgId.Make(Module.Player, PlayerCmd.ResExpGain);
+    public static readonly uint ReqPlayerProfile = MsgId.Make(Module.Player, PlayerCmd.ReqPlayerProfile);
+    public static readonly uint ResPlayerProfile = MsgId.Make(Module.Player, PlayerCmd.ResPlayerProfile);
 
     public static readonly uint ReqMoveTo = MsgId.Make(Module.Scene, SceneCmd.ReqMoveTo);
     public static readonly uint ResMoveTo = MsgId.Make(Module.Scene, SceneCmd.ResMoveTo);
@@ -213,6 +219,8 @@ public static class Msg
     public static readonly uint ResChatSend = MsgId.Make(Module.Chat, GlobalCmd.ResChatSend);
     public static readonly uint ReqChatHistory = MsgId.Make(Module.Chat, GlobalCmd.ReqChatHistory);
     public static readonly uint ResChatHistory = MsgId.Make(Module.Chat, GlobalCmd.ResChatHistory);
+    public static readonly uint ResChatMessage = MsgId.Make(Module.Chat, GlobalCmd.ResChatMessage);
+    public static readonly uint ResChatBatch = MsgId.Make(Module.Chat, GlobalCmd.ResChatBatch);
 
     public static readonly uint ReqFriendAdd = MsgId.Make(Module.Social, GlobalCmd.ReqFriendAdd);
     public static readonly uint ResFriendAdd = MsgId.Make(Module.Social, GlobalCmd.ResFriendAdd);
