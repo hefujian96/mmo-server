@@ -9,6 +9,9 @@
     { "tid": 5006, "name": "木盔",     "type": 2, "maxStack": 1, "slot": 3, "defense": 3, "reqLevel": 1, "hp": 20 },
     { "tid": 5007, "name": "轻靴",     "type": 2, "maxStack": 1, "slot": 4, "defense": 2, "reqLevel": 1 },
     { "tid": 5008, "name": "铜戒指",   "type": 2, "maxStack": 1, "slot": 5, "attack": 3,  "reqLevel": 1 },
-    { "tid": 5009, "name": "初级血瓶", "type": 1, "maxStack": 20 }
+    { "tid": 5009, "name": "初级血瓶", "type": 1, "maxStack": 20 },
+    { "tid": 6001, "name": "时装券",   "type": 3, "maxStack": 99 },
+    { "tid": 6002, "name": "坐骑券",   "type": 3, "maxStack": 99 },
+    { "tid": 6003, "name": "宠物券",   "type": 3, "maxStack": 99 }
   ]
 }

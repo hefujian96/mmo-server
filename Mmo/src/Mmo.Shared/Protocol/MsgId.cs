@@ -18,6 +18,8 @@ public enum Module : ushort
     Activity = 110,// M5
     Rank = 111,    // M4
     Dungeon = 112, // M4
+    Life = 113,    // P1
+    Battle = 114,  // P2
 }
 
 public static class MsgId
@@ -35,6 +37,7 @@ public static class SystemCmd
     public const ushort ReqAuth = 3;
     public const ushort ResAuth = 4;
     public const ushort NotifyKick = 5;
+    public const ushort ResNotify = 6;   // P1：通用服务端通知（走 Chat 推送总线）
 
     /// <summary>仅调试模式开放：给当前玩家注入一件物品（压测/端到端测试用）。</summary>
     public const ushort ReqDebugGrantItem = 90;
@@ -83,6 +86,33 @@ public static class SceneCmd
     public const ushort ResEntityStates = 128;  // 按玩家聚合的状态包（100ms）
 }
 
+/// <summary>Battle 模块命令号。</summary>
+public static class BattleCmd
+{
+    public const ushort ReqArenaInfo = 100;
+    public const ushort ResArenaInfo = 101;
+    public const ushort ReqArenaChallenge = 102;
+    public const ushort ResArenaChallenge = 103;
+}
+
+/// <summary>Life 模块命令号。</summary>
+public static class LifeCmd
+{
+    public const ushort ReqLifeInfo = 100;
+    public const ushort ResLifeInfo = 101;
+    public const ushort ReqLifeUnlock = 102;
+    public const ushort ResLifeUnlock = 103;
+    public const ushort ReqLifeEquip = 104;
+    public const ushort ResLifeEquip = 105;
+}
+
+/// <summary>Activity 模块命令号。</summary>
+public static class ActivityCmd
+{
+    public const ushort ReqActivityList = 100;
+    public const ushort ResActivityList = 101;
+}
+
 /// <summary>全局服务命令号。</summary>
 public static class GlobalCmd
 {
@@ -109,6 +139,12 @@ public static class GlobalCmd
     public const ushort ResFriendApprove = 107;
     public const ushort ReqFriendApplyList = 108;
     public const ushort ResFriendApplyList = 109;
+    public const ushort ReqFriendRemark = 110;
+    public const ushort ResFriendRemark = 111;
+    public const ushort ReqFriendBlock = 112;
+    public const ushort ResFriendBlock = 113;
+    public const ushort ReqFriendBlockList = 114;
+    public const ushort ResFriendBlockList = 115;
 
     public const ushort ReqGuildCreate = 200;
     public const ushort ResGuildCreate = 201;
@@ -220,6 +256,7 @@ public static class Msg
     public static readonly uint ReqAuth = MsgId.Make(Module.System, SystemCmd.ReqAuth);
     public static readonly uint ResAuth = MsgId.Make(Module.System, SystemCmd.ResAuth);
     public static readonly uint NotifyKick = MsgId.Make(Module.System, SystemCmd.NotifyKick);
+    public static readonly uint ResNotify = MsgId.Make(Module.System, SystemCmd.ResNotify);
     public static readonly uint ReqDebugGrantItem = MsgId.Make(Module.System, SystemCmd.ReqDebugGrantItem);
     public static readonly uint ResDebugGrantItem = MsgId.Make(Module.System, SystemCmd.ResDebugGrantItem);
 
@@ -290,6 +327,12 @@ public static class Msg
     public static readonly uint ResFriendApprove = MsgId.Make(Module.Social, GlobalCmd.ResFriendApprove);
     public static readonly uint ReqFriendApplyList = MsgId.Make(Module.Social, GlobalCmd.ReqFriendApplyList);
     public static readonly uint ResFriendApplyList = MsgId.Make(Module.Social, GlobalCmd.ResFriendApplyList);
+    public static readonly uint ReqFriendRemark = MsgId.Make(Module.Social, GlobalCmd.ReqFriendRemark);
+    public static readonly uint ResFriendRemark = MsgId.Make(Module.Social, GlobalCmd.ResFriendRemark);
+    public static readonly uint ReqFriendBlock = MsgId.Make(Module.Social, GlobalCmd.ReqFriendBlock);
+    public static readonly uint ResFriendBlock = MsgId.Make(Module.Social, GlobalCmd.ResFriendBlock);
+    public static readonly uint ReqFriendBlockList = MsgId.Make(Module.Social, GlobalCmd.ReqFriendBlockList);
+    public static readonly uint ResFriendBlockList = MsgId.Make(Module.Social, GlobalCmd.ResFriendBlockList);
 
     public static readonly uint ReqGuildCreate = MsgId.Make(Module.Social, GlobalCmd.ReqGuildCreate);
     public static readonly uint ResGuildCreate = MsgId.Make(Module.Social, GlobalCmd.ResGuildCreate);
@@ -345,6 +388,24 @@ public static class Msg
     public static readonly uint ResRankTop = MsgId.Make(Module.Rank, GlobalCmd.ResRankTop);
     public static readonly uint ReqRankMyRank = MsgId.Make(Module.Rank, GlobalCmd.ReqRankMyRank);
     public static readonly uint ResRankMyRank = MsgId.Make(Module.Rank, GlobalCmd.ResRankMyRank);
+
+    // ---- Activity ----
+    public static readonly uint ReqActivityList = MsgId.Make(Module.Activity, ActivityCmd.ReqActivityList);
+    public static readonly uint ResActivityList = MsgId.Make(Module.Activity, ActivityCmd.ResActivityList);
+
+    // ---- Life ----
+    public static readonly uint ReqLifeInfo = MsgId.Make(Module.Life, LifeCmd.ReqLifeInfo);
+    public static readonly uint ResLifeInfo = MsgId.Make(Module.Life, LifeCmd.ResLifeInfo);
+    public static readonly uint ReqLifeUnlock = MsgId.Make(Module.Life, LifeCmd.ReqLifeUnlock);
+    public static readonly uint ResLifeUnlock = MsgId.Make(Module.Life, LifeCmd.ResLifeUnlock);
+    public static readonly uint ReqLifeEquip = MsgId.Make(Module.Life, LifeCmd.ReqLifeEquip);
+    public static readonly uint ResLifeEquip = MsgId.Make(Module.Life, LifeCmd.ResLifeEquip);
+
+    // ---- Battle ----
+    public static readonly uint ReqArenaInfo = MsgId.Make(Module.Battle, BattleCmd.ReqArenaInfo);
+    public static readonly uint ResArenaInfo = MsgId.Make(Module.Battle, BattleCmd.ResArenaInfo);
+    public static readonly uint ReqArenaChallenge = MsgId.Make(Module.Battle, BattleCmd.ReqArenaChallenge);
+    public static readonly uint ResArenaChallenge = MsgId.Make(Module.Battle, BattleCmd.ResArenaChallenge);
 
     public static readonly uint ReqPullBackpack = MsgId.Make(Module.Item, ItemCmd.ReqPullBackpack);
     public static readonly uint ResBackpack = MsgId.Make(Module.Item, ItemCmd.ResBackpack);

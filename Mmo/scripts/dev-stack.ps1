@@ -36,6 +36,10 @@ $Services = @(
     @{ Name = "center";  Exe = "Mmo.Server.CenterHost"; Proj = "Mmo.Server.CenterHost"; Port = 7204 },
     @{ Name = "trade";   Exe = "Mmo.Server.TradeHost";  Proj = "Mmo.Server.TradeHost";  Port = 7205 },
     @{ Name = "chat";    Exe = "Mmo.Server.ChatHost";   Proj = "Mmo.Server.ChatHost";   Port = 7206 },
+    @{ Name = "activity"; Exe = "Mmo.Server.ActivityHost"; Proj = "Mmo.Server.ActivityHost"; Port = 7209 },
+    @{ Name = "shop";     Exe = "Mmo.Server.ShopHost";     Proj = "Mmo.Server.ShopHost";     Port = 7210 },
+    @{ Name = "life";     Exe = "Mmo.Server.LifeHost";     Proj = "Mmo.Server.LifeHost";     Port = 7211 },
+    @{ Name = "battle";   Exe = "Mmo.Server.BattleHost";   Proj = "Mmo.Server.BattleHost";   Port = 7212 },
     @{ Name = "gateway-a"; Exe = "Mmo.Server.Launcher"; Proj = "Mmo.Server.Launcher";   Port = 7001 },
     @{ Name = "login";   Exe = "Mmo.Server.LoginHost";  Proj = "Mmo.Server.LoginHost";  Port = 8080 }
 )
@@ -109,7 +113,7 @@ if ($Dual) {
 
 Start-Sleep -Seconds 4
 
-$ports = @(7201, 7202, 7203, 7204, 7205, 7206, 7207, 7001, 7002, 8080)
+$ports = @(7201, 7202, 7203, 7204, 7205, 7206, 7207, 7209, 7210, 7211, 7212, 7001, 7002, 8080)
 if ($Dual) { $ports += 7011, 7012 }
 if ($MultiScene) { $ports += 7208 }
 

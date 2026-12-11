@@ -45,6 +45,9 @@ public sealed partial class GatewayService
         [Msg.ReqFriendAdd]    = new() { Service = "center", Method = RpcMethod.FriendAdd,    ResponseMsgId = Msg.ResFriendAdd,    ResponseType = typeof(ResFriend) },
         [Msg.ReqFriendApprove] = new() { Service = "center", Method = RpcMethod.FriendApprove, ResponseMsgId = Msg.ResFriendApprove, ResponseType = typeof(ResFriend) },
         [Msg.ReqFriendApplyList] = new() { Service = "center", Method = RpcMethod.FriendApplyList, ResponseMsgId = Msg.ResFriendApplyList, ResponseType = typeof(ResFriendApplies), Idempotent = true },
+        [Msg.ReqFriendRemark] = new() { Service = "center", Method = RpcMethod.FriendRemark, ResponseMsgId = Msg.ResFriendRemark, ResponseType = typeof(ResFriend) },
+        [Msg.ReqFriendBlock] = new() { Service = "center", Method = RpcMethod.FriendBlock, ResponseMsgId = Msg.ResFriendBlock, ResponseType = typeof(ResFriend) },
+        [Msg.ReqFriendBlockList] = new() { Service = "center", Method = RpcMethod.FriendBlockList, ResponseMsgId = Msg.ResFriendBlockList, ResponseType = typeof(ResSocialBlocks), Idempotent = true },
         [Msg.ReqFriendRemove] = new() { Service = "center", Method = RpcMethod.FriendRemove, ResponseMsgId = Msg.ResFriendRemove, ResponseType = typeof(ResFriend) },
         [Msg.ReqFriendList]   = new() { Service = "center", Method = RpcMethod.FriendList,   ResponseMsgId = Msg.ResFriendList,   ResponseType = typeof(ResFriend), Idempotent = true },
 
@@ -84,11 +87,22 @@ public sealed partial class GatewayService
         [Msg.ReqDestroyItem]  = new() { Service = "base", Method = RpcMethod.DestroyItem, ResponseMsgId = Msg.ResDestroyItem, ResponseType = typeof(ResDestroyItem) },
 
         // ---- P0：商店 / 强化 / 签到 ----
-        [Msg.ReqShopList] = new() { Service = "base", Method = RpcMethod.ShopList, ResponseMsgId = Msg.ResShopList, ResponseType = typeof(ResShop), Idempotent = true },
-        [Msg.ReqShopBuy] = new() { Service = "base", Method = RpcMethod.ShopBuy, ResponseMsgId = Msg.ResShopBuy, ResponseType = typeof(ResShopBuy) },
+        [Msg.ReqShopList] = new() { Service = "shop", Method = RpcMethod.ShopList, ResponseMsgId = Msg.ResShopList, ResponseType = typeof(ResShop), Idempotent = true },
+        [Msg.ReqShopBuy] = new() { Service = "shop", Method = RpcMethod.ShopBuy, ResponseMsgId = Msg.ResShopBuy, ResponseType = typeof(ResShopBuy) },
         [Msg.ReqEquipStrengthen] = new() { Service = "base", Method = RpcMethod.EquipStrengthen, ResponseMsgId = Msg.ResEquipStrengthen, ResponseType = typeof(ResEquipStrengthen) },
-        [Msg.ReqSignIn] = new() { Service = "base", Method = RpcMethod.SignIn, ResponseMsgId = Msg.ResSignIn, ResponseType = typeof(ResSignIn) },
-        [Msg.ReqDailyLogin] = new() { Service = "base", Method = RpcMethod.DailyLogin, ResponseMsgId = Msg.ResDailyLogin, ResponseType = typeof(ResDailyLogin) },
+        // 签到/首登/活动：P1 拆到独立 Activity 服务（7209）
+        [Msg.ReqSignIn] = new() { Service = "activity", Method = RpcMethod.SignIn, ResponseMsgId = Msg.ResSignIn, ResponseType = typeof(ResSignIn) },
+        [Msg.ReqDailyLogin] = new() { Service = "activity", Method = RpcMethod.DailyLogin, ResponseMsgId = Msg.ResDailyLogin, ResponseType = typeof(ResDailyLogin) },
+        [Msg.ReqActivityList] = new() { Service = "activity", Method = RpcMethod.ActivityList, ResponseMsgId = Msg.ResActivityList, ResponseType = typeof(ResActivityList), Idempotent = true },
+
+        // ---- Life（时装/坐骑/宠物/图鉴）----
+        [Msg.ReqLifeInfo] = new() { Service = "life", Method = RpcMethod.LifeInfo, ResponseMsgId = Msg.ResLifeInfo, ResponseType = typeof(ResLife), Idempotent = true },
+        [Msg.ReqLifeUnlock] = new() { Service = "life", Method = RpcMethod.LifeUnlock, ResponseMsgId = Msg.ResLifeUnlock, ResponseType = typeof(ResLife) },
+        [Msg.ReqLifeEquip] = new() { Service = "life", Method = RpcMethod.LifeEquip, ResponseMsgId = Msg.ResLifeEquip, ResponseType = typeof(ResLife) },
+
+        // ---- Battle（异步竞技场）----
+        [Msg.ReqArenaInfo] = new() { Service = "battle", Method = RpcMethod.ArenaInfo, ResponseMsgId = Msg.ResArenaInfo, ResponseType = typeof(ResArena), Idempotent = true },
+        [Msg.ReqArenaChallenge] = new() { Service = "battle", Method = RpcMethod.ArenaChallenge, ResponseMsgId = Msg.ResArenaChallenge, ResponseType = typeof(ResArenaResult) },
 
         // ---- 邮件 ----
         [Msg.ReqMailList]  = new() { Service = "trade", Method = RpcMethod.MailList,  ResponseMsgId = Msg.ResMailList,  ResponseType = typeof(ResMail), Idempotent = true },

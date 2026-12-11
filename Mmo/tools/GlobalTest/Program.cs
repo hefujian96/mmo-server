@@ -77,6 +77,8 @@ internal static class Program
         await TestMail(a, b);
         await TestTeam(a, b);
         await TestShop(a);
+        await TestLife(a);
+        await TestArena(a, b);
         await TestAuction(a, b);
 
         Console.WriteLine("==================================================");
@@ -158,6 +160,9 @@ internal static class Program
         Check("成员名字不是占位符",
               info2?.Members != null && info2.Members.All(m => !string.IsNullOrEmpty(m.Name) && m.Name != "成员" && m.Name != "会长"),
               string.Join(",", (info2?.Members ?? Array.Empty<GuildMemberInfo>()).Select(m => m.Name)));
+        Check("公会成员在线名单",
+              info2?.Members != null && info2.Members.All(m => m.Online),
+              string.Join(",", (info2?.Members ?? Array.Empty<GuildMemberInfo>()).Select(m => $"{m.PlayerId}:{m.Online}")));
 
         // B 现在是普通成员，没有审批权限（权限检查发生在"查申请"之前）
         var approveDup = await b.CallAsync<ResGuild>(Msg.ReqGuildApprove, new ReqGuildApprove { PlayerId = a.PlayerId, Accept = true });
@@ -198,6 +203,10 @@ internal static class Program
         var info5 = await a.CallAsync<ResGuild>(Msg.ReqGuildInfo, new ReqGuildInfo { GuildId = gid });
         Check("踢人后剩 1 人", info5?.Members?.Length == 1, $"members={info5?.Members?.Length}");
 
+        // P1：推送总线 —— 被踢的人应该收到通知
+        var nKicked = await b.WaitNotifyAsync(x => x.Kind == NotifyKind.GuildKicked);
+        Check("被踢出公会通知（走推送总线）", nKicked != null, $"kind={nKicked?.Kind} text={nKicked?.Text}");
+
         Console.WriteLine();
         return gid;
     }
@@ -215,6 +224,12 @@ internal static class Program
         var la0 = await a.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
         Check("申请不会直接成为好友", la0?.Friends == null || !la0.Friends.Any(f => f.PlayerId == b.PlayerId));
 
+        // P1：推送总线 —— 申请到达通知
+        var nApply = await b.WaitNotifyAsync(x => x.Kind == NotifyKind.FriendApply);
+        Check("好友申请到达通知（走推送总线）",
+              nApply != null && nApply.Arg1 == a.PlayerId,
+              $"kind={nApply?.Kind} arg1={nApply?.Arg1} text={nApply?.Text}");
+
         var applies = await b.CallAsync<ResFriendApplies>(Msg.ReqFriendApplyList, new ReqFriendApplyList());
         Check("B 能看到好友申请",
               applies?.Applies != null && applies.Applies.Any(x => x.PlayerId == a.PlayerId),
@@ -222,6 +237,12 @@ internal static class Program
 
         var approve = await b.CallAsync<ResFriend>(Msg.ReqFriendApprove, new ReqFriendApprove { TargetPid = a.PlayerId, Accept = true });
         Check("B 同意好友申请", approve != null && approve.Code == 0, $"code={approve?.Code} {approve?.Message}");
+
+        // P1：推送总线 —— 通过通知
+        var nAccepted = await a.WaitNotifyAsync(x => x.Kind == NotifyKind.FriendAccepted);
+        Check("好友申请通过通知（走推送总线）",
+              nAccepted != null && nAccepted.Arg1 == b.PlayerId,
+              $"kind={nAccepted?.Kind} arg1={nAccepted?.Arg1}");
 
         var la = await a.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
         Check("A 的好友列表含 B",
@@ -262,6 +283,46 @@ internal static class Program
 
         var la3 = await a.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
         Check("拒绝后仍不是好友", la3?.Friends == null || !la3.Friends.Any(f => f.PlayerId == b.PlayerId));
+
+        // ---------------- P1：备注 ----------------
+        await a.CallAsync<ResFriend>(Msg.ReqFriendAdd, new ReqFriendAdd { TargetPid = b.PlayerId });
+        await b.CallAsync<ResFriend>(Msg.ReqFriendApprove, new ReqFriendApprove { TargetPid = a.PlayerId, Accept = true });
+
+        var remark = await a.CallAsync<ResFriend>(Msg.ReqFriendRemark,
+            new ReqFriendRemark { TargetPid = b.PlayerId, Remark = "老战友" });
+        Check("设置好友备注", remark != null && remark.Code == 0, $"code={remark?.Code} {remark?.Message}");
+
+        var la4 = await a.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
+        var bWithRemark = la4?.Friends?.FirstOrDefault(f => f.PlayerId == b.PlayerId);
+        Check("好友列表带回备注", bWithRemark?.Remark == "老战友", $"remark='{bWithRemark?.Remark}'");
+
+        var lb4 = await b.CallAsync<ResFriend>(Msg.ReqFriendList, new ReqFriendList());
+        var aInB = lb4?.Friends?.FirstOrDefault(f => f.PlayerId == a.PlayerId);
+        Check("备注只对自己可见", string.IsNullOrEmpty(aInB?.Remark), $"remark='{aInB?.Remark}'");
+
+        // ---------------- P1：社交黑名单 ----------------
+        await a.CallAsync<ResFriend>(Msg.ReqFriendRemove, new ReqFriendRemove { TargetPid = b.PlayerId });
+
+        var block = await b.CallAsync<ResFriend>(Msg.ReqFriendBlock,
+            new ReqFriendBlock { TargetPid = a.PlayerId, Block = true });
+        Check("B 拉黑 A", block != null && block.Code == 0, $"code={block?.Code} {block?.Message}");
+
+        var blockedApply = await a.CallAsync<ResFriend>(Msg.ReqFriendAdd, new ReqFriendAdd { TargetPid = b.PlayerId });
+        Check("被拉黑后好友申请被拒",
+              blockedApply != null && blockedApply.Code == ErrorCode.NoPermission,
+              $"code={blockedApply?.Code} {blockedApply?.Message}");
+
+        var blockList = await b.CallAsync<ResSocialBlocks>(Msg.ReqFriendBlockList, new ReqFriendBlockList());
+        Check("黑名单列表含 A",
+              blockList?.TargetPids != null && blockList.TargetPids.Contains(a.PlayerId),
+              $"pids={string.Join(",", blockList?.TargetPids ?? Array.Empty<long>())}");
+
+        var unblock = await b.CallAsync<ResFriend>(Msg.ReqFriendBlock,
+            new ReqFriendBlock { TargetPid = a.PlayerId, Block = false });
+        Check("B 取消拉黑", unblock != null && unblock.Code == 0, $"code={unblock?.Code}");
+
+        var applyAfter = await a.CallAsync<ResFriend>(Msg.ReqFriendAdd, new ReqFriendAdd { TargetPid = b.PlayerId });
+        Check("取消拉黑后申请恢复", applyAfter != null && applyAfter.Code == 0, $"code={applyAfter?.Code}");
 
         Console.WriteLine();
     }
@@ -677,6 +738,21 @@ internal static class Program
         var sword = bag?.Items?.FirstOrDefault(x => x.Tid == 5004);
         Check("购买后物品进背包", sword != null, $"items={bag?.Items?.Length}");
 
+        // ---- 限购（Shop 服务的核心逻辑）----
+        var entry = list?.Items?.FirstOrDefault(x => x.Tid == 5004);
+        Check("商品带每日限购", entry != null && entry.DailyLimit == 2, $"limit={entry?.DailyLimit}");
+        Check("首次查看时已买 0 份", entry?.BoughtToday == 0, $"bought={entry?.BoughtToday}");
+
+        var buy2 = await a.CallAsync<ResShopBuy>(Msg.ReqShopBuy, new ReqShopBuy { Tid = 5004, Num = 1 });
+        Check("第 2 份购买成功（限购 2）", buy2 != null && buy2.Code == 0, $"code={buy2?.Code} {buy2?.Message}");
+
+        var buy3 = await a.CallAsync<ResShopBuy>(Msg.ReqShopBuy, new ReqShopBuy { Tid = 5004, Num = 1 });
+        Check("第 3 份超限购被拒", buy3 != null && buy3.Code != 0, $"code={buy3?.Code} {buy3?.Message}");
+
+        var list2 = await a.CallAsync<ResShop>(Msg.ReqShopList, new ReqShopList());
+        var entry2 = list2?.Items?.FirstOrDefault(x => x.Tid == 5004);
+        Check("列表显示今天已买 2 份", entry2?.BoughtToday == 2, $"bought={entry2?.BoughtToday}");
+
         // ---- 强化 ----
         if (sword != null)
         {
@@ -696,6 +772,15 @@ internal static class Program
             var sword2 = bag2?.Items?.FirstOrDefault(x => x.InstanceId == sword.InstanceId);
             Check("背包里能看到强化等级", sword2 != null && sword2.Strengthen == 2, $"strengthen={sword2?.Strengthen}");
         }
+
+        // ---- 活动列表（P1：独立 Activity 服务）----
+        var acts = await a.CallAsync<ResActivityList>(Msg.ReqActivityList, new ReqActivityList());
+        Check("活动列表非空（Activity 服务）",
+              acts != null && acts.Code == 0 && acts.Activities != null && acts.Activities.Length >= 2,
+              $"code={acts?.Code} count={acts?.Activities?.Length}");
+        Check("活动状态为进行中",
+              acts?.Activities != null && acts.Activities.All(x => x.State == 1),
+              string.Join(",", (acts?.Activities ?? Array.Empty<ActivityInfo>()).Select(x => x.Id + ":" + x.State)));
 
         // ---- 签到 ----
         var sign = await a.CallAsync<ResSignIn>(Msg.ReqSignIn, new ReqSignIn());
@@ -717,6 +802,106 @@ internal static class Program
         var login2 = await a.CallAsync<ResDailyLogin>(Msg.ReqDailyLogin, new ReqDailyLogin());
         Check("首登奖励一天只发一次", login2 != null && login2.Code == 0 && !login2.Granted,
               $"granted={login2?.Granted} {login2?.Message}");
+
+        Console.WriteLine();
+    }
+
+    // ---------------------------------------------------------------- Life（时装/坐骑/宠物）
+
+    private static async Task TestLife(TestClient a)
+    {
+        Console.WriteLine($"【Life：时装/坐骑/宠物】(pid={a.PlayerId})");
+
+        var info = await a.CallAsync<ResLife>(Msg.ReqLifeInfo, new ReqLifeInfo());
+        Check("Life 列表非空", info != null && info.Code == 0 && info.Items != null && info.Items.Length >= 6,
+              $"code={info?.Code} items={info?.Items?.Length}");
+        Check("初始全部未拥有", info?.Items != null && info.Items.All(x => !x.Owned), "owned>0");
+
+        // 没券不能解锁
+        var noTicket = await a.CallAsync<ResLife>(Msg.ReqLifeUnlock, new ReqLifeUnlock { Kind = 1, ItemId = 101 });
+        Check("没券解锁被拒", noTicket != null && noTicket.Code != 0, $"code={noTicket?.Code} {noTicket?.Message}");
+
+        // 发一张时装券再解锁
+        var grant = await a.CallAsync<RpcAck>(Msg.ReqDebugGrantItem, new RpcAddItemReq { Tid = 6001, Num = 1 });
+        Check("调试注入时装券", grant != null && grant.Code == 0, $"code={grant?.Code}");
+
+        var bagAfterGrant = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        var tids = string.Join(",", (bagAfterGrant?.Items ?? Array.Empty<ItemSlot>()).Select(x => x.Tid + "x" + x.Num));
+        Check("背包里有解锁券 6001",
+              bagAfterGrant?.Items != null && bagAfterGrant.Items.Any(x => x.Tid == 6001),
+              $"tids=[{tids}]");
+
+        var unlock = await a.CallAsync<ResLife>(Msg.ReqLifeUnlock, new ReqLifeUnlock { Kind = 1, ItemId = 101 });
+        Check("解锁时装成功", unlock != null && unlock.Code == 0, $"code={unlock?.Code} {unlock?.Message}");
+
+        var bag = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        Check("解锁后时装券被消耗", bag?.Items == null || !bag.Items.Any(x => x.Tid == 6001),
+              $"bag={bag?.Items?.Length}");
+
+        var info2 = await a.CallAsync<ResLife>(Msg.ReqLifeInfo, new ReqLifeInfo());
+        var costume = info2?.Items?.FirstOrDefault(x => x.Kind == 1 && x.ItemId == 101);
+        Check("列表里已拥有该时装", costume?.Owned == true, $"owned={costume?.Owned}");
+
+        var equip = await a.CallAsync<ResLife>(Msg.ReqLifeEquip, new ReqLifeEquip { Kind = 1, ItemId = 101 });
+        Check("装备时装成功", equip != null && equip.Code == 0, $"code={equip?.Code} {equip?.Message}");
+
+        var costumeEquipped = equip?.Items?.FirstOrDefault(x => x.Kind == 1 && x.ItemId == 101);
+        Check("列表里标记为已装备", costumeEquipped?.Equipped == true, $"equipped={costumeEquipped?.Equipped}");
+
+        // 换外观 → 走 Chat 推送总线通知自己
+        var notify = await a.WaitNotifyAsync(x => x.Kind == NotifyKind.AppearanceChanged);
+        Check("换外观通知（走推送总线）", notify != null, $"kind={notify?.Kind} arg1={notify?.Arg1}");
+
+        var notOwned = await a.CallAsync<ResLife>(Msg.ReqLifeEquip, new ReqLifeEquip { Kind = 1, ItemId = 102 });
+        Check("装备未拥有的时装被拒", notOwned != null && notOwned.Code != 0, $"code={notOwned?.Code}");
+
+        var again = await a.CallAsync<ResLife>(Msg.ReqLifeUnlock, new ReqLifeUnlock { Kind = 1, ItemId = 101 });
+        Check("重复解锁被拒", again != null && again.Code != 0, $"code={again?.Code} {again?.Message}");
+
+        Console.WriteLine();
+    }
+
+    // ---------------------------------------------------------------- 竞技场（Battle 服务）
+
+    private static async Task TestArena(TestClient a, TestClient b)
+    {
+        Console.WriteLine("【竞技场（Battle 服务）】");
+
+        // B 先打开一次，保证 battle_score 里有它一行（对手列表来自这张表）
+        var bInfo = await b.CallAsync<ResArena>(Msg.ReqArenaInfo, new ReqArenaInfo());
+        Check("B 能打开竞技场", bInfo != null && bInfo.Code == 0, $"code={bInfo?.Code}");
+
+        var info = await a.CallAsync<ResArena>(Msg.ReqArenaInfo, new ReqArenaInfo());
+        Check("竞技场信息", info != null && info.Code == 0, $"code={info?.Code}");
+        Check("初始挑战次数 = 10", info?.ChallengesLeft == 10, $"left={info?.ChallengesLeft}");
+        Check("可挑战列表非空", info?.Opponents?.Length >= 1, $"n={info?.Opponents?.Length}");
+
+        var target = info?.Opponents?.FirstOrDefault(x => x.PlayerId == b.PlayerId) ?? info?.Opponents?.FirstOrDefault();
+        Check("对手带战力快照", target != null && target.Power > 0, $"power={target?.Power} name={target?.Name}");
+
+        var r1 = await a.CallAsync<ResArenaResult>(Msg.ReqArenaChallenge,
+            new ReqArenaChallenge { TargetPid = target?.PlayerId ?? b.PlayerId });
+        Check("挑战结算成功", r1 != null && r1.Code == 0, $"code={r1?.Code} {r1?.Message}");
+        Check("挑战后次数 -1", r1?.ChallengesLeft == 9, $"left={r1?.ChallengesLeft}");
+        Check("积分按胜负变化",
+              r1 != null && r1.Score == Math.Max(0, r1.ScoreDelta),
+              $"score={r1?.Score} delta={r1?.ScoreDelta} win={r1?.Win}");
+        Check("胜负给不同奖励",
+              r1 != null && (r1.Win ? r1.RewardCoin > 0 : r1.RewardCoin == 0),
+              $"win={r1?.Win} coin={r1?.RewardCoin}");
+
+        // 打满 10 次，第 11 次必须被拒
+        for (int i = 0; i < 9; i++)
+            await a.CallAsync<ResArenaResult>(Msg.ReqArenaChallenge,
+                new ReqArenaChallenge { TargetPid = target?.PlayerId ?? b.PlayerId });
+
+        var overflow = await a.CallAsync<ResArenaResult>(Msg.ReqArenaChallenge,
+            new ReqArenaChallenge { TargetPid = target?.PlayerId ?? b.PlayerId });
+        Check("次数用尽被拒", overflow != null && overflow.Code != 0, $"code={overflow?.Code} {overflow?.Message}");
+
+        var info2 = await a.CallAsync<ResArena>(Msg.ReqArenaInfo, new ReqArenaInfo());
+        Check("次数用完显示 0", info2?.ChallengesLeft == 0, $"left={info2?.ChallengesLeft}");
+        Check("积分已上榜有排名", info2 != null && info2.MyRank >= 1, $"rank={info2?.MyRank} score={info2?.Score}");
 
         Console.WriteLine();
     }
@@ -852,6 +1037,9 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqFriendList] = Msg.ResFriendList,
         [Msg.ReqFriendApprove] = Msg.ResFriendApprove,
         [Msg.ReqFriendApplyList] = Msg.ResFriendApplyList,
+        [Msg.ReqFriendRemark] = Msg.ResFriendRemark,
+        [Msg.ReqFriendBlock] = Msg.ResFriendBlock,
+        [Msg.ReqFriendBlockList] = Msg.ResFriendBlockList,
         [Msg.ReqChatSend] = Msg.ResChatSend,
         [Msg.ReqChatHistory] = Msg.ResChatHistory,
         [Msg.ReqChatBlock] = Msg.ResChatBlock,
@@ -873,6 +1061,12 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqShopBuy] = Msg.ResShopBuy,
         [Msg.ReqEquipStrengthen] = Msg.ResEquipStrengthen,
         [Msg.ReqSignIn] = Msg.ResSignIn,
+        [Msg.ReqActivityList] = Msg.ResActivityList,
+        [Msg.ReqLifeInfo] = Msg.ResLifeInfo,
+        [Msg.ReqLifeUnlock] = Msg.ResLifeUnlock,
+        [Msg.ReqLifeEquip] = Msg.ResLifeEquip,
+        [Msg.ReqArenaInfo] = Msg.ResArenaInfo,
+        [Msg.ReqArenaChallenge] = Msg.ResArenaChallenge,
         [Msg.ReqDailyLogin] = Msg.ResDailyLogin,
         [Msg.ReqAuctionList] = Msg.ResAuctionList,
         [Msg.ReqAuctionSell] = Msg.ResAuctionSell,
@@ -882,6 +1076,32 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqDebugGrantItem] = Msg.ResDebugGrantItem,
     };
     private readonly ConcurrentDictionary<long, (byte kind, float x, float z)> _things = new();
+
+    /// <summary>收到的服务端通知（ResNotify，走 Chat 推送总线）。</summary>
+    private readonly ConcurrentQueue<ResNotify> _notifies = new();
+
+    public void DrainNotify()
+    {
+        while (_notifies.TryDequeue(out _)) { }
+    }
+
+    public async Task<ResNotify> WaitNotifyAsync(Func<ResNotify, bool> match, int timeoutMs = 2000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+
+        while (DateTime.UtcNow < deadline)
+        {
+            if (_notifies.TryDequeue(out var n))
+            {
+                if (match(n)) return n;
+                continue;
+            }
+
+            await Task.Delay(20);
+        }
+
+        return null;
+    }
 
     /// <summary>收到的聊天推送（ResChatMessage）。</summary>
     private readonly ConcurrentQueue<ChatMsgBody> _chat = new();
@@ -1104,6 +1324,10 @@ internal sealed class TestClient : IDisposable
 
             case ResChatMessage m when m.Msg != null:
                 _chat.Enqueue(m.Msg);
+                break;
+
+            case ResNotify n:
+                _notifies.Enqueue(n);
                 break;
         }
     }

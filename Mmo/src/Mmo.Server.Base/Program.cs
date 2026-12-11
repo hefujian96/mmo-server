@@ -35,7 +35,6 @@ internal static class Program
     private static AssetService _assets;
     private static DataService _data;
     private static RpcServer _rpc;
-    private static ShopConfig _shop;
 
     private static int Main(string[] args)
     {
@@ -81,10 +80,6 @@ internal static class Program
 
         var repo = new PlayerDataRepository(cs, itemCfg);
         _assets = new AssetService(repo, _data, itemCfg);
-
-        // 简单商店（金币购买）：配置缺失时用空商店，不影响启动
-        var shopCfgPath = ShopConfig.FindDefaultFile(baseDir);
-        _shop = (shopCfgPath != null ? ShopConfig.LoadFromFile(shopCfgPath) : null) ?? ShopConfig.Empty();
 
         _rpc = new RpcServer("base", port);
         Register();
@@ -324,46 +319,29 @@ internal static class Program
             return Ok(new RpcProfilesResp { Items = items });
         });
 
-        // ---------------- P0：商店 ----------------
-        _rpc.Register(RpcMethod.ShopList, _ => Ok(_shop.ToResShop()));
-
-        _rpc.Register(RpcMethod.ShopBuy, env =>
+        // ---------------- P2：战力快照（Battle 用） ----------------
+        _rpc.Register(RpcMethod.PlayerStats, env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
-            string trace = RpcCodec.TraceOf(env.OpId);
-            var req = RpcCodec.Deserialize<ReqShopBuy>(env.Payload);
+            var req = RpcCodec.Deserialize<RpcPlayerStatsReq>(env.Payload);
+            long target = req.PlayerId > 0 ? req.PlayerId : pid;
 
-            var entry = _shop.Find(req.Tid);
-            if (entry == null) return Ok(new ResShopBuy { Code = ErrorCode.NotFound, Message = "商品不存在" });
+            var pd = _assets.Get(target);
+            if (pd == null) return Ok(new RpcPlayerStatsResp { Code = ErrorCode.PlayerNotFound, PlayerId = target });
 
-            int buyNum = req.Num <= 0 ? 1 : Math.Min(req.Num, 99);
-            long cost = (long)entry.Price * buyNum;
-            int giveNum = entry.Num * buyNum;
+            _assets.GetEquipSummary(target, out int atk, out int def, out int hp);
 
-            // ① 先扣钱（余额不足直接失败，不会出现"发了货没扣钱"）
-            int r1 = _assets.AddCoin(pid, -cost, "shop_buy", trace);
-            if (r1 != ErrorCode.Ok)
-                return Ok(new ResShopBuy { Code = r1, Tid = req.Tid, Cost = cost, Message = "金币不足" });
-
-            // ② 发货；失败必须退款（背包满不能吞金币）
-            int r2 = _assets.AddItem(pid, entry.Tid, giveNum, "shop_buy", trace);
-            if (r2 != ErrorCode.Ok)
-            {
-                _assets.AddCoin(pid, cost, "shop_refund", trace);
-                return Ok(new ResShopBuy { Code = r2, Tid = req.Tid, Cost = cost, Message = "背包已满，已退款" });
-            }
-
-            var pd = _assets.Get(pid);
-            return Ok(new ResShopBuy
+            return Ok(new RpcPlayerStatsResp
             {
                 Code = ErrorCode.Ok,
-                Tid = entry.Tid,
-                Num = giveNum,
-                Cost = cost,
-                Coin = pd?.Coin ?? 0,
+                PlayerId = target,
+                Name = pd.Name ?? "",
+                Level = pd.Level,
+                Attack = atk,
+                Defense = def,
+                MaxHp = hp > 0 ? hp : pd.MaxHp,
             });
         });
-
         // ---------------- P0：装备强化 ----------------
         _rpc.Register(RpcMethod.EquipStrengthen, env =>
         {
@@ -384,56 +362,7 @@ internal static class Program
             });
         });
 
-        // ---------------- P0：签到 / 每日首登 ----------------
-        _rpc.Register(RpcMethod.SignIn, env =>
-        {
-            long pid = RpcCodec.PidOf(env.OpId);
-            string trace = RpcCodec.TraceOf(env.OpId);
 
-            string month = DateTime.Now.ToString("yyyy-MM");
-            string dayKey = "sign:" + DateTime.Now.ToString("yyyy-MM-dd");
-
-            int mark = _store.TryMarkDaily(pid, dayKey);
-            if (mark < 0)
-                return Ok(new ResSignIn { Code = ErrorCode.SystemErr, Message = "签到暂不可用" });
-
-            int days = _store.CountDaily(pid, "sign:" + month);
-
-            if (mark == 0)
-                return Ok(new ResSignIn { Code = ErrorCode.Ok, SignedDays = days, Message = "今天已经签过了" });
-
-            const long coin = 200;
-            const int tid = 5009, num = 1;
-
-            _assets.AddCoin(pid, coin, "sign_in", trace);
-            _assets.AddItem(pid, tid, num, "sign_in", trace);
-
-            return Ok(new ResSignIn
-            {
-                Code = ErrorCode.Ok,
-                SignedDays = days,
-                RewardCoin = coin,
-                RewardTid = tid,
-                RewardNum = num,
-            });
-        });
-
-        _rpc.Register(RpcMethod.DailyLogin, env =>
-        {
-            long pid = RpcCodec.PidOf(env.OpId);
-            string trace = RpcCodec.TraceOf(env.OpId);
-
-            string dayKey = "login:" + DateTime.Now.ToString("yyyy-MM-dd");
-
-            int mark = _store.TryMarkDaily(pid, dayKey);
-            if (mark < 0) return Ok(new ResDailyLogin { Code = ErrorCode.SystemErr, Message = "服务暂不可用" });
-            if (mark == 0) return Ok(new ResDailyLogin { Code = ErrorCode.Ok, Granted = false, Message = "今天已领过" });
-
-            const long coin = 100;
-            _assets.AddCoin(pid, coin, "daily_login", trace);
-
-            return Ok(new ResDailyLogin { Code = ErrorCode.Ok, Granted = true, RewardCoin = coin });
-        });
     }
 
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };

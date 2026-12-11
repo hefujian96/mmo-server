@@ -169,6 +169,12 @@ internal sealed class ChatDelivery
 
     /// <summary>公会/私聊：每个网关一组目标 pid。</summary>
     public List<(ChatEndpoint Endpoint, List<long> Pids)> Targets;
+
+    /// <summary>推送总线：调用方已经编码好的消息号（0 = 用 ResChatMessage）。</summary>
+    public uint RawMsgId;
+
+    /// <summary>推送总线：调用方已经编码好的消息体。</summary>
+    public byte[] RawBody;
 }
 
 /// <summary>环形消息历史（只在 actor 线程上读写）。</summary>
@@ -481,7 +487,7 @@ internal sealed class ChatEgress : IDisposable
         // 同一帧只编码一次：广播走事件（网关自己编码），定向走已编码 body。
         byte[] body = null;
 
-        if (plan.Broadcast != null)
+        if (plan.Broadcast != null && plan.Msg != null)
         {
             var evt = new ChatBroadcastEvt { Msg = plan.Msg };
             for (int i = 0; i < plan.Broadcast.Length; i++)
@@ -502,18 +508,22 @@ internal sealed class ChatEgress : IDisposable
 
         if (plan.Targets == null || plan.Targets.Count == 0) return;
 
-        body = RpcCodec.Serialize(new ResChatMessage { Msg = plan.Msg });
-        if (body.Length == 0) return;
+        // 推送总线：body 由调用方编码；聊天频道才自己编码
+        body = plan.RawBody;
+        if (body == null && plan.Msg != null) body = RpcCodec.Serialize(new ResChatMessage { Msg = plan.Msg });
+        if (body == null || body.Length == 0) return;
+
+        uint msgId = plan.RawMsgId != 0 ? plan.RawMsgId : Msg.ResChatMessage;
 
         for (int t = 0; t < plan.Targets.Count; t++)
         {
             var (ep, pids) = plan.Targets[t];
-            await SendTargetedAsync(ep, pids, body).ConfigureAwait(false);
+            await SendTargetedAsync(ep, pids, body, msgId).ConfigureAwait(false);
         }
     }
 
     /// <summary>按 56KB 预算切批，把同一帧投给一批 pid（复用同一个 body 数组）。</summary>
-    private async Task SendTargetedAsync(ChatEndpoint ep, List<long> pids, byte[] body)
+    private async Task SendTargetedAsync(ChatEndpoint ep, List<long> pids, byte[] body, uint msgId)
     {
         var client = RpcClient.ForEndpoint("gatewayrpc", ep.Host, ep.Port);
 
@@ -532,7 +542,7 @@ internal sealed class ChatEgress : IDisposable
             items.Add(new GatewayPushItem
             {
                 PlayerId = pids[i],
-                MsgId = Msg.ResChatMessage,
+                MsgId = msgId,
                 Body = body,
                 BodyLen = body.Length,
             });

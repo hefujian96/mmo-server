@@ -58,6 +58,12 @@ public sealed class CenterService : IDisposable
 
     private readonly HashSet<long> _online = new();
 
+    /// <summary>P1：好友备注（pid → friendPid → 备注）。</summary>
+    private readonly Dictionary<long, Dictionary<long, string>> _remarks = new();
+
+    /// <summary>P1：社交黑名单（pid → 被自己屏蔽的人）。</summary>
+    private readonly Dictionary<long, HashSet<long>> _blocks = new();
+
     /// <summary>pid → 名字/等级缓存（好友列表、公会成员、申请列表共用）。</summary>
     private readonly Dictionary<long, NameEntry> _names = new();
 
@@ -117,6 +123,8 @@ public sealed class CenterService : IDisposable
         _db.LoadGuilds(_guilds, _playerGuild, out long next);
         _nextGuildId = next;
         _db.LoadFriends(_friends);
+        _db.LoadFriendRemarks(_remarks);
+        _db.LoadSocialBlocks(_blocks);
 
         foreach (var g in _guilds.Values) _guildByName[g.Name] = g.Id;
 
@@ -189,6 +197,9 @@ public sealed class CenterService : IDisposable
         _rpc.Register(RpcMethod.FriendApplyList, env => GlobalRpc.HandleAsync<ReqFriendApplyList>(env, FriendApplyListAsync));
         _rpc.Register(RpcMethod.FriendRemove, env => GlobalRpc.HandleAsync<ReqFriendRemove>(env, FriendRemoveAsync));
         _rpc.Register(RpcMethod.FriendList, env => GlobalRpc.HandleAsync<ReqFriendList>(env, FriendListAsync));
+        _rpc.Register(RpcMethod.FriendRemark, env => GlobalRpc.HandleAsync<ReqFriendRemark>(env, FriendRemarkAsync));
+        _rpc.Register(RpcMethod.FriendBlock, env => GlobalRpc.HandleAsync<ReqFriendBlock>(env, FriendBlockAsync));
+        _rpc.Register(RpcMethod.FriendBlockList, env => GlobalRpc.HandleAsync<ReqFriendBlockList>(env, FriendBlockListAsync));
 
         // 网关 → Center：上下线通知（单向）
         _rpc.Register(RpcMethod.FriendOnline, HandleOnline);
@@ -290,6 +301,31 @@ public sealed class CenterService : IDisposable
         name = null;
         level = 0;
         return false;
+    }
+
+    /// <summary>
+    /// P1：给某个在线玩家发一条通用通知 —— 走 **Chat 的按 pid 推送总线**。
+    /// <para>Best-effort：玩家不在线/推送失败只记 debug，不影响主流程。</para>
+    /// </summary>
+    private static void NotifyPlayer(long pid, int kind, string text, long arg1 = 0)
+    {
+        if (pid <= 0) return;
+
+        try
+        {
+            var body = RpcCodec.Serialize(new ResNotify { Kind = kind, Text = text ?? "", Arg1 = arg1 });
+
+            _ = RpcClient.For("chat").PostAsync(RpcMethod.ChatPush, new RpcChatPush
+            {
+                PlayerId = pid,
+                MsgId = Msg.ResNotify,
+                Body = body,
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"[center] 通知失败 pid={pid}: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -537,6 +573,13 @@ public sealed class CenterService : IDisposable
             io.Add(() => _db.SaveGuildMeta(meta));
             io.Add(() => _db.AddGuildMember(g.Id, member));
 
+            // P1：通知申请人（走 Chat 推送总线）
+            long applicant = req.PlayerId;
+            long guildId = g.Id;
+            string guildName = g.Name ?? "";
+            io.Add(() => NotifyPlayer(applicant, NotifyKind.GuildApproved,
+                $"{guildName} 通过了你的入会申请", guildId));
+
             return (GuildView(g), io);
         }).ConfigureAwait(false);
 
@@ -598,6 +641,10 @@ public sealed class CenterService : IDisposable
             long gid = g.Id, target = req.TargetPid;
             io.Add(() => _db.SaveGuildMeta(meta));
             io.Add(() => _db.RemoveGuildMember(gid, target));
+
+            // P1：通知被踢的人
+            string guildName = g.Name ?? "";
+            io.Add(() => NotifyPlayer(target, NotifyKind.GuildKicked, $"你被移出公会 {guildName}", gid));
 
             return (GuildView(g), io);
         }).ConfigureAwait(false);
@@ -748,6 +795,7 @@ public sealed class CenterService : IDisposable
                 Name = m.Name ?? "",
                 Position = m.Position,
                 Contribution = m.Contribution,
+                Online = _online.Contains(m.PlayerId),
             }).ToArray();
 
             return view;
@@ -808,6 +856,10 @@ public sealed class CenterService : IDisposable
             if (_friends.TryGetValue(pid, out var set) && set.Contains(req.TargetPid))
                 return ((IMessage)new ResFriend { Code = 0, Message = "已经是好友" }, io);
 
+            // 对方把我拉黑了：直接拒绝，别让他收到骚扰申请
+            if (_blocks.TryGetValue(req.TargetPid, out var blockedByTarget) && blockedByTarget.Contains(pid))
+                return ((IMessage)new ResFriend { Code = ErrorCode.NoPermission, Message = "对方已屏蔽" }, io);
+
             var bucket = GetFriendApplyBucket(req.TargetPid);
             if (bucket.ContainsKey(pid))
                 return ((IMessage)new ResFriend { Code = 0, Message = "已申请，等待对方同意" }, io);
@@ -830,6 +882,13 @@ public sealed class CenterService : IDisposable
             Interlocked.Increment(ref _applyOps);
 
             io.Add(() => _db.SaveFriendApply(apply));
+
+            // P1：通知对方（走 Chat 推送总线；对方不在线就丢弃）
+            long applicant = pid;
+            string applicantName = apply.Name ?? "";
+            long targetPid = req.TargetPid;
+            io.Add(() => NotifyPlayer(targetPid, NotifyKind.FriendApply,
+                $"{applicantName} 申请加你为好友", applicant));
 
             return ((IMessage)new ResFriend { Code = 0, Message = "已发送好友申请" }, io);
         });
@@ -865,6 +924,8 @@ public sealed class CenterService : IDisposable
             long me = pid, other = req.TargetPid;
             io.Add(() => _db.AddFriendDb(me, other));
             io.Add(() => _db.AddFriendDb(other, me));
+
+            io.Add(() => NotifyPlayer(other, NotifyKind.FriendAccepted, "你的好友申请已通过", me));
 
             return ((IMessage)new ResFriend { Code = 0, Message = "已成为好友" }, io);
         });
@@ -919,12 +980,16 @@ public sealed class CenterService : IDisposable
             {
                 bool hasName = TryGetName(id, out string name, out int level);
 
+                string remark = "";
+                if (_remarks.TryGetValue(pid, out var rd) && rd.TryGetValue(id, out var r)) remark = r;
+
                 list.Add(new FriendInfo
                 {
                     PlayerId = id,
                     Name = hasName ? name : "",
                     Level = level,
                     Online = _online.Contains(id),
+                    Remark = remark,
                 });
             }
 
@@ -960,6 +1025,83 @@ public sealed class CenterService : IDisposable
             if (friends[i].Level <= 0) friends[i].Level = p.level;
         }
     }
+
+    // ---------------- P1：好友备注 / 社交黑名单 ----------------
+
+    private Task<IMessage> FriendRemarkAsync(long pid, ReqFriendRemark req)
+        => RunStateAsync(() =>
+        {
+            var io = new List<Action>();
+
+            if (req.TargetPid <= 0 || req.TargetPid == pid)
+                return ((IMessage)new ResFriend { Code = ErrorCode.InvalidParam, Message = "目标非法" }, io);
+
+            if (!_friends.TryGetValue(pid, out var set) || !set.Contains(req.TargetPid))
+                return ((IMessage)new ResFriend { Code = ErrorCode.NotFound, Message = "不是好友" }, io);
+
+            string remark = (req.Remark ?? "").Trim();
+            if (remark.Length > 16) remark = remark.Substring(0, 16);
+
+            if (!_remarks.TryGetValue(pid, out var d))
+            {
+                d = new Dictionary<long, string>();
+                _remarks[pid] = d;
+            }
+
+            if (string.IsNullOrEmpty(remark)) d.Remove(req.TargetPid);
+            else d[req.TargetPid] = remark;
+
+            long me = pid, target = req.TargetPid;
+            io.Add(() => _db.SaveFriendRemark(me, target, remark));
+
+            return ((IMessage)new ResFriend { Code = 0, Message = "已保存" }, io);
+        });
+
+    private Task<IMessage> FriendBlockAsync(long pid, ReqFriendBlock req)
+        => RunStateAsync(() =>
+        {
+            var io = new List<Action>();
+
+            if (req.TargetPid <= 0 || req.TargetPid == pid)
+                return ((IMessage)new ResFriend { Code = ErrorCode.InvalidParam, Message = "目标非法" }, io);
+
+            if (!_blocks.TryGetValue(pid, out var set))
+            {
+                set = new HashSet<long>();
+                _blocks[pid] = set;
+            }
+
+            const int MaxBlocks = 200;
+
+            if (req.Block)
+            {
+                if (set.Count >= MaxBlocks && !set.Contains(req.TargetPid))
+                    return ((IMessage)new ResFriend { Code = ErrorCode.InvalidParam, Message = "黑名单已满" }, io);
+                set.Add(req.TargetPid);
+            }
+            else
+            {
+                set.Remove(req.TargetPid);
+                if (set.Count == 0) _blocks.Remove(pid);
+            }
+
+            long me = pid, target = req.TargetPid;
+            bool block = req.Block;
+            io.Add(() => { if (block) _db.AddSocialBlockDb(me, target); else _db.RemoveSocialBlockDb(me, target); });
+
+            return ((IMessage)new ResFriend { Code = 0, Message = block ? "已拉黑" : "已取消拉黑" }, io);
+        });
+
+    private Task<IMessage> FriendBlockListAsync(long pid, ReqFriendBlockList _)
+        => _state.RunAsync<IMessage>(() =>
+        {
+            if (!_blocks.TryGetValue(pid, out var set) || set.Count == 0)
+                return new ResSocialBlocks { Code = 0, TargetPids = Array.Empty<long>() };
+
+            var arr = new long[set.Count];
+            set.CopyTo(arr);
+            return new ResSocialBlocks { Code = 0, TargetPids = arr };
+        });
 
     private void AddFriend(long a, long b)
     {

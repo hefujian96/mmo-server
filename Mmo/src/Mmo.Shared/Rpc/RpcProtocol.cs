@@ -104,6 +104,15 @@ public enum RpcMethod : int
     /// <summary>网关 → Center：玩家上下线通知（单向下发，好友列表的在线状态靠它）。</summary>
     FriendOnline = 206,
 
+    /// <summary>好友备注。</summary>
+    FriendRemark = 207,
+
+    /// <summary>社交黑名单：拉黑/取消。</summary>
+    FriendBlock = 208,
+
+    /// <summary>社交黑名单列表。</summary>
+    FriendBlockList = 209,
+
     // ---- Center: 队伍（P0） ----
     TeamCreate = 801,
     TeamInvite = 802,
@@ -169,6 +178,9 @@ public enum RpcMethod : int
     /// <summary>每日首登奖励。</summary>
     DailyLogin = 1020,
 
+    /// <summary>玩家战力快照（Battle 用；Base 是属性唯一来源）。</summary>
+    PlayerStats = 1021,
+
     // ---- Scene----
     EnterScene = 2001,
     LeaveScene = 2002,
@@ -189,6 +201,27 @@ public enum RpcMethod : int
 
     /// <summary>场景 → 网关：反向批量推送。</summary>
     GatewayPush = 2100,
+
+    // ---- Activity ----
+    /// <summary>活动列表（Activity 服务）。</summary>
+    ActivityList = 901,
+
+    // ---- Battle（异步竞技场）----
+    /// <summary>竞技场信息（积分/段位/可挑战列表）。</summary>
+    ArenaInfo = 931,
+
+    /// <summary>竞技场挑战（结算输赢/积分/奖励）。</summary>
+    ArenaChallenge = 932,
+
+    // ---- Life ----
+    /// <summary>Life：我的时装/坐骑/宠物。</summary>
+    LifeInfo = 921,
+
+    /// <summary>Life：解锁（消耗券）。</summary>
+    LifeUnlock = 922,
+
+    /// <summary>Life：装备。</summary>
+    LifeEquip = 923,
 
     // ---- Chat ----
     ChatSend = 601,
@@ -217,6 +250,9 @@ public enum RpcMethod : int
 
     /// <summary>网关 → Chat：查自己的黑名单。</summary>
     ChatBlockList = 610,
+
+    /// <summary>任意服务 → Chat：按 pid 推一条已编码的消息（推送总线）。</summary>
+    ChatPush = 611,
 
     // ---- Line（场景分片/线路由服务）----
     /// <summary>场景进程注册/续约：SceneKey、MapId、LineId、Host、Port、Capacity。</summary>

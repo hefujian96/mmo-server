@@ -110,6 +110,8 @@ public sealed class ChatService : IDisposable
     private long _filtered;
     private long _blockedRejects;
     private long _announcements;
+    private long _rawPushed;
+    private long _rawPushMissed;
 
     private volatile int _mutedCount;
 
@@ -167,7 +169,7 @@ public sealed class ChatService : IDisposable
         $"online={_routeCount} gateways={_gatewayCount} guildMembers={_guildMemberCount} guildVer={Interlocked.Read(ref _guildVersion)} " +
         $"world={Interlocked.Read(ref _msgsWorld)} scene={Interlocked.Read(ref _msgsScene)} " +
         $"guild={Interlocked.Read(ref _msgsGuild)} private={Interlocked.Read(ref _msgsPrivate)} " +
-        $"system={Interlocked.Read(ref _msgsSystem)} " +
+        $"system={Interlocked.Read(ref _msgsSystem)} rawPush={Interlocked.Read(ref _rawPushed)} rawMiss={Interlocked.Read(ref _rawPushMissed)} " +
         $"reject={Interlocked.Read(ref _rejected)} dedupe={Interlocked.Read(ref _dedupeHits)} " +
         $"throttle={Interlocked.Read(ref _throttled)} mutedReject={Interlocked.Read(ref _mutedRejects)} " +
         $"mutedNow={_mutedCount} filtered={Interlocked.Read(ref _filtered)} " +
@@ -190,6 +192,9 @@ public sealed class ChatService : IDisposable
 
         // Center → Chat：公会成员全量分片。
         _rpc.Register(RpcMethod.ChatGuildSync, HandleGuildSync);
+
+        // 推送总线：任意服务 → Chat → 网关 → 指定玩家
+        _rpc.Register(RpcMethod.ChatPush, HandleRawPush);
 
         // P1 治理
         _rpc.Register(RpcMethod.ChatBlock, env => GlobalRpc.HandleAsync<ReqChatBlock>(env, ChatBlockAsync));
@@ -886,6 +891,36 @@ public sealed class ChatService : IDisposable
     //  公会成员同步（Center → Chat）
     // =================================================================
 
+    /// <summary>推送总线：一条已编码的消息推给指定玩家（玩家不在线就丢弃计数）。</summary>
+    private RpcEnvelope HandleRawPush(RpcEnvelope env)
+    {
+        var req = RpcCodec.Deserialize<RpcChatPush>(env.Payload);
+        if (req == null || req.PlayerId <= 0 || req.MsgId == 0 || req.Body == null || req.Body.Length == 0)
+            return new RpcEnvelope { Code = ErrorCode.InvalidParam };
+
+        _state.Post(() => DispatchRawPush(req));
+        return new RpcEnvelope { Code = 0 };
+    }
+
+    /// <summary>只在 actor 线程执行：查路由 → 生成一条定向投递计划。</summary>
+    private void DispatchRawPush(RpcChatPush req)
+    {
+        if (!_routes.TryGetValue(req.PlayerId, out var r) || !TryEndpoint(r.Host, r.Port, out var ep))
+        {
+            Interlocked.Increment(ref _rawPushMissed);
+            return;
+        }
+
+        Interlocked.Increment(ref _rawPushed);
+
+        var plan = new ChatDelivery { RawMsgId = req.MsgId, RawBody = req.Body };
+        plan.Targets = new List<(ChatEndpoint, List<long>)>(1)
+        {
+            (ep, new List<long> { req.PlayerId }),
+        };
+
+        _egress.Post(plan);
+    }
     private void ApplyGuildChunk(RpcGuildSyncChunk chunk)
     {
         // 版本变了：丢弃上一轮没拼完的分片，重新开始。

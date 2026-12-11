@@ -588,6 +588,123 @@ ON DUPLICATE KEY UPDATE name=VALUES(name)";
         catch (Exception ex) { Log.Warn($"[center] DeleteFriendApply 失败：{ex.Message}"); }
     }
 
+    // ---------------- 好友备注 / 社交黑名单（P1） ----------------
+
+    public void LoadFriendRemarks(Dictionary<long, Dictionary<long, string>> remarks)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT pid,friendPid,remark FROM friend_remark";
+
+            int n = 0;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                long pid = r.GetInt64(0), fid = r.GetInt64(1);
+                string remark = r.IsDBNull(2) ? "" : r.GetString(2);
+
+                if (!remarks.TryGetValue(pid, out var d))
+                {
+                    d = new Dictionary<long, string>();
+                    remarks[pid] = d;
+                }
+
+                d[fid] = remark;
+                n++;
+            }
+
+            if (n > 0) Log.Info($"[center] 载入好友备注 {n} 条");
+        }
+        catch (Exception ex) { Log.Warn($"[center] 载入好友备注失败：{ex.Message}"); }
+    }
+
+    public void SaveFriendRemark(long pid, long friendPid, string remark)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+
+            if (string.IsNullOrEmpty(remark))
+            {
+                cmd.CommandText = "DELETE FROM friend_remark WHERE pid=@p AND friendPid=@f";
+            }
+            else
+            {
+                cmd.CommandText = @"INSERT INTO friend_remark (pid,friendPid,remark,updatedAt) VALUES (@p,@f,@r,@t)
+ON DUPLICATE KEY UPDATE remark=VALUES(remark), updatedAt=VALUES(updatedAt)";
+                cmd.Parameters.AddWithValue("@r", remark);
+                cmd.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            }
+
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.Parameters.AddWithValue("@f", friendPid);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] SaveFriendRemark 失败：{ex.Message}"); }
+    }
+
+    public void LoadSocialBlocks(Dictionary<long, HashSet<long>> blocks)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT pid,targetPid FROM social_block";
+
+            int n = 0;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                long pid = r.GetInt64(0), target = r.GetInt64(1);
+
+                if (!blocks.TryGetValue(pid, out var set))
+                {
+                    set = new HashSet<long>();
+                    blocks[pid] = set;
+                }
+
+                set.Add(target);
+                n++;
+            }
+
+            if (n > 0) Log.Info($"[center] 载入社交黑名单 {n} 条");
+        }
+        catch (Exception ex) { Log.Warn($"[center] 载入社交黑名单失败：{ex.Message}"); }
+    }
+
+    public void AddSocialBlockDb(long pid, long targetPid)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"INSERT INTO social_block (pid,targetPid,createdAt) VALUES (@p,@t,@c)
+ON DUPLICATE KEY UPDATE createdAt=createdAt";
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.Parameters.AddWithValue("@t", targetPid);
+            cmd.Parameters.AddWithValue("@c", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] AddSocialBlock 失败：{ex.Message}"); }
+    }
+
+    public void RemoveSocialBlockDb(long pid, long targetPid)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM social_block WHERE pid=@p AND targetPid=@t";
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.Parameters.AddWithValue("@t", targetPid);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Log.Warn($"[center] RemoveSocialBlock 失败：{ex.Message}"); }
+    }
+
     // ---------------- 拍卖（Trade） ----------------
 
     /// <summary>启动加载在售/历史拍卖（最多 2 万条，避免大表拖慢启动）。</summary>

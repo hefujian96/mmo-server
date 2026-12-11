@@ -41,6 +41,19 @@ public sealed class MessageRegistry
         r.Add(Msg.ReqAuth, typeof(ReqAuth));
         r.Add(Msg.ResAuth, typeof(ResAuth));
         r.Add(Msg.NotifyKick, typeof(NotifyKick));
+        r.Add(Msg.ResNotify, typeof(ResNotify));
+        r.Add(Msg.ReqActivityList, typeof(ReqActivityList));
+        r.Add(Msg.ResActivityList, typeof(ResActivityList));
+        r.Add(Msg.ReqLifeInfo, typeof(ReqLifeInfo));
+        r.Add(Msg.ResLifeInfo, typeof(ResLife));
+        r.Add(Msg.ReqLifeUnlock, typeof(ReqLifeUnlock));
+        r.Add(Msg.ResLifeUnlock, typeof(ResLife));
+        r.Add(Msg.ReqLifeEquip, typeof(ReqLifeEquip));
+        r.Add(Msg.ResLifeEquip, typeof(ResLife));
+        r.Add(Msg.ReqArenaInfo, typeof(ReqArenaInfo));
+        r.Add(Msg.ResArenaInfo, typeof(ResArena));
+        r.Add(Msg.ReqArenaChallenge, typeof(ReqArenaChallenge));
+        r.Add(Msg.ResArenaChallenge, typeof(ResArenaResult));
         r.Add(Msg.ReqDebugGrantItem, typeof(RpcAddItemReq));
         r.Add(Msg.ResDebugGrantItem, typeof(RpcAck));
 
@@ -126,6 +139,12 @@ public sealed class MessageRegistry
         r.Add(Msg.ResFriendApprove, typeof(ResFriend));
         r.Add(Msg.ReqFriendApplyList, typeof(ReqFriendApplyList));
         r.Add(Msg.ResFriendApplyList, typeof(ResFriendApplies));
+        r.Add(Msg.ReqFriendRemark, typeof(ReqFriendRemark));
+        r.Add(Msg.ResFriendRemark, typeof(ResFriend));
+        r.Add(Msg.ReqFriendBlock, typeof(ReqFriendBlock));
+        r.Add(Msg.ResFriendBlock, typeof(ResFriend));
+        r.Add(Msg.ReqFriendBlockList, typeof(ReqFriendBlockList));
+        r.Add(Msg.ResFriendBlockList, typeof(ResSocialBlocks));
 
         r.Add(Msg.ReqGuildCreate, typeof(ReqGuildCreate));
         r.Add(Msg.ResGuildCreate, typeof(ResGuild));

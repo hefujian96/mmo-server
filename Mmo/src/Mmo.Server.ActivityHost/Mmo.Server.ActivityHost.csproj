@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Mmo.Server.ActivityHost</AssemblyName>
+    <RootNamespace>Mmo.Server.ActivityHost</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Mmo.Shared\Mmo.Shared.csproj" />
+    <ProjectReference Include="..\Mmo.Core\Mmo.Core.csproj" />
+    <!-- 复用 IPlayerStore（player_daily 每日标记）和 StoreFactory -->
+    <ProjectReference Include="..\Mmo.Server.Core\Mmo.Server.Core.csproj" />
+  </ItemGroup>
+</Project>

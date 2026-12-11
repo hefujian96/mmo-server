@@ -1,0 +1,22 @@
+{
+  "// Activity 服务配置（活动日历）。StartAt/EndAt 是 Unix 秒，0 = 不限": "",
+  "// State 由服务端算：0 未开始 / 1 进行中 / 2 已结束": "",
+  "DailyResetHour": 5,
+
+  "Activities": [
+    {
+      "Id": 1,
+      "Name": "每日签到",
+      "Desc": "每天签到领 200 金币 + 1 个血瓶",
+      "StartAt": 0,
+      "EndAt": 0
+    },
+    {
+      "Id": 2,
+      "Name": "每日首登",
+      "Desc": "每天第一次进游戏领 100 金币",
+      "StartAt": 0,
+      "EndAt": 0
+    }
+  ]
+}

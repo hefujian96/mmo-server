@@ -394,3 +394,48 @@ public sealed class RpcChatAnnounce : IMessage
 {
     [ProtoMember(1)] public string Content { get; set; } = "";
 }
+
+// =====================================================================
+//  推送总线：任意服务 → Chat → 网关 → 指定玩家
+// =====================================================================
+
+/// <summary>
+/// 按 pid 推送一条**已经编码好**的消息。
+/// <para>
+/// 为什么把编码留给调用方：Chat 不该认识业务消息（通知/邮件提示/活动开奖都是别人的协议）。
+/// 调用方用 <c>RpcCodec.Serialize(msg)</c> 编码，Chat 只负责查路由 + 交给网关。
+/// </para>
+/// </summary>
+[ProtoContract]
+public sealed class RpcChatPush : IMessage
+{
+    [ProtoMember(1)] public long PlayerId { get; set; }
+
+    /// <summary>客户端消息号（例如 <see cref="Mmo.Shared.Protocol.Msg.ResNotify"/>）。</summary>
+    [ProtoMember(2)] public uint MsgId { get; set; }
+
+    /// <summary>已编码的消息体（不含帧头）。</summary>
+    [ProtoMember(3)] public byte[] Body { get; set; }
+}
+
+// =====================================================================
+//  P2：Battle 服务需要的玩家战力快照（Base 是属性唯一来源）
+// =====================================================================
+
+[ProtoContract]
+public sealed class RpcPlayerStatsReq : IMessage
+{
+    [ProtoMember(1)] public long PlayerId { get; set; }
+}
+
+[ProtoContract]
+public sealed class RpcPlayerStatsResp : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public long PlayerId { get; set; }
+    [ProtoMember(3)] public string Name { get; set; } = "";
+    [ProtoMember(4)] public int Level { get; set; }
+    [ProtoMember(5)] public int Attack { get; set; }
+    [ProtoMember(6)] public int Defense { get; set; }
+    [ProtoMember(7)] public int MaxHp { get; set; }
+}

@@ -1,0 +1,15 @@
+{
+  "// Life 服务配置：时装(1) / 坐骑(2) / 宠物(3)": "",
+  "// TicketTid = 解锁需要消耗的券（在 Configs/items.json 里，type=3 材料）": "",
+
+  "Items": [
+    { "Kind": 1, "ItemId": 101, "Name": "素雪长衫", "Desc": "时装·冬", "TicketTid": 6001 },
+    { "Kind": 1, "ItemId": 102, "Name": "赤霞外袍", "Desc": "时装·夏", "TicketTid": 6001 },
+
+    { "Kind": 2, "ItemId": 201, "Name": "青骢马",   "Desc": "坐骑·陆地速度 +30%", "TicketTid": 6002 },
+    { "Kind": 2, "ItemId": 202, "Name": "踏云驹",   "Desc": "坐骑·陆地速度 +45%", "TicketTid": 6002 },
+
+    { "Kind": 3, "ItemId": 301, "Name": "雪貂",     "Desc": "宠物·跟随", "TicketTid": 6003 },
+    { "Kind": 3, "ItemId": 302, "Name": "火狐",     "Desc": "宠物·跟随", "TicketTid": 6003 }
+  ]
+}

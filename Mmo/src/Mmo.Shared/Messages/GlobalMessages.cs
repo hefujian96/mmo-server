@@ -95,6 +95,9 @@ public sealed class GuildMemberInfo
     [ProtoMember(2)] public string Name { get; set; }
     [ProtoMember(3)] public byte Position { get; set; }
     [ProtoMember(4)] public long Contribution { get; set; }
+
+    /// <summary>P1：公会在线名单（网关上下线通知维护）。</summary>
+    [ProtoMember(5)] public bool Online { get; set; }
 }
 
 [ProtoContract]
@@ -178,6 +181,9 @@ public sealed class FriendInfo
 
     /// <summary>等级（批量资料补齐；0 = 未知）。</summary>
     [ProtoMember(4)] public int Level { get; set; }
+
+    /// <summary>P1：我给这个好友起的备注（只对自己可见）。</summary>
+    [ProtoMember(5)] public string Remark { get; set; } = "";
 }
 
 [ProtoContract]
@@ -421,6 +427,12 @@ public sealed class ShopItem
     [ProtoMember(2)] public int Price { get; set; }
     [ProtoMember(3)] public int Num { get; set; } = 1;
     [ProtoMember(4)] public string Desc { get; set; } = "";
+
+    /// <summary>每日限购份数（0 = 不限）。</summary>
+    [ProtoMember(5)] public int DailyLimit { get; set; }
+
+    /// <summary>今天已买份数（客户端用来置灰）。</summary>
+    [ProtoMember(6)] public int BoughtToday { get; set; }
 }
 
 [ProtoContract]
@@ -506,4 +518,201 @@ public sealed class ResEquipStrengthen : IMessage
     [ProtoMember(4)] public long Cost { get; set; }
     [ProtoMember(5)] public long Coin { get; set; }
     [ProtoMember(6)] public string Message { get; set; } = "";
+}
+
+// =====================================================================
+//  P1：社交闭环（备注 / 黑名单）
+// =====================================================================
+
+/// <summary>给好友改备注（只对自己可见）。空字符串 = 清除备注。</summary>
+[ProtoContract]
+public sealed class ReqFriendRemark : IMessage
+{
+    [ProtoMember(1)] public long TargetPid { get; set; }
+    [ProtoMember(2)] public string Remark { get; set; } = "";
+}
+
+/// <summary>拉黑 / 取消拉黑（社交黑名单，屏蔽好友申请、公会邀请、陌生人私聊入口）。</summary>
+[ProtoContract]
+public sealed class ReqFriendBlock : IMessage
+{
+    [ProtoMember(1)] public long TargetPid { get; set; }
+    [ProtoMember(2)] public bool Block { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqFriendBlockList : IMessage
+{
+}
+
+[ProtoContract]
+public sealed class ResSocialBlocks : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public long[] TargetPids { get; set; }
+    [ProtoMember(3)] public string Message { get; set; } = "";
+}
+
+// =====================================================================
+//  P1：通用通知（System 模块，服务端主动下发）
+// =====================================================================
+
+/// <summary>通知类型（客户端的提示/红点按它分类）。</summary>
+public static class NotifyKind
+{
+    public const int FriendApply = 1;        // 有人加你好友        Arg1 = 申请人 pid
+    public const int FriendAccepted = 2;     // 好友申请被同意      Arg1 = 对方 pid
+    public const int FriendRejected = 3;     // 好友申请被拒绝      Arg1 = 对方 pid
+    public const int GuildApplyReceived = 4; // 公会有入会申请      Arg1 = 申请人 pid
+    public const int GuildApproved = 5;      // 入会申请通过        Arg1 = 公会 id
+    public const int GuildRejected = 6;      // 入会申请被拒        Arg1 = 公会 id
+    public const int GuildKicked = 7;        // 被踢出公会          Arg1 = 公会 id
+    public const int FriendOnline = 8;       // 好友上线            Arg1 = 对方 pid
+    public const int AppearanceChanged = 9;  // 外观变更            Arg1 = kind, Arg2 = itemId
+}
+
+/// <summary>
+/// 服务端主动通知。走 **Chat 的按 pid 推送总线**（复用在线路由表），
+/// 所以任何服务（Center/Activity/…）都能给某个在线玩家发一条提示。
+/// </summary>
+[ProtoContract]
+public sealed class ResNotify : IMessage
+{
+    [ProtoMember(1)] public int Kind { get; set; }
+    [ProtoMember(2)] public string Text { get; set; } = "";
+    [ProtoMember(3)] public long Arg1 { get; set; }
+    [ProtoMember(4)] public long Arg2 { get; set; }
+}
+
+// =====================================================================
+//  P1：Activity 服务（活动列表）
+// =====================================================================
+
+[ProtoContract]
+public sealed class ActivityInfo
+{
+    [ProtoMember(1)] public int Id { get; set; }
+    [ProtoMember(2)] public string Name { get; set; } = "";
+    [ProtoMember(3)] public string Desc { get; set; } = "";
+
+    /// <summary>0 未开始 / 1 进行中 / 2 已结束。</summary>
+    [ProtoMember(4)] public int State { get; set; }
+
+    [ProtoMember(5)] public long StartAt { get; set; }
+    [ProtoMember(6)] public long EndAt { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqActivityList : IMessage
+{
+}
+
+[ProtoContract]
+public sealed class ResActivityList : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public ActivityInfo[] Activities { get; set; }
+    [ProtoMember(3)] public string Message { get; set; } = "";
+}
+
+// =====================================================================
+//  P1：Life 服务（时装 / 坐骑 / 宠物 / 图鉴）
+// =====================================================================
+
+[ProtoContract]
+public sealed class LifeItem
+{
+    /// <summary>1 = 时装，2 = 坐骑，3 = 宠物。</summary>
+    [ProtoMember(1)] public int Kind { get; set; }
+
+    [ProtoMember(2)] public int ItemId { get; set; }
+    [ProtoMember(3)] public string Name { get; set; } = "";
+    [ProtoMember(4)] public string Desc { get; set; } = "";
+    [ProtoMember(5)] public bool Owned { get; set; }
+    [ProtoMember(6)] public bool Equipped { get; set; }
+
+    /// <summary>解锁需要的券 tid（客户端提示用）。</summary>
+    [ProtoMember(7)] public int TicketTid { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqLifeInfo : IMessage
+{
+}
+
+[ProtoContract]
+public sealed class ResLife : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public LifeItem[] Items { get; set; }
+    [ProtoMember(3)] public string Message { get; set; } = "";
+}
+
+[ProtoContract]
+public sealed class ReqLifeUnlock : IMessage
+{
+    [ProtoMember(1)] public int Kind { get; set; }
+    [ProtoMember(2)] public int ItemId { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqLifeEquip : IMessage
+{
+    [ProtoMember(1)] public int Kind { get; set; }
+    [ProtoMember(2)] public int ItemId { get; set; }
+}
+
+// =====================================================================
+//  P2：Battle 服务（异步竞技场）
+// =====================================================================
+
+[ProtoContract]
+public sealed class ArenaOpponent
+{
+    [ProtoMember(1)] public long PlayerId { get; set; }
+    [ProtoMember(2)] public string Name { get; set; } = "";
+    [ProtoMember(3)] public int Level { get; set; }
+
+    /// <summary>战力快照（客户端用来判断打不打得过）。</summary>
+    [ProtoMember(4)] public long Power { get; set; }
+
+    [ProtoMember(5)] public int Score { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqArenaInfo : IMessage
+{
+}
+
+[ProtoContract]
+public sealed class ResArena : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public int Score { get; set; }
+    [ProtoMember(3)] public int MyRank { get; set; }
+    [ProtoMember(4)] public int Wins { get; set; }
+    [ProtoMember(5)] public int Losses { get; set; }
+    [ProtoMember(6)] public int ChallengesLeft { get; set; }
+    [ProtoMember(7)] public ArenaOpponent[] Opponents { get; set; }
+    [ProtoMember(8)] public string Message { get; set; } = "";
+}
+
+[ProtoContract]
+public sealed class ReqArenaChallenge : IMessage
+{
+    [ProtoMember(1)] public long TargetPid { get; set; }
+}
+
+[ProtoContract]
+public sealed class ResArenaResult : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public bool Win { get; set; }
+    [ProtoMember(3)] public int Score { get; set; }
+    [ProtoMember(4)] public int ScoreDelta { get; set; }
+    [ProtoMember(5)] public int MyRank { get; set; }
+    [ProtoMember(6)] public long RewardCoin { get; set; }
+    [ProtoMember(7)] public int ChallengesLeft { get; set; }
+    [ProtoMember(8)] public string Log { get; set; } = "";
+    [ProtoMember(9)] public string Message { get; set; } = "";
 }
