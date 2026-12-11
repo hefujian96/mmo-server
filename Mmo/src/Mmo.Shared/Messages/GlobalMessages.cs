@@ -425,7 +425,7 @@ public sealed class ShopItem
 {
     [ProtoMember(1)] public int Tid { get; set; }
     [ProtoMember(2)] public int Price { get; set; }
-    [ProtoMember(3)] public int Num { get; set; } = 1;
+    [ProtoMember(3), System.ComponentModel.DefaultValue(1)] public int Num { get; set; } = 1;
     [ProtoMember(4)] public string Desc { get; set; } = "";
 
     /// <summary>每日限购份数（0 = 不限）。</summary>
@@ -454,7 +454,7 @@ public sealed class ReqShopBuy : IMessage
     [ProtoMember(1)] public int Tid { get; set; }
 
     /// <summary>买几份（每份 Num 个），1~99。</summary>
-    [ProtoMember(2)] public int Num { get; set; } = 1;
+    [ProtoMember(2), System.ComponentModel.DefaultValue(1)] public int Num { get; set; } = 1;
 }
 
 [ProtoContract]

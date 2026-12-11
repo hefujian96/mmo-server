@@ -260,6 +260,8 @@ public sealed class TradeService : IDisposable
             _auctions[a.Id] = a;
             io.Add(() => SaveAuctionTracked(a.Clone()));
 
+            Interlocked.Increment(ref _auctionOps);
+
             return ((IMessage)new ResAuction { Code = 0, AuctionId = a.Id }, io);
         }).ConfigureAwait(false);
     }
@@ -299,6 +301,8 @@ public sealed class TradeService : IDisposable
                 io.Add(() => SaveMailTracked(c1));
                 io.Add(() => SaveMailTracked(c2));
 
+            Interlocked.Increment(ref _auctionOps);
+
                 Log.Info($"[trade] auction {a.Id} sold: seller={a.SellerPid} buyer={pid} price={a.Price} tax={a.Price - income}");
 
                 return ((IMessage)new ResAuction { Code = 0, AuctionId = a.Id }, io);
@@ -328,6 +332,8 @@ public sealed class TradeService : IDisposable
             var mail = NewMail(a.SellerPid, 0, "拍卖下架", "物品已退回", 0, a.Tid, a.Num, a.InstanceId);
             var mc = mail.Clone();
             io.Add(() => SaveMailTracked(mc));
+
+            Interlocked.Increment(ref _auctionOps);
 
             return ((IMessage)new ResAuction { Code = 0, AuctionId = a.Id }, io);
         });
