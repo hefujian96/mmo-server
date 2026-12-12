@@ -37,6 +37,10 @@ public sealed class RpcEnterSceneResp : IMessage
     [ProtoMember(3)] public int SceneId { get; set; }
     [ProtoMember(4)] public float X { get; set; }
     [ProtoMember(5)] public float Z { get; set; }
+    [ProtoMember(6)] public int Hp { get; set; }
+    [ProtoMember(7)] public int MaxHp { get; set; }
+    [ProtoMember(8)] public int Mp { get; set; }
+    [ProtoMember(9)] public int MaxMp { get; set; }
 }
 
 [ProtoContract]
@@ -88,6 +92,7 @@ public sealed class GatewayPushItem
 
     /// <summary>payload 的真实长度（Body 可能是池里租来的更大缓冲，0 表示等于 Body.Length）。</summary>
     [ProtoMember(4)] public int BodyLen { get; set; }
+    [ProtoMember(5)] public long SessionEpoch { get; set; }
 
     /// <summary>入队时刻（TickCount64），只用于场景侧统计积压年龄，不上线。</summary>
     public long EnqueuedMs;

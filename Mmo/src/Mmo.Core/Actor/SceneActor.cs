@@ -8,12 +8,14 @@ namespace Mmo.Core.Actor;
 /// <summary>投递给场景的消息。只放 id 和值，不放活对象引用。</summary>
 public readonly struct SceneMessage
 {
+    public readonly long SessionEpoch;
     public readonly int Kind;
     public readonly long PlayerId;
     public readonly object Payload;
 
-    public SceneMessage(int kind, long playerId, object payload = null)
+    public SceneMessage(int kind, long playerId, object payload = null, long sessionEpoch = 0)
     {
+        SessionEpoch = sessionEpoch;
         Kind = kind;
         PlayerId = playerId;
         Payload = payload;

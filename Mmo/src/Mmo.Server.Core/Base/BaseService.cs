@@ -155,7 +155,8 @@ public sealed class BaseService : IBaseService
         return list;
     }
 
-    public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId)    {
+    public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId, long sessionEpoch = 0)
+    {
         var p = await LoadPlayerAsync(playerId).ConfigureAwait(false);
         if (p == null) return null;
 
@@ -185,7 +186,7 @@ public sealed class BaseService : IBaseService
         };
     }
 
-    public void MarkOffline(long playerId)
+    public void MarkOffline(long playerId, long sessionEpoch = 0)
     {
         // 下线数据由 DataService 落盘；这里只清临时锁并记日志。
         _gates.TryRemove(playerId, out _);

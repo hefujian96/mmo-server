@@ -87,7 +87,7 @@ public sealed class Launcher
         // ---- 场景反向推送入口 + 聊天频道事件入口 ----
         // 两者共用 7002：都是"服务端 → 这台网关"的内部 RPC，只是处理器不同。
         _pushServer = new GatewayPushServer(_cfg.GatewayRpcPort,
-            (pid, msgId, body, bodyLen) => _gateway.PushRaw(pid, msgId, body, bodyLen),
+            _gateway.PushRaw,
             evt => _gateway.OnChatBroadcast(evt));
         _pushServer.Start();
 
@@ -171,7 +171,7 @@ public sealed class Launcher
                 if (wall - s.LastSceneTouchMs >= Mmo.Shared.Common.MmoConst.SceneTouchIntervalMs)
                 {
                     s.LastSceneTouchMs = wall;
-                    try { if (s.SceneHost != null) _sceneRouter.For(s.SceneHost, s.ScenePort).Touch(s.PlayerId, s.SceneKey); } catch { }
+                    _ = _gateway.RefreshSessionAsync(s);
                 }
 
                 long drops = s.Conn.DroppedFrames;
@@ -200,7 +200,7 @@ public sealed class Launcher
                 if (level == s.CongestionLevel) continue;
 
                 s.CongestionLevel = level;
-                try { if (s.SceneHost != null) _sceneRouter.For(s.SceneHost, s.ScenePort).SetCongestion(s.PlayerId, level, s.SceneKey); } catch { }
+                try { if (s.SceneHost != null) _sceneRouter.For(s.SceneHost, s.ScenePort).SetCongestion(s.PlayerId, level, s.SceneKey, s.SessionEpoch); } catch { }
             }
         }
     }

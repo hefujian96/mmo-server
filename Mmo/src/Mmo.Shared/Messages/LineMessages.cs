@@ -34,6 +34,13 @@ public sealed class RpcLineAssignReq : IMessage
     [ProtoMember(2)] public int MapId { get; set; }
 }
 
+[ProtoContract]
+public sealed class RpcLineReleaseReq : IMessage
+{
+    [ProtoMember(1)] public long PlayerId { get; set; }
+    [ProtoMember(2)] public bool Entered { get; set; }
+}
+
 /// <summary>分配结果：Code=0 表示成功。</summary>
 [ProtoContract]
 public sealed class RpcLineAssignResp : IMessage

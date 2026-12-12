@@ -2,6 +2,19 @@
 
 > 2026-12-12 · 基线 `ea960ab` · 根据[分布式架构与上线风险评审](Mmo分布式架构与上线风险评审.md)制定。编号 A～Z 对应[真实请求跟读清单](Mmo真实请求跟读清单.md)中的业务用例。
 
+## 第二批实现与验证记录
+
+S2 已接入跨网关会话版本和线路预占。实现入口为 [PlayerSessions](../Mmo/src/Mmo.Shared/Redis/PlayerSessions.cs)、[GatewayService](../Mmo/src/Mmo.Server.Gateway/GatewayService.cs)、[WorldScene](../Mmo/src/Mmo.Server.Scene/WorldScene.cs) 和 [LineReservations](../Mmo/src/Mmo.Server.Global/LineReservations.cs)。
+
+1. Base 验证角色归属成功后，通过 Redis 原子分配递增版本，保留原线路，并发布旧版本失效通知。网关每 30 秒校验并续租一次，会话有效期为 180 秒。收到接管通知时只关闭匹配的旧连接。
+2. 网关优先取原线。首次选线按已上报人数加预占数计算负载。失败释放预占，成功后等下一份人数报告消除预占，丢失回执时最多保留 8 秒。地图线程最终检查容量，满员仍可接管已有角色。
+3. SceneHost 校验登记的进程地址、地图和线路。地图线程在处理消息前校验版本，旧输入、心跳、拥塞和离场消息不得影响新实体。接管沿用 WorldId 和当前血蓝。场景下行在入队时记录版本，发送时和网关投递时再次校验。
+4. 旧版本无法释放新线路。Base 在拉取空间快照、保存位置、下线前检查当前版本。高频移动和战斗无需逐条访问 Redis。
+
+**部署和回退**　网关、Base、Line、SceneHost 和共享协议应在同一维护窗口更新。旧进程没有会话版本，升级或回退前应先排空会话。接管依赖同一分区使用同一 Redis 数据库，保持 `mmo:session:epoch` 单调递增。不可在服务运行中清空或回退该计数器。本批未实现跨地图迁移、原场景进程宕机后的自动改线、全业务 RPC 的版本隔离。
+
+**回归入口**　[SessionRegression.cs](../Mmo/tests/Mmo.SelfTest/SessionRegression.cs) 通过真实场景调度器模拟两台网关。使用独立 Redis 设置 `MMO_SELFTEST_REDIS` 后可验证并发选角、接管通知、续租、原线复用和条件释放。完整双网关客户端联调、Redis 故障切换和压测仍需单独验收。
+
 ## 首批实现与验证记录
 
 以下记录对应当前工作区。后续章节保留基线排期和全量验收条件，部分实现仍需跨进程验证。

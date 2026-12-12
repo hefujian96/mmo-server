@@ -13,6 +13,7 @@ using Mmo.Shared.Common;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
 using Mmo.Shared.Rpc;
+using Mmo.Shared.Redis;
 
 namespace Mmo.Server.SceneHost;
 
@@ -98,11 +99,13 @@ internal static class Program
         {
             long key = ((long)mapId << 32) | (uint)lineId;
 
-            var scene = new WorldScene(idx + 1, mapId: mapId, downlink: _downlink, lineIndex: lineId);
+            var scene = new WorldScene(idx + 1, mapId: mapId, downlink: _downlink, lineIndex: lineId)
+            {
+                Capacity = Math.Max(1, _capacity)
+            };
             scene.SetConfig(CombatConfig.Current);
             var svc = new SceneService(scene);
 
-            svc.OnCongestion = _downlink.SetCongestion;
             svc.OnRoute = _downlink.SetRoute;
 
             scene.OnPlayerGainExp = (pid, exp, level, levelUp) =>
@@ -115,15 +118,16 @@ internal static class Program
                     new RpcAddItemReq { Tid = tid, Num = num, InstanceId = instId, Reason = "monster_drop" },
                     2000, true, RpcCodec.MakeOpId(pid, 0, Trace.Next())));
 
-            scene.OnPlayerLeft = (pid, map, x, z) =>
+            scene.OnPlayerLeft = (pid, map, x, z, epoch) =>
                 _baseEgress.Post(async () =>
                 {
+                    if (!await PlayerSessions.Live.ReleaseRouteAsync(pid, epoch).ConfigureAwait(false)) return;
                     await RpcClient.For("base").CallAsync(RpcMethod.SavePosition,
                         new RpcSavePosReq { MapId = map, X = x, Z = z }, 2000, true,
-                        RpcCodec.MakeOpId(pid, 0, Trace.Next())).ConfigureAwait(false);
+                        RpcCodec.MakeOpId(pid, 0, Trace.Next()), sessionEpoch: epoch).ConfigureAwait(false);
                     await RpcClient.For("base").CallAsync(RpcMethod.Offline,
                         new RpcOfflineReq { PlayerId = pid }, 2000, true,
-                        RpcCodec.MakeOpId(pid, 0, Trace.Next())).ConfigureAwait(false);
+                        RpcCodec.MakeOpId(pid, 0, Trace.Next()), sessionEpoch: epoch).ConfigureAwait(false);
                 });
 
             _scenes[key] = new SceneEntry
@@ -280,6 +284,14 @@ internal static class Program
         {
             var req = RpcCodec.Deserialize<RpcEnterSceneReq>(env.Payload);
 
+            if (env.SessionEpoch <= 0 || req.PlayerId != RpcCodec.PidOf(env.OpId) ||
+                string.IsNullOrWhiteSpace(req.PushHost) || req.PushPort <= 0)
+                return Ok(new RpcEnterSceneResp { Code = ErrorCode.InvalidParam });
+            var address = await PlayerSessions.Live.RouteAsync(req.PlayerId, env.SessionEpoch).ConfigureAwait(false);
+            if (address == null || address.SceneKey != env.SceneKey || address.MapId != req.MapId ||
+                address.Port != _scenePort || address.Host != _advertiseHost)
+                return Ok(new RpcEnterSceneResp { Code = ErrorCode.NoPermission });
+
             var snapshot = new Shared.Contracts.SpatialSnapshot
             {
                 PlayerId = req.PlayerId,
@@ -295,7 +307,7 @@ internal static class Program
                 Z = req.Z,
             };
 
-            var r = await Resolve(env).EnterSceneAsync(snapshot, req.PushHost, req.PushPort)
+            var r = await Resolve(env).EnterSceneAsync(snapshot, req.PushHost, req.PushPort, env.SceneKey, env.SessionEpoch)
                                      .ConfigureAwait(false);
 
             return Ok(new RpcEnterSceneResp
@@ -305,14 +317,16 @@ internal static class Program
                 SceneId = r.SceneId,
                 X = r.X,
                 Z = r.Z,
+                Hp = r.Hp, MaxHp = r.MaxHp, Mp = r.Mp, MaxMp = r.MaxMp,
             });
         });
 
-        _rpc.Register(RpcMethod.LeaveScene, env =>
+        _rpc.Register(RpcMethod.LeaveScene, async env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
+            if (!await PlayerSessions.Live.IsCurrentAsync(pid, env.SessionEpoch).ConfigureAwait(false)) return Ack();
             var req = RpcCodec.Deserialize<RpcLeaveSceneReq>(env.Payload);
-            Resolve(env).LeaveScene(pid, (LeaveReason)req.Reason);
+            Resolve(env).LeaveScene(pid, (LeaveReason)req.Reason, env.SceneKey, env.SessionEpoch);
             return Ack();
         });
 
@@ -320,7 +334,7 @@ internal static class Program
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcMoveReq>(env.Payload);
-            Resolve(env).MoveTo(pid, req.X, req.Z);
+            Resolve(env).MoveTo(pid, req.X, req.Z, env.SceneKey, env.SessionEpoch);
             return Ack();
         });
 
@@ -328,7 +342,7 @@ internal static class Program
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcCastReq>(env.Payload);
-            Resolve(env).Cast(pid, req.SkillId, req.TargetWorldId);
+            Resolve(env).Cast(pid, req.SkillId, req.TargetWorldId, env.SceneKey, env.SessionEpoch);
             return Ack();
         });
 
@@ -336,7 +350,7 @@ internal static class Program
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcTargetReq>(env.Payload);
-            Resolve(env).Attack(pid, req.TargetWorldId);
+            Resolve(env).Attack(pid, req.TargetWorldId, env.SceneKey, env.SessionEpoch);
             return Ack();
         });
 
@@ -344,7 +358,7 @@ internal static class Program
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcTargetReq>(env.Payload);
-            Resolve(env).Pickup(pid, req.TargetWorldId);
+            Resolve(env).Pickup(pid, req.TargetWorldId, env.SceneKey, env.SessionEpoch);
             return Ack();
         });
 
@@ -352,21 +366,21 @@ internal static class Program
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcTargetReq>(env.Payload);
-            Resolve(env).SetTarget(pid, req.TargetWorldId);
+            Resolve(env).SetTarget(pid, req.TargetWorldId, env.SceneKey, env.SessionEpoch);
             return Ack();
         });
 
         _rpc.Register(RpcMethod.SetCongestion, env =>
         {
             var req = RpcCodec.Deserialize<RpcCongestionReq>(env.Payload);
-            Resolve(env).SetCongestion(req.PlayerId, (byte)req.Level);
+            Resolve(env).SetCongestion(req.PlayerId, (byte)req.Level, env.SceneKey, env.SessionEpoch);
             return Ack();
         });
 
         _rpc.Register(RpcMethod.SceneTouch, env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
-            Resolve(env).Touch(pid);
+            Resolve(env).Touch(pid, env.SceneKey, env.SessionEpoch);
             return Ack();
         });
     }

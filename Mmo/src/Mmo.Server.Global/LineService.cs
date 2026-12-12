@@ -42,6 +42,7 @@ public sealed class LineService : IDisposable
         public int Port;
         public int Capacity = 1;
         public int Players;
+        public LineReservations Seats;
         public long LastSeenMs;
     }
 
@@ -71,8 +72,12 @@ public sealed class LineService : IDisposable
             if (req.SceneKey == 0 || req.Port <= 0 || string.IsNullOrEmpty(req.Host))
                 return new RpcEnvelope { Code = ErrorCode.InvalidParam };
 
+            var seats = _lines.TryGetValue(req.SceneKey, out var existing) &&
+                existing.Host == req.Host && existing.Port == req.Port ? existing.Seats : new LineReservations();
+            seats.Report(Environment.TickCount64);
             _lines[req.SceneKey] = new LineEntry
             {
+                Seats = seats,
                 SceneKey = req.SceneKey,
                 MapId = req.MapId,
                 LineId = req.LineId,
@@ -96,6 +101,7 @@ public sealed class LineService : IDisposable
             {
                 e.Players = Math.Max(0, req.Players);
                 e.LastSeenMs = Environment.TickCount64;
+                e.Seats.Report(e.LastSeenMs);
             }
 
             Interlocked.Increment(ref _reportCalls);
@@ -117,10 +123,16 @@ public sealed class LineService : IDisposable
             {
                 if (req.MapId > 0 && e.MapId != req.MapId) continue;
                 if (now - e.LastSeenMs > TtlMs) continue;
-                if (e.Players >= e.Capacity) continue;
+                int load = e.Players + e.Seats.Pending(now);
+                if (e.Seats.Contains(req.PlayerId, env.SessionEpoch))
+                {
+                    best = e;
+                    break;
+                }
+                if (load >= e.Capacity) continue;
 
                 // 负载率越低越好；同分时按 lineId 稳定排序，避免抖动
-                double score = (double)e.Players / e.Capacity;
+                double score = (double)load / e.Capacity;
                 if (score < bestScore || (Math.Abs(score - bestScore) < 1e-9 && best != null && e.LineId < best.LineId))
                 {
                     best = e;
@@ -135,6 +147,7 @@ public sealed class LineService : IDisposable
                 return Ok(new RpcLineAssignResp { Code = ErrorCode.NotFound });
             }
 
+            best.Seats.Reserve(req.PlayerId, env.SessionEpoch, now);
             return Ok(new RpcLineAssignResp
             {
                 Code = ErrorCode.Ok,
@@ -145,7 +158,13 @@ public sealed class LineService : IDisposable
             });
         });
 
-        _rpc.Register(RpcMethod.LineRelease, env => Ok(new RpcAck()));
+        _rpc.Register(RpcMethod.LineRelease, env =>
+        {
+            var req = RpcCodec.Deserialize<RpcLineReleaseReq>(env.Payload);
+            if (_lines.TryGetValue(env.SceneKey, out var e))
+                e.Seats.Complete(req.PlayerId, env.SessionEpoch, req.Entered);
+            return Ok(new RpcAck());
+        });
     }
 
     private string DescribeSnapshot()

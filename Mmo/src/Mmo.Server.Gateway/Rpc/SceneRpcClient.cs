@@ -39,7 +39,7 @@ public sealed class SceneRpcClient : ISceneService
     }
 
     public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot s, string pushHost = null, int pushPort = 0,
-                                                        long sceneKey = 0)
+                                                        long sceneKey = 0, long sessionEpoch = 0)
     {
         var req = new RpcEnterSceneReq
         {
@@ -63,7 +63,7 @@ public sealed class SceneRpcClient : ISceneService
         {
             var resp = await _client.CallAsync(RpcMethod.EnterScene, req, EnterTimeoutMs,
                 idempotent: false, opId: RpcCodec.MakeOpId(s.PlayerId, s.AccountId, Trace.Next()),
-                sceneKey: sceneKey).ConfigureAwait(false);
+                sceneKey: sceneKey, sessionEpoch: sessionEpoch).ConfigureAwait(false);
 
             if (resp.Code != 0)
                 return new EnterSceneResult { Code = resp.Code };
@@ -76,6 +76,7 @@ public sealed class SceneRpcClient : ISceneService
                 SceneId = r.SceneId,
                 X = r.X,
                 Z = r.Z,
+                Hp = r.Hp, MaxHp = r.MaxHp, Mp = r.Mp, MaxMp = r.MaxMp,
             };
         }
         catch (Exception ex)
@@ -85,20 +86,20 @@ public sealed class SceneRpcClient : ISceneService
         }
     }
 
-    public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0)
-        => Fire(RpcMethod.LeaveScene, new RpcLeaveSceneReq { Reason = (byte)reason }, playerId, sceneKey);
+    public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0, long sessionEpoch = 0)
+        => Fire(RpcMethod.LeaveScene, new RpcLeaveSceneReq { Reason = (byte)reason }, playerId, sceneKey, sessionEpoch);
 
-    public void MoveTo(long playerId, float x, float z, long sceneKey = 0)
-        => Fire(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey);
+    public void MoveTo(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0)
+        => Fire(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey, sessionEpoch);
 
-    public void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0)
-        => Fire(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId, sceneKey);
+    public void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => Fire(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId, sceneKey, sessionEpoch);
 
-    public void Attack(long playerId, long targetWorldId, long sceneKey = 0)
-        => Fire(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey);
+    public void Attack(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => Fire(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey, sessionEpoch);
 
-    public void Pickup(long playerId, long dropWorldId, long sceneKey = 0)
-        => Fire(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey);
+    public void Pickup(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => Fire(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey, sessionEpoch);
 
     // ---- 有序版本（单向）----
     //
@@ -106,24 +107,24 @@ public sealed class SceneRpcClient : ISceneService
     // 调用方（网关会话消费者）按队列顺序逐条 await，TCP 字节序就是到达顺序，
     // 场景侧再按 playerId 的车道串行 —— 顺序保证不变，但省掉了每个请求一个空 ack。
 
-    public Task MoveToAsync(long playerId, float x, float z, long sceneKey = 0)
-        => CallOrdered(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey);
+    public Task MoveToAsync(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0)
+        => CallOrdered(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey, sessionEpoch);
 
-    public Task CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0)
-        => CallOrdered(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId, sceneKey);
+    public Task CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => CallOrdered(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId, sceneKey, sessionEpoch);
 
-    public Task AttackAsync(long playerId, long targetWorldId, long sceneKey = 0)
-        => CallOrdered(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey);
+    public Task AttackAsync(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => CallOrdered(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey, sessionEpoch);
 
-    public Task PickupAsync(long playerId, long dropWorldId, long sceneKey = 0)
-        => CallOrdered(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey);
+    public Task PickupAsync(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => CallOrdered(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey, sessionEpoch);
 
-    private async Task CallOrdered(RpcMethod method, IMessage req, long pid, long sceneKey)
+    private async Task CallOrdered(RpcMethod method, IMessage req, long pid, long sceneKey, long sessionEpoch)
     {
         try
         {
             await _client.PostAsync(method, req, TimeoutMs,
-                opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()), sceneKey: sceneKey).ConfigureAwait(false);
+                opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()), sceneKey: sceneKey, sessionEpoch: sessionEpoch).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -131,16 +132,16 @@ public sealed class SceneRpcClient : ISceneService
         }
     }
 
-    public void SetTarget(long playerId, long targetWorldId, long sceneKey = 0)
-        => Fire(RpcMethod.SetTargetId, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey);
+    public void SetTarget(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => Fire(RpcMethod.SetTargetId, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey, sessionEpoch);
 
     /// <summary>背压反馈：告诉场景该玩家的下行拥塞等级。</summary>
-    public void SetCongestion(long playerId, byte level, long sceneKey = 0)
-        => Fire(RpcMethod.SetCongestion, new RpcCongestionReq { PlayerId = playerId, Level = level }, playerId, sceneKey);
+    public void SetCongestion(long playerId, byte level, long sceneKey = 0, long sessionEpoch = 0)
+        => Fire(RpcMethod.SetCongestion, new RpcCongestionReq { PlayerId = playerId, Level = level }, playerId, sceneKey, sessionEpoch);
 
     /// <summary>存活心跳：场景据此刷新 TTL，防止网关崩溃后留下幽灵。</summary>
-    public void Touch(long playerId, long sceneKey = 0)
-        => Fire(RpcMethod.SceneTouch, new RpcAck(), playerId, sceneKey);
+    public void Touch(long playerId, long sceneKey = 0, long sessionEpoch = 0)
+        => Fire(RpcMethod.SceneTouch, new RpcAck(), playerId, sceneKey, sessionEpoch);
 
     /// <summary>在线数由场景上报；网关本地不维护（避免两边不一致）。</summary>
     public int OnlinePlayers => -1;
@@ -149,7 +150,7 @@ public sealed class SceneRpcClient : ISceneService
     /// 单向通知：只等帧写进 socket，不等场景回包；失败只记日志。
     /// 高频包（移动/攻击）必须这样，否则 recv 链会被 RPC 阻塞。
     /// </summary>
-    private void Fire(RpcMethod method, IMessage req, long pid, long sceneKey)
+    private void Fire(RpcMethod method, IMessage req, long pid, long sceneKey, long sessionEpoch)
     {
         _ = Task.Run(async () =>
         {
@@ -157,7 +158,7 @@ public sealed class SceneRpcClient : ISceneService
             {
                 await _client.PostAsync(method, req, TimeoutMs,
                     opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()),
-                    sceneKey: sceneKey).ConfigureAwait(false);
+                    sceneKey: sceneKey, sessionEpoch: sessionEpoch).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

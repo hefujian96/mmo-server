@@ -137,6 +137,8 @@ internal static class Program
             var r = await _base.SelectPlayerAsync(pid, RpcCodec.AccOf(env.OpId)).ConfigureAwait(false);
             return Ok(new ResSelectPlayer
             {
+                SessionEpoch = r.Code == ErrorCode.Ok
+                    ? await PlayerSessions.Live.ClaimAsync(pid).ConfigureAwait(false) : 0,
                 Code = r.Code,
                 Player = r.Player,
                 Hp = r.Hp,
@@ -149,6 +151,8 @@ internal static class Program
         _rpc.Register(RpcMethod.GetSpatial, async env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
+            if (!await PlayerSessions.Live.IsCurrentAsync(pid, env.SessionEpoch).ConfigureAwait(false))
+                return new RpcEnvelope { Code = ErrorCode.AlreadyOnline, Error = "Stale session" };
             var req = RpcCodec.Deserialize<RpcSpatialReq>(env.Payload);
             var s = await _base.GetSpatialAsync(pid, req.MapId).ConfigureAwait(false);
 
@@ -226,9 +230,9 @@ internal static class Program
 
         _rpc.Register(RpcMethod.SavePosition, async env =>
         {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
             long pid = RpcCodec.PidOf(env.OpId);
+            if (!await PlayerSessions.Live.IsCurrentAsync(pid, env.SessionEpoch).ConfigureAwait(false))
+                return new RpcEnvelope { Code = ErrorCode.AlreadyOnline, Error = "Stale session" };
             var req = RpcCodec.Deserialize<RpcSavePosReq>(env.Payload);
             _base.SavePosition(pid, req.MapId, req.X, req.Z);
             return Ok(new RpcAck());
@@ -290,9 +294,9 @@ internal static class Program
 
         _rpc.Register(RpcMethod.Offline, async env =>
         {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
             long pid = RpcCodec.PidOf(env.OpId);
+            if (!await PlayerSessions.Live.IsCurrentAsync(pid, env.SessionEpoch).ConfigureAwait(false))
+                return new RpcEnvelope { Code = ErrorCode.AlreadyOnline, Error = "Stale session" };
             _base.MarkOffline(pid);
             _assets.Unload(pid);
             return Ok(new RpcAck());

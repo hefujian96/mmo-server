@@ -88,6 +88,8 @@ public sealed class Session
 
     public long AccountId;
     public long PlayerId;
+    public long SessionEpoch;
+    public long LastLeaseMs;
     public Net.TcpConnection Conn;
 
     /// <summary>角色名（选角成功后写入）。聊天路由要带上它——Chat 用这名字给消息打发送者快照。</summary>
@@ -213,18 +215,22 @@ public sealed class SessionManager
     }
 
     /// <summary>选角完成：绑定角色。</summary>
-    public Session BindPlayer(Session session, long playerId)
+    public Session BindPlayer(Session session, long playerId, long epoch)
     {
+        session.SessionEpoch = epoch;
+        session.LastLeaseMs = Environment.TickCount64;
         session.PlayerId = playerId;
         session.State = SessionState.InBase;
-
-        Session old = null;
-        _byPlayer.AddOrUpdate(playerId, session, (_, existing) =>
+        while (true)
         {
-            old = existing;
-            return session;
-        });
-        return old == session ? null : old;
+            if (_byPlayer.TryGetValue(playerId, out var old))
+            {
+                if (old == session) return null;
+                if (old.SessionEpoch >= epoch) return session;
+                if (_byPlayer.TryUpdate(playerId, session, old)) return old;
+            }
+            else if (_byPlayer.TryAdd(playerId, session)) return null;
+        }
     }
 
     public void MarkInScene(Session session, int sceneId, long worldId)

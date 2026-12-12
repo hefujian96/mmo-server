@@ -51,6 +51,7 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
         var r = RpcCodec.Deserialize<ResSelectPlayer>(resp.Payload);
         return new SelectResult
         {
+            SessionEpoch = r.SessionEpoch,
             Code = resp.Code != 0 ? resp.Code : r.Code,
             Player = r.Player,
             Hp = r.Hp,
@@ -60,10 +61,10 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
         };
     }
 
-    public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId)
+    public async Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId, long sessionEpoch = 0)
     {
         var resp = await Client.CallAsync(RpcMethod.GetSpatial, new RpcSpatialReq { MapId = preferredMapId },
-            TimeoutMs, idempotent: false, opId: Op(playerId, 0, null)).ConfigureAwait(false);
+            TimeoutMs, idempotent: false, opId: Op(playerId, 0, null), sessionEpoch: sessionEpoch).ConfigureAwait(false);
 
         if (resp.Code != 0) return null;
 
@@ -86,7 +87,7 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
         };
     }
 
-    public void MarkOffline(long playerId)
+    public void MarkOffline(long playerId, long sessionEpoch = 0)
     {
         // 下线是"尽力而为"，超时也不该阻塞断开流程
         _ = Task.Run(async () =>
@@ -94,13 +95,13 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
             try
             {
                 await Client.CallAsync(RpcMethod.Offline, new RpcOfflineReq { PlayerId = playerId },
-                    1500, idempotent: true, opId: Op(playerId, 0, null)).ConfigureAwait(false);
+                    1500, idempotent: true, opId: Op(playerId, 0, null), sessionEpoch: sessionEpoch).ConfigureAwait(false);
             }
             catch (Exception ex) { Log.Warn($"[base-rpc] offline failed: {ex.Message}"); }
         });
     }
 
-    public void SavePosition(long playerId, int mapId, float x, float z)
+    public void SavePosition(long playerId, int mapId, float x, float z, long sessionEpoch)
     {
         _ = Task.Run(async () =>
         {
@@ -108,7 +109,7 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
             {
                 await Client.CallAsync(RpcMethod.SavePosition,
                     new RpcSavePosReq { MapId = mapId, X = x, Z = z },
-                    TimeoutMs, idempotent: true, opId: Op(playerId, 0, null)).ConfigureAwait(false);
+                    TimeoutMs, idempotent: true, opId: Op(playerId, 0, null), sessionEpoch: sessionEpoch).ConfigureAwait(false);
             }
             catch (Exception ex) { Log.Warn($"[base-rpc] savepos failed: {ex.Message}"); }
         });

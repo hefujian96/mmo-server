@@ -10,6 +10,7 @@ namespace Mmo.Game.Players;
 /// </summary>
 public sealed class PlayerEntity : ICombatEntity
 {
+    public long SessionEpoch;
     // ---------------- 身份 ----------------
     public long PlayerId;
     public long AccountId;

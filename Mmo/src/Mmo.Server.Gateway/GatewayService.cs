@@ -9,6 +9,7 @@ using Mmo.Shared.Common;
 using Mmo.Shared.Contracts;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
+using Mmo.Shared.Redis;
 using Mmo.Server.Gateway.Net;
 using Mmo.Server.Gateway.Rpc;
 using Mmo.Server.Gateway.Sessions;
@@ -61,11 +62,18 @@ public sealed partial class GatewayService : IClientDownlink
         _server.OnAccepted = OnAccepted;
     }
 
+    private StackExchange.Redis.ChannelMessageQueue _replacements;
+
     public async Task StartAsync(CancellationToken ct)
     {
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         // 聊天频道事件的广播 worker（编码一次 + 本地过滤下发）
+        _replacements = await PlayerSessions.Live.WatchAsync((pid, epoch) =>
+        {
+            var s = _sessions.GetByPlayer(pid);
+            if (s?.SessionEpoch == epoch) Revoke(s);
+        }).ConfigureAwait(false);
         StartChatFanout();
 
         _ = Task.Run(() => SweeperLoopAsync(_cts.Token));
@@ -75,6 +83,7 @@ public sealed partial class GatewayService : IClientDownlink
     public void Stop()
     {
         try { _cts?.Cancel(); } catch { }
+        _replacements?.Unsubscribe();
         _server.Stop();
     }
 
@@ -129,6 +138,7 @@ public sealed partial class GatewayService : IClientDownlink
 
     private async Task DispatchAsync(Session session, uint msgId, IMessage msg)
     {
+        if (session.Conn.IsClosed) return;
         switch (msgId)
         {
             case var _ when msgId == Msg.ReqHeartbeat:
@@ -317,6 +327,11 @@ public sealed partial class GatewayService : IClientDownlink
 
         try
         {
+            if (session.State != SessionState.Authed)
+            {
+                Send(session, Msg.ResSelectPlayer, new ResSelectPlayer { Code = ErrorCode.InvalidState });
+                return;
+            }
             var r = await _base.SelectPlayerAsync(req.PlayerId, session.AccountId).ConfigureAwait(false);
             if (r.Code != ErrorCode.Ok)
             {
@@ -324,7 +339,18 @@ public sealed partial class GatewayService : IClientDownlink
                 return;
             }
 
-            var old = _sessions.BindPlayer(session, req.PlayerId);
+            if (session.Conn.IsClosed || r.SessionEpoch <= 0 ||
+                !await PlayerSessions.Live.IsCurrentAsync(req.PlayerId, r.SessionEpoch).ConfigureAwait(false))
+            {
+                Revoke(session);
+                return;
+            }
+            var old = _sessions.BindPlayer(session, req.PlayerId, r.SessionEpoch);
+            if (old == session || session.Conn.IsClosed)
+            {
+                Revoke(session);
+                return;
+            }
             if (old != null && old != session)
             {
                 Metrics.Kicked++;
@@ -385,6 +411,7 @@ public sealed partial class GatewayService : IClientDownlink
         }
 
         bool entered = false;
+        long reserved = 0;
 
         try
         {
@@ -412,7 +439,7 @@ public sealed partial class GatewayService : IClientDownlink
             }
             else
             {
-                snapshot = await _base.GetSpatialAsync(session.PlayerId, req.MapId).ConfigureAwait(false);
+                snapshot = await _base.GetSpatialAsync(session.PlayerId, req.MapId, session.SessionEpoch).ConfigureAwait(false);
                 if (snapshot == null)
                 {
                     Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.PlayerNotFound });
@@ -420,30 +447,36 @@ public sealed partial class GatewayService : IClientDownlink
                 }
             }
 
-            // 重进只携带玩家 ID，必须交回原线恢复实体，不能用精简快照新建角色。
-            var assign = reenter
-                ? new LineAssignResult
-                {
-                    Host = session.SceneHost, Port = session.ScenePort,
-                    SceneKey = session.SceneKey, LineId = session.LineId
-                }
-                : await _scenes.AssignAsync(session.PlayerId,
-                    req.MapId > 0 ? req.MapId : snapshot.MapId).ConfigureAwait(false);
-            if (assign == null || string.IsNullOrWhiteSpace(assign.Host) || assign.Port <= 0
-                || (reenter && assign.SceneKey == 0))
+            // 同网关和跨网关重连都先找原图。只有没有场景归属时才向 Line 申请。
+            var sessions = PlayerSessions.Live;
+            var assign = await sessions.RouteAsync(session.PlayerId, session.SessionEpoch).ConfigureAwait(false);
+            if (assign == null && !reenter)
             {
-                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.SystemErr });
+                var line = await _scenes.AssignAsync(session.PlayerId, snapshot.MapId, session.SessionEpoch).ConfigureAwait(false);
+                reserved = line?.SceneKey ?? 0;
+                if (line != null && line.SceneKey != 0 && line.Port > 0 && !string.IsNullOrWhiteSpace(line.Host))
+                    assign = await sessions.RouteAsync(session.PlayerId, session.SessionEpoch,
+                        new SceneAddress(line.Host, line.Port, line.SceneKey, line.LineId, snapshot.MapId))
+                        .ConfigureAwait(false);
+            }
+            if (assign == null || (req.MapId > 0 && req.MapId != assign.MapId))
+            {
+                Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.InvalidState });
                 return;
             }
+            snapshot.MapId = assign.MapId;
 
             var r = await _scenes.For(assign.Host, assign.Port)
-                                .EnterSceneAsync(snapshot, null, 0, assign.SceneKey).ConfigureAwait(false);
+                                .EnterSceneAsync(snapshot, null, 0, assign.SceneKey, session.SessionEpoch).ConfigureAwait(false);
             if (r.Code != ErrorCode.Ok)
             {
+                if (r.Code == ErrorCode.SceneFull && reserved == assign.SceneKey)
+                    await sessions.ReleaseRouteAsync(session.PlayerId, session.SessionEpoch).ConfigureAwait(false);
                 Send(session, Msg.ResEnterScene, new ResEnterScene { Code = r.Code });
                 return;
             }
 
+            if (session.Conn.IsClosed || _sessions.GetByPlayer(session.PlayerId) != session) return;
             _sessions.MarkInScene(session, r.SceneId, r.WorldId);
             session.SceneHost = assign.Host;
             session.ScenePort = assign.Port;
@@ -460,17 +493,11 @@ public sealed partial class GatewayService : IClientDownlink
                 Z = r.Z,
             });
 
-            // 重进时 snapshot 是空的，不能用它覆盖客户端血蓝（会显示满血但场景里不是）
-            if (!reenter)
+            // 跨网关接管可能复用原实体，以场景实时血蓝为准。
+            Send(session, Msg.ResPlayerVitals, new ResPlayerVitals
             {
-                Send(session, Msg.ResPlayerVitals, new ResPlayerVitals
-                {
-                    Hp = snapshot.Hp,
-                    MaxHp = snapshot.MaxHp,
-                    Mp = snapshot.Mp,
-                    MaxMp = snapshot.MaxMp,
-                });
-            }
+                Hp = r.Hp, MaxHp = r.MaxHp, Mp = r.Mp, MaxMp = r.MaxMp
+            });
 
             entered = true;
 
@@ -489,6 +516,8 @@ public sealed partial class GatewayService : IClientDownlink
         }
         finally
         {
+            if (reserved != 0)
+                _ = _scenes.CompleteAsync(session.PlayerId, session.SessionEpoch, reserved, entered && session.SceneKey == reserved);
             // ④ 进图结束：失败就丢弃缓冲；成功则把 AOI 等帧按到达顺序刷出去
             FlushEnterBuffer(session, entered);
         }
@@ -538,7 +567,7 @@ public sealed partial class GatewayService : IClientDownlink
         // 先把"点移动"时攒下的待发移动刷出去，再施法。
         // 否则移动还在 50ms 合并窗口里，场景会用旧位置做距离校验 → 误判 OutOfRange。
         await FlushPendingMoveAsync(session).ConfigureAwait(false);
-        await _scenes.For(session.SceneHost, session.ScenePort).CastAsync(session.PlayerId, req.SkillId, req.TargetWorldId, session.SceneKey).ConfigureAwait(false);
+        await _scenes.For(session.SceneHost, session.ScenePort).CastAsync(session.PlayerId, req.SkillId, req.TargetWorldId, session.SceneKey, session.SessionEpoch).ConfigureAwait(false);
     }
 
     private async Task HandleAttackAsync(Session session, ReqAttack req)
@@ -546,7 +575,7 @@ public sealed partial class GatewayService : IClientDownlink
         if (session.State != SessionState.InScene) return;
 
         await FlushPendingMoveAsync(session).ConfigureAwait(false);
-        await _scenes.For(session.SceneHost, session.ScenePort).AttackAsync(session.PlayerId, req.TargetWorldId, session.SceneKey).ConfigureAwait(false);
+        await _scenes.For(session.SceneHost, session.ScenePort).AttackAsync(session.PlayerId, req.TargetWorldId, session.SceneKey, session.SessionEpoch).ConfigureAwait(false);
     }
 
     private async Task HandlePickupAsync(Session session, ReqPickup req)
@@ -558,7 +587,7 @@ public sealed partial class GatewayService : IClientDownlink
         }
 
         await FlushPendingMoveAsync(session).ConfigureAwait(false);
-        await _scenes.For(session.SceneHost, session.ScenePort).PickupAsync(session.PlayerId, req.DropWorldId, session.SceneKey).ConfigureAwait(false);
+        await _scenes.For(session.SceneHost, session.ScenePort).PickupAsync(session.PlayerId, req.DropWorldId, session.SceneKey, session.SessionEpoch).ConfigureAwait(false);
     }
 
     // ---------------------------------------------------------------- 收尾
@@ -636,7 +665,7 @@ public sealed partial class GatewayService : IClientDownlink
 
         try
         {
-            await _scenes.For(session.SceneHost, session.ScenePort).MoveToAsync(session.PlayerId, x, z, session.SceneKey).ConfigureAwait(false);
+            await _scenes.For(session.SceneHost, session.ScenePort).MoveToAsync(session.PlayerId, x, z, session.SceneKey, session.SessionEpoch).ConfigureAwait(false);
             Interlocked.Increment(ref _moveOut);
         }
         catch (Exception ex)
@@ -676,11 +705,12 @@ public sealed partial class GatewayService : IClientDownlink
     /// 场景进程推来的原始包体，网关只负责套上帧头写回客户端。
     /// <para>这里不做任何业务判断——网关在这一步是纯粹的"管道"。</para>
     /// </summary>
-    public void PushRaw(long playerId, uint msgId, byte[] body, int bodyLen = -1)
+    public void PushRaw(long playerId, uint msgId, byte[] body, int bodyLen = -1, long sessionEpoch = 0)
     {
         var session = _sessions.GetByPlayer(playerId);
         if (session?.Conn == null || session.Conn.IsClosed) return;
 
+        if (sessionEpoch != 0 && sessionEpoch != session.SessionEpoch) return;
         if (bodyLen <= 0) bodyLen = body?.Length ?? 0;
         int frameLen = FrameHeader.Size + bodyLen;
 
@@ -797,6 +827,42 @@ public sealed partial class GatewayService : IClientDownlink
         }
     }
 
+    // 接管后只关闭旧连接，不能向聊天、场景或 Base 发送新用户的下线通知。
+    private void Revoke(Session s)
+    {
+        if (!s.Conn.IsClosed)
+        {
+            Metrics.Kicked++;
+            Send(s, Msg.NotifyKick, new NotifyKick { Reason = ErrorCode.AlreadyOnline, Message = "角色在别处登录" });
+            s.Conn.Close();
+        }
+        _sessions.Remove(s);
+    }
+
+    public async Task RefreshSessionAsync(Session s)
+    {
+        try
+        {
+            if (!await PlayerSessions.Live.RefreshAsync(s.PlayerId, s.SessionEpoch).ConfigureAwait(false))
+            {
+                Revoke(s);
+                return;
+            }
+            Interlocked.Exchange(ref s.LastLeaseMs, Environment.TickCount64);
+            if (s.SceneHost != null && !s.Conn.IsClosed)
+                _scenes.For(s.SceneHost, s.ScenePort).Touch(s.PlayerId, s.SceneKey, s.SessionEpoch);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[gateway] 会话续租失败 pid={s.PlayerId}: {ex.Message}");
+            if (Environment.TickCount64 - Interlocked.Read(ref s.LastLeaseMs) >= PlayerSessions.LeaseSeconds * 1000L)
+            {
+                s.Conn.Close();
+                _sessions.Remove(s);
+            }
+        }
+    }
+
     private void Kick(Session s, int reason, string message)
     {
         if (s == null) return;
@@ -808,21 +874,22 @@ public sealed partial class GatewayService : IClientDownlink
 
         s.Conn?.Close();
 
-        if (s.PlayerId != 0)
-        {
-            try { if (s.SceneHost != null) _scenes.For(s.SceneHost, s.ScenePort).LeaveScene(s.PlayerId, LeaveReason.Disconnect, s.SceneKey); } catch { }
-            try { _base.MarkOffline(s.PlayerId); } catch { }
-
-            // 顶号场景：新会话已经接管这个 pid，不能再发 ChatLeave，
-            // 否则会把刚登记的新路由删掉（那玩家之后收不到任何频道消息）。
-            var current = _sessions.GetByPlayer(s.PlayerId);
-            if (current == null || current == s)
-            {
-                SendChatLeave(s);
-                NotifyCenterOnline(s, false);
-            }
-        }
-
         _sessions.Remove(s);
+        if (s.PlayerId != 0) _ = NotifyOfflineAsync(s);
+    }
+
+    private async Task NotifyOfflineAsync(Session s)
+    {
+        try
+        {
+            if (!await PlayerSessions.Live.IsCurrentAsync(s.PlayerId, s.SessionEpoch).ConfigureAwait(false)) return;
+            if (_sessions.GetByPlayer(s.PlayerId) != null) return;
+            if (s.SceneHost != null)
+                _scenes.For(s.SceneHost, s.ScenePort).LeaveScene(s.PlayerId, LeaveReason.Disconnect, s.SceneKey, s.SessionEpoch);
+            _base.MarkOffline(s.PlayerId, s.SessionEpoch);
+            SendChatLeave(s);
+            NotifyCenterOnline(s, false);
+        }
+        catch (Exception ex) { Log.Warn($"[gateway] 离线通知失败 pid={s.PlayerId}: {ex.Message}"); }
     }
 }

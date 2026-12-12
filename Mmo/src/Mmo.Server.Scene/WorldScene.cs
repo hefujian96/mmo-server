@@ -33,6 +33,7 @@ public static class SceneMsgKind
 
     /// <summary>玩家存活心跳（网关定期投递）。</summary>
     public const int Touch = 101;
+    public const int Congestion = 102;
 }
 
 public sealed class EnterPayload
@@ -87,7 +88,7 @@ public sealed partial class WorldScene : SceneActor
     private long _lastTickMs;
 
     /// <summary>玩家离开场景时回调（用于把位置写回 Base）。</summary>
-    public Action<long, int, float, float> OnPlayerLeft;
+    public Action<long, int, float, float, long> OnPlayerLeft;
 
     /// <summary>战斗事件里需要写回 Base 的部分（经验、掉落进背包）。</summary>
     public Action<long, long, int, int> OnPlayerGainExp;      // playerId, exp, level, levelUp
@@ -95,6 +96,7 @@ public sealed partial class WorldScene : SceneActor
 
     public int MapId => _mapId;
     public int PlayerCount => _players.Count;
+    public int Capacity { get; init; } = int.MaxValue;
 
     public WorldScene(int sceneId, int mapId, SceneDownlink downlink) : this(sceneId, mapId, downlink, 1)
     {
@@ -125,12 +127,22 @@ public sealed partial class WorldScene : SceneActor
     /// <summary>真正的消息分发（被 <see cref="Handle"/> 包一层计时）。</summary>
     private void HandleCore(in SceneMessage msg)
     {
-        TouchPlayer(msg.PlayerId);
+        // 在地图线程出队时验证版本，连已经入队的旧心跳也不能延长新实体寿命。
+        if (msg.Kind != SceneMsgKind.PlayerEnter && msg.Kind != SceneMsgKind.Startup)
+        {
+            if (!_players.TryGetValue(msg.PlayerId, out var owner) || owner.SessionEpoch != msg.SessionEpoch)
+                return;
+            TouchPlayer(msg.PlayerId);
+        }
 
         switch (msg.Kind)
         {
             case SceneMsgKind.PlayerEnter:
-                HandleEnter((EnterPayload)msg.Payload);
+                HandleEnter((EnterPayload)msg.Payload, msg.SessionEpoch);
+                break;
+
+            case SceneMsgKind.Congestion:
+                _downlink.SetCongestion(msg.PlayerId, (byte)msg.Payload);
                 break;
 
             case SceneMsgKind.PlayerLeave:
@@ -188,7 +200,7 @@ public sealed partial class WorldScene : SceneActor
 
     // ---------------------------------------------------------------- 进入
 
-    private void HandleEnter(EnterPayload payload)
+    private void HandleEnter(EnterPayload payload, long sessionEpoch)
     {
         if (payload.Tcs?.Task.IsCompleted == true) return;
         var snap = payload.Snapshot;
@@ -201,6 +213,18 @@ public sealed partial class WorldScene : SceneActor
             //   ② 观察者收到一次 Leave + 一次 Enter（同一个人"闪一下"）；
             //   ③ 客户端超时重试会把已经站着的角色重建一遍。
             // 这里只给本人重发一次视野快照（客户端按 WorldId 幂等追加），然后直接返回原 WorldId。
+            if (sessionEpoch < existing.SessionEpoch)
+            {
+                payload.Tcs?.TrySetResult(new EnterSceneResult { Code = ErrorCode.AlreadyOnline });
+                return;
+            }
+            if (existing.SessionEpoch != sessionEpoch)
+            {
+                _buffer.ClearPlayer(snap.PlayerId);
+                _downlink.SetCongestion(snap.PlayerId, 0);
+                existing.SessionEpoch = sessionEpoch;
+            }
+            TouchPlayer(snap.PlayerId);
             payload.BindRoute?.Invoke();
             ResendEnterSnapshot(existing);
             payload.Tcs?.TrySetResult(new EnterSceneResult
@@ -210,10 +234,16 @@ public sealed partial class WorldScene : SceneActor
                 SceneId = Id,
                 X = existing.X,
                 Z = existing.Z,
+                Hp = existing.Hp, MaxHp = existing.MaxHp, Mp = existing.Mp, MaxMp = existing.MaxMp,
             });
             return;
         }
 
+        if (_players.Count >= Capacity)
+        {
+            payload.Tcs?.TrySetResult(new EnterSceneResult { Code = ErrorCode.SceneFull });
+            return;
+        }
         if (snap.AccountId <= 0 || snap.MaxHp <= 0)
         {
             payload.Tcs?.TrySetResult(new EnterSceneResult { Code = ErrorCode.PlayerNotFound });
@@ -232,6 +262,7 @@ public sealed partial class WorldScene : SceneActor
         var p = new PlayerEntity
         {
             PlayerId = snap.PlayerId,
+            SessionEpoch = sessionEpoch,
             AccountId = snap.AccountId,
             WorldId = node.WorldId,
             Name = snap.Name,
@@ -295,6 +326,7 @@ public sealed partial class WorldScene : SceneActor
             SceneId = Id,
             X = p.X,
             Z = p.Z,
+            Hp = p.Hp, MaxHp = p.MaxHp, Mp = p.Mp, MaxMp = p.MaxMp,
         }) == false)
             RemoveInternal(p, LeaveReason.Timeout, notify: true);
     }
@@ -381,7 +413,7 @@ public sealed partial class WorldScene : SceneActor
         p.Observers.Clear();
         p.Auras?.Clear();
 
-        OnPlayerLeft?.Invoke(p.PlayerId, _mapId, p.X, p.Z);
+        OnPlayerLeft?.Invoke(p.PlayerId, _mapId, p.X, p.Z, p.SessionEpoch);
 
         Log.Info($"[{Name}] leave player={p.PlayerId} reason={reason} total={_players.Count}");
     }

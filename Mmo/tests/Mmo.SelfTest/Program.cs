@@ -58,6 +58,7 @@ internal static partial class Program
         TestDataDelivery();
         TestAssetCommit();
         TestSceneIsolation();
+        TestSessionTransfer().GetAwaiter().GetResult();
         TestTransport();
         TestTradeSettlement();
 
@@ -548,8 +549,8 @@ internal static partial class Program
     /// <summary>P0-1：推送批次按字节切分，不能只按条数。</summary>
     private static void TestPushBatchBudget()
     {
-        CheckEq("预算: 空体 item 开销", 32, PushBatchBudget.ItemBytes(0));
-        CheckEq("预算: 100B item", 132, PushBatchBudget.ItemBytes(100));
+        CheckEq("预算: 空体 item 开销", 44, PushBatchBudget.ItemBytes(0));
+        CheckEq("预算: 100B item", 144, PushBatchBudget.ItemBytes(100));
 
         Check("预算: 空批次接受第一条", PushBatchBudget.CanAppend(0, 48 * 1024));
 

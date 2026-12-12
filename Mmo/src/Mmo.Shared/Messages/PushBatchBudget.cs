@@ -20,7 +20,7 @@ public static class PushBatchBudget
     public const int MaxBatchBytes = 56 * 1024;
 
     /// <summary>单条 item 的固定开销估算：PlayerId/MsgId/Body 的 tag + length。</summary>
-    public const int PerItemOverhead = 32;
+    public const int PerItemOverhead = 44;
 
     /// <summary>一条推送在批次里占用的估算字节数。</summary>
     public static int ItemBytes(int bodyLength)

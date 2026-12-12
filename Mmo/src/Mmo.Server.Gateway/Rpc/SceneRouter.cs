@@ -56,13 +56,13 @@ public sealed class SceneRouter
             _ => new SceneRpcClient(_pushHost, _pushPort, host, port));
 
     /// <summary>向 Line 服务申请一条线路；失败返回 null。</summary>
-    public async Task<LineAssignResult> AssignAsync(long playerId, int mapId)
+    public async Task<LineAssignResult> AssignAsync(long playerId, int mapId, long sessionEpoch)
     {
         try
         {
             var resp = await RpcClient.For("line").CallAsync(RpcMethod.LineAssign,
                 new RpcLineAssignReq { PlayerId = playerId, MapId = mapId },
-                2000, idempotent: false, opId: "").ConfigureAwait(false);
+                2000, idempotent: false, opId: "", sessionEpoch: sessionEpoch).ConfigureAwait(false);
 
             if (resp.Code != 0 || resp.Payload == null || resp.Payload.Length == 0)
             {
@@ -95,6 +95,11 @@ public sealed class SceneRouter
             return null;
         }
     }
+
+    public Task<bool> CompleteAsync(long playerId, long epoch, long sceneKey, bool entered)
+        => RpcClient.For("line").PostAsync(RpcMethod.LineRelease,
+            new RpcLineReleaseReq { PlayerId = playerId, Entered = entered },
+            2000, opId: "", sceneKey: sceneKey, sessionEpoch: epoch);
 
     public string Stats =>
         $"sceneClients={_clients.Count} assign={Interlocked.Read(ref _assignOk)} fail={Interlocked.Read(ref _assignFail)}";

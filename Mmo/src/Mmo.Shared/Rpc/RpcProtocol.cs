@@ -61,6 +61,7 @@ public sealed class RpcEnvelope : IMessage
     /// <para>之前是"带 OpId 就缓存"，导致每个高频请求都要拿一次全局锁、拼一次字符串。</para>
     /// </summary>
     [ProtoMember(12)] public bool Idempotent { get; set; }
+    [ProtoMember(13)] public long SessionEpoch { get; set; }
 }
 
 public enum RpcMethod : int

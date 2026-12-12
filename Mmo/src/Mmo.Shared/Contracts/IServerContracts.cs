@@ -38,6 +38,7 @@ public sealed class PlayerListResult
 
 public sealed class SelectResult
 {
+    public long SessionEpoch;
     public int Code;
     public PlayerBrief Player;
     public int Hp;
@@ -48,6 +49,7 @@ public sealed class SelectResult
 
 public sealed class EnterSceneResult
 {
+    public int Hp, MaxHp, Mp, MaxMp;
     public int Code;
     public long WorldId;
     public int SceneId;
@@ -66,55 +68,55 @@ public interface IBaseService
 {
     Task<PlayerListResult> GetPlayerListAsync(long accountId);
     Task<SelectResult> SelectPlayerAsync(long playerId, long accountId = 0);
-    Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId);
-    void MarkOffline(long playerId);
+    Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId, long sessionEpoch = 0);
+    void MarkOffline(long playerId, long sessionEpoch = 0);
 }
 
 /// <summary>场景服务。进程内直调与 RPC 实现共用同一签名。</summary>
 public interface ISceneService
 {
-    Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0, long sceneKey = 0);
-    void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0);
-    void MoveTo(long playerId, float x, float z, long sceneKey = 0);
+    Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0, long sceneKey = 0, long sessionEpoch = 0);
+    void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0, long sessionEpoch = 0);
+    void MoveTo(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0);
 
     // ---- 有序版本（C-lite 接口形状）----
     //
     // 契约为"返回时这条消息已经被发出"，调用方按顺序 await 即可保证下游的到达顺序。
     // 默认实现退化为同步投递（进程内直调场景下没有网络乱序问题）。
 
-    Task MoveToAsync(long playerId, float x, float z, long sceneKey = 0) { MoveTo(playerId, x, z); return Task.CompletedTask; }
+    Task MoveToAsync(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0) { MoveTo(playerId, x, z, sceneKey, sessionEpoch); return Task.CompletedTask; }
 
     /// <summary>施法（有序版本）。</summary>
-    Task CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0) { Cast(playerId, skillId, targetWorldId); return Task.CompletedTask; }
+    Task CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0) { Cast(playerId, skillId, targetWorldId, sceneKey, sessionEpoch); return Task.CompletedTask; }
 
     /// <summary>普通攻击（有序版本）。</summary>
-    Task AttackAsync(long playerId, long targetWorldId, long sceneKey = 0) { Attack(playerId, targetWorldId); return Task.CompletedTask; }
+    Task AttackAsync(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0) { Attack(playerId, targetWorldId, sceneKey, sessionEpoch); return Task.CompletedTask; }
 
     /// <summary>拾取（有序版本）。</summary>
-    Task PickupAsync(long playerId, long dropWorldId, long sceneKey = 0) { Pickup(playerId, dropWorldId); return Task.CompletedTask; }
+    Task PickupAsync(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0) { Pickup(playerId, dropWorldId, sceneKey, sessionEpoch); return Task.CompletedTask; }
 
     // ---- 战斗 ----
 
     /// <summary>释放技能（结果由场景直接回包，不走返回值）。</summary>
-    void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0);
+    void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0);
 
     /// <summary>普通攻击。</summary>
-    void Attack(long playerId, long targetWorldId, long sceneKey = 0);
+    void Attack(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0);
 
     /// <summary>拾取掉落物。</summary>
-    void Pickup(long playerId, long dropWorldId, long sceneKey = 0);
+    void Pickup(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0);
 
     /// <summary>设置当前目标（只影响服务端 AI 判定）。</summary>
-    void SetTarget(long playerId, long targetWorldId, long sceneKey = 0);
+    void SetTarget(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0);
 
     /// <summary>玩家存活心跳：网关定期调用，场景据此刷新 TTL，防止网关崩溃后留下幽灵。</summary>
-    void Touch(long playerId, long sceneKey = 0);
+    void Touch(long playerId, long sceneKey = 0, long sessionEpoch = 0);
 
     /// <summary>
     /// 背压反馈：网关告诉场景"这个玩家的下行通道堵了"。
     /// <para>level 0 = 正常；1 = 降频（丢弃部分高频状态包）。</para>
     /// </summary>
-    void SetCongestion(long playerId, byte level, long sceneKey = 0);
+    void SetCongestion(long playerId, byte level, long sceneKey = 0, long sessionEpoch = 0);
 }
 
 /// <summary>场景 → 客户端 的下行通道。由网关实现。</summary>

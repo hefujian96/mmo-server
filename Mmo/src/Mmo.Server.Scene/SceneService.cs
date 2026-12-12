@@ -27,9 +27,9 @@ public sealed class SceneService : ISceneService
     /// 注册"该玩家的推送该发回哪台网关"。由宿主注入，指向 <c>SceneDownlink.SetRoute</c>。
     /// <para>port ≤ 0 表示清除路由。</para>
     /// </summary>
-    public Action<long, string, int> OnRoute { get; set; }
+    public Action<long, string, int, long> OnRoute { get; set; }
 
-    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0, long sceneKey = 0)
+    public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0, long sceneKey = 0, long sessionEpoch = 0)
     {
         if (snapshot == null || snapshot.PlayerId <= 0)
             return new EnterSceneResult { Code = ErrorCode.InvalidParam };
@@ -40,8 +40,8 @@ public sealed class SceneService : ISceneService
         // 路由在地图线程校验通过后、首帧推送前绑定。入队失败不会覆盖原路由。
         var enter = new EnterPayload { Snapshot = snapshot, Tcs = tcs };
         if (!string.IsNullOrEmpty(pushHost) && pushPort > 0)
-            enter.BindRoute = () => OnRoute?.Invoke(snapshot.PlayerId, pushHost, pushPort);
-        if (!_scene.Post(new SceneMessage(SceneMsgKind.PlayerEnter, snapshot.PlayerId, enter)))
+            enter.BindRoute = () => OnRoute?.Invoke(snapshot.PlayerId, pushHost, pushPort, sessionEpoch);
+        if (!_scene.Post(new SceneMessage(SceneMsgKind.PlayerEnter, snapshot.PlayerId, enter, sessionEpoch)))
             return new EnterSceneResult { Code = ErrorCode.SystemErr };
 
         var result = await WithTimeout(tcs.Task, EnterTimeoutMs, new EnterSceneResult { Code = ErrorCode.Timeout })
@@ -53,42 +53,37 @@ public sealed class SceneService : ISceneService
         return result;
     }
 
-    public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0)
+    public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0, long sessionEpoch = 0)
     {
-        _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason));
+        _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason, sessionEpoch));
     }
 
-    public void MoveTo(long playerId, float x, float z, long sceneKey = 0)
-        => _scene.Post(new SceneMessage(SceneMsgKind.PlayerMove, playerId, new MovePayload { X = x, Z = z }));
+    public void MoveTo(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0)
+        => _scene.Post(new SceneMessage(SceneMsgKind.PlayerMove, playerId, new MovePayload { X = x, Z = z }, sessionEpoch));
 
     // ---- 战斗 ----
 
-    public void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0)
+    public void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.CastSkill, playerId,
-            new CastPayload { SkillId = skillId, TargetWorldId = targetWorldId }));
+            new CastPayload { SkillId = skillId, TargetWorldId = targetWorldId }, sessionEpoch));
 
-    public void Attack(long playerId, long targetWorldId, long sceneKey = 0)
+    public void Attack(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.MeleeAttack, playerId,
-            new TargetPayload { TargetWorldId = targetWorldId }));
+            new TargetPayload { TargetWorldId = targetWorldId }, sessionEpoch));
 
-    public void Pickup(long playerId, long dropWorldId, long sceneKey = 0)
+    public void Pickup(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.Pickup, playerId,
-            new TargetPayload { TargetWorldId = dropWorldId }));
+            new TargetPayload { TargetWorldId = dropWorldId }, sessionEpoch));
 
-    public void SetTarget(long playerId, long targetWorldId, long sceneKey = 0)
+    public void SetTarget(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.SetTarget, playerId,
-            new TargetPayload { TargetWorldId = targetWorldId }));
+            new TargetPayload { TargetWorldId = targetWorldId }, sessionEpoch));
 
-    public void Touch(long playerId, long sceneKey = 0)
-        => _scene.Post(new SceneMessage(SceneMsgKind.Touch, playerId));
+    public void Touch(long playerId, long sceneKey = 0, long sessionEpoch = 0)
+        => _scene.Post(new SceneMessage(SceneMsgKind.Touch, playerId, sessionEpoch: sessionEpoch));
 
-    /// <summary>
-    /// 背压回调：由宿主注入，指向 <c>SceneDownlink.SetCongestion</c>。
-    /// <para>下行通道线程安全，不需要绕场景线程。</para>
-    /// </summary>
-    public Action<long, byte> OnCongestion { get; set; }
-
-    public void SetCongestion(long playerId, byte level, long sceneKey = 0) => OnCongestion?.Invoke(playerId, level);
+    public void SetCongestion(long playerId, byte level, long sceneKey = 0, long sessionEpoch = 0)
+        => _scene.Post(new SceneMessage(SceneMsgKind.Congestion, playerId, level, sessionEpoch));
 
     public int OnlinePlayers => _scene.OnlinePlayers;
 

@@ -137,6 +137,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         public string Host;
         public int Port;
         public string Key;
+        public long SessionEpoch;
     }
 
     private readonly ConcurrentDictionary<long, RouteInfo> _routes = new();
@@ -262,7 +263,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
     /// 登记/清除玩家的回推路由。进场景时登记，离开时清除。
     /// <para>port ≤ 0 表示清除。</para>
     /// </summary>
-    public void SetRoute(long playerId, string host, int port)
+    public void SetRoute(long playerId, string host, int port, long sessionEpoch = 0)
     {
         if (string.IsNullOrEmpty(host) || port <= 0)
         {
@@ -270,7 +271,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             return;
         }
 
-        _routes[playerId] = new RouteInfo { Host = host, Port = port, Key = host + ":" + port };
+        _routes[playerId] = new RouteInfo { Host = host, Port = port, Key = host + ":" + port, SessionEpoch = sessionEpoch };
     }
 
     public string Stats =>
@@ -619,6 +620,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         _queue.Enqueue(new GatewayPushItem
         {
             PlayerId = playerId,
+            SessionEpoch = _routes.TryGetValue(playerId, out var route) ? route.SessionEpoch : 0,
             MsgId = msgId,
             Body = body,
             BodyLen = len,
@@ -715,6 +717,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             _queue.Enqueue(new GatewayPushItem
             {
                 PlayerId = playerIds[i],
+                SessionEpoch = _routes.TryGetValue(playerIds[i], out var route) ? route.SessionEpoch : 0,
                 MsgId = msgId,
                 Body = body,
                 EnqueuedMs = enqueuedAt,
@@ -949,7 +952,15 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             string key = "";
             string host = null;
             int port = 0;
-            if (_routes.TryGetValue(it.PlayerId, out var route))
+            _routes.TryGetValue(it.PlayerId, out var route);
+            if (it.SessionEpoch != (route?.SessionEpoch ?? 0))
+            {
+                if (it.Owned) ReturnBody(it.Body);
+                Interlocked.Decrement(ref _pending);
+                Interlocked.Increment(ref _dropped);
+                continue;
+            }
+            if (route != null)
             {
                 key = route.Key;
                 host = route.Host;

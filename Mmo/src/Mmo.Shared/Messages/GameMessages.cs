@@ -58,6 +58,8 @@ public sealed class ReqSelectPlayer : Protocol.IMessage
 [ProtoContract]
 public sealed class ResSelectPlayer : Protocol.IMessage
 {
+    // 仅 Base 到网关使用，网关重建客户端响应时不转发。
+    [ProtoMember(7)] public long SessionEpoch { get; set; }
     [ProtoMember(1)] public int Code { get; set; }
     [ProtoMember(2)] public PlayerBrief Player { get; set; }
     [ProtoMember(3)] public int Hp { get; set; }
