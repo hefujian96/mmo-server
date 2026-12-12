@@ -18,3 +18,8 @@ Logs/
 Library/
 Temp/
 Mmo/.tmp/
+
+# 会话记忆与临时产物
+.memsearch/
+.tmp/
+
