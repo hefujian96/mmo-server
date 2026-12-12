@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text.Json;
 using Mmo.Core.Diagnostics;
+using Mmo.Shared.Common;
 
 namespace Mmo.Server.Launcher;
 
@@ -23,9 +24,8 @@ public sealed class MmoConfig
 
     /// <summary>MySQL 连接串；连不上时进程拒绝启动。</summary>
     public string MySql { get; set; } =
-        "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;" +
-        "MinimumPoolSize=2;MaximumPoolSize=50;ConnectionTimeout=5;";
+        EnvConfig.DevMySql +
+        "Pooling=true;MinimumPoolSize=2;MaximumPoolSize=50;ConnectionTimeout=5;";
 
     public int LooperCount { get; set; } = 2;
     public int TargetFps { get; set; } = 20;
@@ -78,7 +78,7 @@ public sealed class MmoConfig
     {
         string env;
 
-        env = Environment.GetEnvironmentVariable("MMO_MYSQL");
+        env = EnvConfig.MySql();
         if (!string.IsNullOrWhiteSpace(env)) cfg.MySql = env;
 
         env = Environment.GetEnvironmentVariable("MMO_GATEWAY_PORT");

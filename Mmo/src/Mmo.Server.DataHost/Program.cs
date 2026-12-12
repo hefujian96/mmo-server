@@ -6,6 +6,7 @@ using Mmo.Core.Diagnostics;
 using Mmo.Server.Data;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
+using Mmo.Shared.Common;
 using Mmo.Shared.Rpc;
 
 namespace Mmo.Server.DataHost;
@@ -20,11 +21,7 @@ namespace Mmo.Server.DataHost;
 /// </summary>
 internal static class Program
 {
-    private const string DefaultCs =
-        "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=20;";
-
-    private static MySqlDataWriter _writer;
+        private static MySqlDataWriter _writer;
     private static RpcServer _rpc;
 
     private static long _batches;
@@ -41,7 +38,7 @@ internal static class Program
         if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
 
         int port = args.Length > 0 ? int.Parse(args[0]) : 7203;
-        string cs = Environment.GetEnvironmentVariable("MMO_MYSQL") ?? DefaultCs;
+        string cs = EnvConfig.MySql();
 
         Log.Info("================ Data 启动（写库）================");
 

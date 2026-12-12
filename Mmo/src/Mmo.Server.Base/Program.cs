@@ -26,11 +26,7 @@ namespace Mmo.Server.BaseHost;
 /// </summary>
 internal static class Program
 {
-    private const string DefaultCs =
-        "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=20;";
-
-    private static IPlayerStore _store;
+        private static IPlayerStore _store;
     private static BaseService _base;
     private static AssetService _assets;
     private static DataService _data;
@@ -46,7 +42,7 @@ internal static class Program
         if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
 
         int port = args.Length > 0 ? int.Parse(args[0]) : 7201;
-        string cs = Environment.GetEnvironmentVariable("MMO_MYSQL") ?? DefaultCs;
+        string cs = EnvConfig.MySql();
 
         ItemIdGen.Configure(1);
 

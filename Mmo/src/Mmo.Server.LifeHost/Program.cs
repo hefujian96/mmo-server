@@ -2,6 +2,7 @@ using System;
 using System.Text;
 using System.Threading;
 using Mmo.Core.Diagnostics;
+using Mmo.Shared.Common;
 using Mmo.Shared.Rpc;
 
 namespace Mmo.Server.LifeHost;
@@ -9,11 +10,7 @@ namespace Mmo.Server.LifeHost;
 /// <summary>Life 进程：时装 / 坐骑 / 宠物 / 图鉴（7211）。</summary>
 internal static class Program
 {
-    private const string DefaultCs =
-        "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;";
-
-    private static LifeService _svc;
+        private static LifeService _svc;
 
     private static int Main(string[] args)
     {
@@ -25,7 +22,7 @@ internal static class Program
         if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
 
         int port = args.Length > 0 ? int.Parse(args[0]) : 7211;
-        string cs = Environment.GetEnvironmentVariable("MMO_MYSQL") ?? DefaultCs;
+        string cs = EnvConfig.MySql();
 
         Log.Info("================ Life 启动（时装/坐骑/宠物/图鉴）================");
 

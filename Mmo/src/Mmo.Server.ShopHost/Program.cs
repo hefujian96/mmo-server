@@ -2,6 +2,7 @@ using System;
 using System.Text;
 using System.Threading;
 using Mmo.Core.Diagnostics;
+using Mmo.Shared.Common;
 using Mmo.Shared.Rpc;
 
 namespace Mmo.Server.ShopHost;
@@ -11,11 +12,7 @@ namespace Mmo.Server.ShopHost;
 /// </summary>
 internal static class Program
 {
-    private const string DefaultCs =
-        "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;";
-
-    private static ShopService _svc;
+        private static ShopService _svc;
 
     private static int Main(string[] args)
     {
@@ -27,7 +24,7 @@ internal static class Program
         if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
 
         int port = args.Length > 0 ? int.Parse(args[0]) : 7210;
-        string cs = Environment.GetEnvironmentVariable("MMO_MYSQL") ?? DefaultCs;
+        string cs = EnvConfig.MySql();
 
         Log.Info("================ Shop 启动（商城/限购/订单）================");
 

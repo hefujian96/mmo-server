@@ -94,5 +94,27 @@ ON DUPLICATE KEY UPDATE used=used";
         }
     }
 
+    /// <summary>
+    /// 回滚一次结算（发奖失败时用）：settled 减 1，玩家可以重试。
+    /// </summary>
+    public bool TryUnsettle(long pid, int dungeonId)
+    {
+        try
+        {
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE dungeon_daily SET settled=settled-1 WHERE pid=@p AND dungeonId=@d AND day=@y AND settled>0";
+            cmd.Parameters.AddWithValue("@p", pid);
+            cmd.Parameters.AddWithValue("@d", dungeonId);
+            cmd.Parameters.AddWithValue("@y", Today());
+            return cmd.ExecuteNonQuery() > 0;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[dungeon] TryUnsettle 失败 pid={pid}", ex);
+            return false;
+        }
+    }
+
     private static string Today() => DateTime.Now.ToString("yyyy-MM-dd");
 }

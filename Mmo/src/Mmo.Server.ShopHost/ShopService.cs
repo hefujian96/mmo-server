@@ -165,7 +165,13 @@ public sealed class ShopService : IDisposable
         }
 
         // ④ 记账（订单失败不影响玩家，但要计数）
-        if (!_db.AddOrder(pid, entry.Tid, buyNum, cost, trace)) Interlocked.Increment(ref _dbFail);
+        // ④ 记账：失败重试一次；仍失败就记 Error（有货无账，只能靠对账补录）
+        if (!_db.AddOrder(pid, entry.Tid, buyNum, cost, trace) &&
+            !_db.AddOrder(pid, entry.Tid, buyNum, cost, trace))
+        {
+            Interlocked.Increment(ref _dbFail);
+            Log.Error($"[shop] 订单落库失败（已重试）pid={pid} tid={entry.Tid} num={buyNum} cost={cost} trace={trace} —— 需对账补录");
+        }
 
         Interlocked.Increment(ref _orders);
         Interlocked.Add(ref _coinsSpent, cost);

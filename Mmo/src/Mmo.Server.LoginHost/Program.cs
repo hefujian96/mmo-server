@@ -6,6 +6,7 @@ using Mmo.Server.Core.Auth;
 using Mmo.Server.Core.Base;
 using Mmo.Server.Core.Http;
 using Mmo.Shared.Redis;
+using Mmo.Shared.Common;
 using Mmo.Shared.Rpc;
 
 namespace Mmo.Server.LoginHost;
@@ -23,11 +24,7 @@ internal static class Program
 {
     private const string Secret = "mmo-dev-secret-change-me";
 
-    private const string DefaultCs =
-        "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;MinimumPoolSize=2;MaximumPoolSize=50;";
-
-    private static LoginHttpServer _http;
+        private static LoginHttpServer _http;
 
     /// <summary>没有注册实例时的兜底网关地址（来自 services.json 或启动参数）。</summary>
     private static string _fallbackHost = "127.0.0.1";
@@ -43,7 +40,7 @@ internal static class Program
         if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
 
         int port = args.Length > 0 ? int.Parse(args[0]) : 8080;
-        string cs = Environment.GetEnvironmentVariable("MMO_MYSQL") ?? DefaultCs;
+        string cs = EnvConfig.MySql();
 
         // 兜底网关地址：可用第二个参数覆盖（host:port），默认 127.0.0.1:7001
         if (args.Length > 1)
