@@ -78,6 +78,70 @@ ON DUPLICATE KEY UPDATE updatedAt=updatedAt";
         }
     }
 
+    /// <summary>
+    /// 原子结算：把"读分 → 算 → 写分"压成一条**相对更新**，避免并发/多实例下的丢更新。
+    /// <para>
+    /// 之前是先 <c>LoadOrCreate</c> 拿旧分、算完再 <c>SaveScore</c> 覆盖写：
+    /// 单进程靠 pid 车道串行没问题，但两个 Battle 实例处理同一玩家时两边都读到旧分，会少加/多加一次。
+    /// 现在改成 <c>score = GREATEST(0, score + delta)</c>，由 MySQL 保证原子性，再读回新值。
+    /// </para>
+    /// </summary>
+    public (bool ok, int score, int wins, int losses) ApplyResult(long pid, int delta, bool win)
+    {
+        try
+        {
+            using var conn = Open();
+            using var tx = conn.BeginTransaction();
+
+            using (var ins = conn.CreateCommand())
+            {
+                ins.Transaction = tx;
+                ins.CommandText = @"INSERT IGNORE INTO battle_score (pid,score,wins,losses,updatedAt)
+VALUES (@p,0,0,0,@t)";
+                ins.Parameters.AddWithValue("@p", pid);
+                ins.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                ins.ExecuteNonQuery();
+            }
+
+            using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText = @"UPDATE battle_score
+SET score=GREATEST(0, score+@d),
+    wins=wins+@w,
+    losses=losses+@l,
+    updatedAt=@t
+WHERE pid=@p";
+                upd.Parameters.AddWithValue("@p", pid);
+                upd.Parameters.AddWithValue("@d", delta);
+                upd.Parameters.AddWithValue("@w", win ? 1 : 0);
+                upd.Parameters.AddWithValue("@l", win ? 0 : 1);
+                upd.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                upd.ExecuteNonQuery();
+            }
+
+            (int, int, int) result = (0, 0, 0);
+
+            using (var sel = conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT score,wins,losses FROM battle_score WHERE pid=@p";
+                sel.Parameters.AddWithValue("@p", pid);
+
+                using var r = sel.ExecuteReader();
+                if (r.Read()) result = (r.GetInt32(0), r.GetInt32(1), r.GetInt32(2));
+            }
+
+            tx.Commit();
+            return (true, result.Item1, result.Item2, result.Item3);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[battle] ApplyResult 失败 pid={pid}", ex);
+            return (false, 0, 0, 0);
+        }
+    }
+
     /// <summary>今天已用挑战次数。</summary>
     public int UsedToday(long pid)
     {

@@ -51,6 +51,10 @@ public sealed class TradeService : IDisposable
     private long _auctionOps;
     private long _mailOps;
 
+    /// <summary>补偿次数（托管/领奖失败后回滚成功的次数）与退款次数。</summary>
+    private long _compensations;
+    private long _refunds;
+
     private readonly Timer _pruneTimer;
 
     public TradeService(string connectionString, int port)
@@ -97,7 +101,7 @@ public sealed class TradeService : IDisposable
     public string Stats =>
         $"stateQ={_state.Depth} auctions={_auctions.Count} mails={_mails.Count} " +
         $"auctionOps={Interlocked.Read(ref _auctionOps)} mailOps={Interlocked.Read(ref _mailOps)} " +
-        $"dbFail={Interlocked.Read(ref _dbFail)}";
+        $"dbFail={Interlocked.Read(ref _dbFail)} comp={Interlocked.Read(ref _compensations)} refunds={Interlocked.Read(ref _refunds)}";
 
     // =================================================================
     //  注册
@@ -163,14 +167,18 @@ public sealed class TradeService : IDisposable
     //  调 Base（Trade 不碰资产）—— 只在 actor 外调用
     // =================================================================
 
-    private static RpcEnvelope CallBase(RpcMethod method, IMessage req, long pid)
+    /// <summary>
+    /// 调 Base。**必须 await**：之前在车道线程上 <c>.GetAwaiter().GetResult()</c>，
+    /// 拍卖高峰时会把 RPC 车道的线程全堵住（一次 Base 抖动 = 一批玩家请求排队）。
+    /// </summary>
+    private static async Task<RpcEnvelope> CallBaseAsync(RpcMethod method, IMessage req, long pid)
     {
         try
         {
-            return RpcClient.For("base")
+            return await RpcClient.For("base")
                 .CallAsync(method, req, 3000, idempotent: false,
                            opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()))
-                .GetAwaiter().GetResult();
+                .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -228,7 +236,7 @@ public sealed class TradeService : IDisposable
             return new ResAuction { Code = ErrorCode.InvalidParam, Message = "价格非法" };
 
         // 托管：物品从卖家背包原子扣走（在 Base 里完成）—— actor 之外
-        var escrowResp = CallBase(RpcMethod.EscrowItem, new RpcEscrowReq { InstanceId = req.InstanceId }, pid);
+        var escrowResp = await CallBaseAsync(RpcMethod.EscrowItem, new RpcEscrowReq { InstanceId = req.InstanceId }, pid).ConfigureAwait(false);
         var escrow = RpcCodec.Deserialize<RpcEscrowResp>(escrowResp.Payload);
 
         if (escrowResp.Code != 0 || escrow.Code != 0)
@@ -241,29 +249,74 @@ public sealed class TradeService : IDisposable
         int escrowTid = escrow.Tid;
         int escrowNum = escrow.Num;
 
-        return await RunStateAsync(() =>
+        // 托管已经成功（物品已从背包扣走）。从这里开始**任何失败都必须把物品退回去**，
+        // 否则玩家平白丢一件东西（托管成功 + 写拍卖失败 = 物品凭空消失）。
+        Auction auction;
+
+        try
         {
-            var io = new List<Action>();
-
-            var a = new Auction
+            auction = await _state.RunAsync(() =>
             {
-                Id = _nextAuctionId++,
-                SellerPid = pid,
-                InstanceId = req.InstanceId,
-                Tid = escrowTid,
-                Num = escrowNum <= 0 ? 1 : escrowNum,
-                Price = req.Price,
-                Status = 0,
-                ExpireAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 48 * 3600,
-            };
+                var a = new Auction
+                {
+                    Id = _nextAuctionId++,
+                    SellerPid = pid,
+                    InstanceId = req.InstanceId,
+                    Tid = escrowTid,
+                    Num = escrowNum <= 0 ? 1 : escrowNum,
+                    Price = req.Price,
+                    Status = 0,
+                    ExpireAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 48 * 3600,
+                };
 
-            _auctions[a.Id] = a;
-            io.Add(() => SaveAuctionTracked(a.Clone()));
+                _auctions[a.Id] = a;
+                Interlocked.Increment(ref _auctionOps);
 
-            Interlocked.Increment(ref _auctionOps);
+                return a.Clone();
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[trade] 上架进 actor 失败 pid={pid} inst={req.InstanceId}", ex);
+            await RefundEscrowAsync(pid, escrowTid, escrowNum, "拍卖上架失败").ConfigureAwait(false);
+            return new ResAuction { Code = ErrorCode.SystemErr, Message = "上架失败，物品已退回" };
+        }
 
-            return ((IMessage)new ResAuction { Code = 0, AuctionId = a.Id }, io);
-        }).ConfigureAwait(false);
+        // 落库（actor 外）。失败 → 撤销内存里的拍卖 + 退回物品。
+        if (!_db.SaveAuction(auction))
+        {
+            Interlocked.Increment(ref _dbFail);
+            Interlocked.Increment(ref _compensations);
+
+            await _state.RunAsync(() => _auctions.Remove(auction.Id)).ConfigureAwait(false);
+            await RefundEscrowAsync(pid, escrowTid, escrowNum, "拍卖落库失败").ConfigureAwait(false);
+
+            return new ResAuction { Code = ErrorCode.SystemErr, Message = "上架失败，物品已退回" };
+        }
+
+        return new ResAuction { Code = 0, AuctionId = auction.Id };
+    }
+
+    /// <summary>
+    /// 把托管出去的物品退回（补偿）。退不回去就是真的丢东西了：必须记 Error 并计数。
+    /// </summary>
+    private async Task RefundEscrowAsync(long pid, int tid, int num, string reason)
+    {
+        var resp = await CallBaseAsync(RpcMethod.AddItem,
+            new RpcAddItemReq { Tid = tid, Num = num <= 0 ? 1 : num, Reason = "auction_refund" }, pid)
+            .ConfigureAwait(false);
+
+        int code = resp?.Payload != null ? RpcCodec.Deserialize<RpcAck>(resp.Payload).Code : ErrorCode.SystemErr;
+
+        if (code == ErrorCode.Ok)
+        {
+            Interlocked.Increment(ref _refunds);
+            Log.Warn($"[trade] 补偿退回物品 pid={pid} tid={tid} num={num}（{reason}）");
+        }
+        else
+        {
+            Log.Error($"[trade] 补偿失败！pid={pid} tid={tid} num={num} code={code}（{reason}）—— 需要人工补发");
+        }
     }
 
     private async Task<IMessage> AuctionBuyAsync(long pid, ReqAuctionBuy req)
@@ -386,104 +439,152 @@ public sealed class TradeService : IDisposable
         });
     }
 
+    /// <summary>
+    /// 领取单封邮件。顺序：**先发奖（Base 内原子）→ 成功后再标记已领**。
+    /// <para>
+    /// 之前是"先标记再发奖"，发奖失败就变成"邮件领了但钱没了"。
+    /// 现在发奖失败时邮件保持未领，玩家可以直接重试。
+    /// </para>
+    /// </summary>
     private async Task<IMessage> MailClaimAsync(long pid, ReqMailClaim req)
     {
-        // ① actor 内：改状态（防重复领取），落库动作带回 handler 线程执行
-        var claim = await _state.RunAsync(() =>
+        // ① actor 内：只读校验（不改状态）
+        var plan = await _state.RunAsync(() =>
         {
             if (!_mails.TryGetValue(req.MailId, out var m))
-                return (ok: false, resp: (IMessage)new ResMail { Code = ErrorCode.NotFound }, coin: 0L, tid: 0, num: 0, mailId: 0L, save: (Action)null);
+                return new MailClaimPlan { Code = ErrorCode.NotFound };
 
-            if (m.ToPid != pid)
-                return (ok: false, resp: (IMessage)new ResMail { Code = ErrorCode.NoPermission }, coin: 0L, tid: 0, num: 0, mailId: 0L, save: (Action)null);
+            if (m.ToPid != pid) return new MailClaimPlan { Code = ErrorCode.NoPermission };
+            if (m.Status == 2) return new MailClaimPlan { Code = ErrorCode.MailAlreadyClaimed };
 
-            if (m.Status == 2)
-                return (ok: false, resp: (IMessage)new ResMail { Code = ErrorCode.MailAlreadyClaimed }, coin: 0L, tid: 0, num: 0, mailId: 0L, save: (Action)null);
-
-            m.Status = 2;
-            var snapshot = m.Clone();
-
-            return (ok: true, resp: (IMessage)null, coin: m.Coin, tid: m.ItemTid, num: m.ItemNum, mailId: m.Id,
-                    save: (Action)(() => SaveMailTracked(snapshot)));
+            return new MailClaimPlan { Code = ErrorCode.Ok, MailId = m.Id, Coin = m.Coin, Tid = m.ItemTid, Num = m.ItemNum };
         }).ConfigureAwait(false);
 
-        if (!claim.ok) return claim.resp;
+        if (plan.Code != ErrorCode.Ok) return new ResMail { Code = plan.Code };
 
-        // ② 先把"已领取"落库，再发资产：崩溃最多是"标记了但没发"，不会重复领取
-        try { claim.save?.Invoke(); }
-        catch (Exception ex) { Log.Error("[trade] 领取状态落库失败", ex); }
+        // ② actor 外：原子发奖（失败不动邮件状态，可重试）
+        if (!await GrantRewardAsync(pid, plan.Coin, plan.Tid, plan.Num, "mail_claim").ConfigureAwait(false))
+            return new ResMail { Code = ErrorCode.SystemErr, Message = "领取失败，请重试" };
 
-        // ③ actor 外：发放附件（真正加资产在 Base）
-        if (claim.coin > 0)
-            CallBase(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = claim.coin, Reason = "mail_claim" }, pid);
+        // ③ 发奖成功后再标记（再校验一次，防并发重复领取）
+        var mark = await _state.RunAsync(() =>
+        {
+            if (!_mails.TryGetValue(plan.MailId, out var m) || m.ToPid != pid || m.Status == 2)
+                return (ok: false, snapshot: (Mail)null);
 
-        if (claim.tid > 0 && claim.num > 0)
-            CallBase(RpcMethod.AddItem,
-                new RpcAddItemReq { Tid = claim.tid, Num = claim.num, Reason = "mail_claim" }, pid);
+            m.Status = 2;
+            return (ok: true, snapshot: m.Clone());
+        }).ConfigureAwait(false);
+
+        if (!mark.ok) return new ResMail { Code = ErrorCode.MailAlreadyClaimed };
+
+        if (!_db.SaveMail(mark.snapshot)) Interlocked.Increment(ref _dbFail);
+        Interlocked.Increment(ref _mailOps);
 
         return new ResMail
         {
             Code = 0,
-            MailId = claim.mailId,
-            Coin = claim.coin,
-            ItemTid = claim.tid,
-            ItemNum = claim.num,
+            MailId = plan.MailId,
+            Coin = plan.Coin,
+            ItemTid = plan.Tid,
+            ItemNum = plan.Num,
         };
     }
 
     /// <summary>
-    /// 一键领取（最多 50 封）：先在这一步把所有邮件标记已领（一条 UPDATE），
-    /// 再在 actor 外统一发钱/发物（按 tid 聚合成少量 RPC）。
+    /// 一键领取（最多 50 封）：逐封"发奖 → 标记"，单封失败只跳过它，不影响其他邮件。
     /// </summary>
     private async Task<IMessage> MailClaimAllAsync(long pid, ReqMailClaimAll _)
     {
-        var claim = await _state.RunAsync(() =>
+        // ① actor 内：挑出可领的邮件（只读）
+        var plans = await _state.RunAsync(() =>
         {
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var list = new List<MailClaimPlan>();
 
-            var picked = new List<Mail>();
             foreach (var m in _mails.Values)
             {
-                if (picked.Count >= 50) break;
+                if (list.Count >= 50) break;
                 if (m.ToPid != pid) continue;
                 if (m.Status == 2) continue;
                 if (m.ExpireAt > 0 && m.ExpireAt < now) continue;
-                picked.Add(m);
+
+                list.Add(new MailClaimPlan { Code = ErrorCode.Ok, MailId = m.Id, Coin = m.Coin, Tid = m.ItemTid, Num = m.ItemNum });
             }
 
-            long coin = 0;
-            var items = new Dictionary<int, int>();
-            var ids = new long[picked.Count];
-
-            for (int i = 0; i < picked.Count; i++)
-            {
-                var m = picked[i];
-                ids[i] = m.Id;
-                m.Status = 2;
-
-                if (m.Coin > 0) coin += m.Coin;
-                if (m.ItemTid > 0 && m.ItemNum > 0)
-                    items[m.ItemTid] = (items.TryGetValue(m.ItemTid, out int n) ? n : 0) + m.ItemNum;
-            }
-
-            return (count: picked.Count, coin, items, ids);
+            return list;
         }).ConfigureAwait(false);
 
-        if (claim.count == 0)
+        if (plans.Count == 0)
             return new ResMail { Code = ErrorCode.Ok, ClaimedCount = 0, Message = "没有可领取的邮件" };
 
-        if (!_db.MarkMailsClaimed(pid, claim.ids)) Interlocked.Increment(ref _dbFail);
-        Interlocked.Add(ref _mailOps, claim.count);
+        // ② 逐封发奖，成功的才标记
+        int claimed = 0;
+        long claimedCoin = 0;
+        int failed = 0;
 
-        if (claim.coin > 0)
-            CallBase(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = claim.coin, Reason = "mail_claim_all" }, pid);
+        foreach (var plan in plans)
+        {
+            if (!await GrantRewardAsync(pid, plan.Coin, plan.Tid, plan.Num, "mail_claim_all").ConfigureAwait(false))
+            {
+                failed++;
+                continue;
+            }
 
-        foreach (var kv in claim.items)
-            CallBase(RpcMethod.AddItem, new RpcAddItemReq { Tid = kv.Key, Num = kv.Value, Reason = "mail_claim_all" }, pid);
+            var mark = await _state.RunAsync(() =>
+            {
+                if (!_mails.TryGetValue(plan.MailId, out var m) || m.ToPid != pid || m.Status == 2)
+                    return (ok: false, snapshot: (Mail)null);
 
-        Log.Info($"[trade] 一键领取 pid={pid} 邮件={claim.count} 金币={claim.coin} 物品种类={claim.items.Count}");
+                m.Status = 2;
+                return (ok: true, snapshot: m.Clone());
+            }).ConfigureAwait(false);
 
-        return new ResMail { Code = 0, ClaimedCount = claim.count, ClaimedCoin = claim.coin };
+            if (!mark.ok) continue;
+
+            if (!_db.SaveMail(mark.snapshot)) Interlocked.Increment(ref _dbFail);
+
+            claimed++;
+            claimedCoin += plan.Coin;
+        }
+
+        Interlocked.Add(ref _mailOps, claimed);
+
+        Log.Info($"[trade] 一键领取 pid={pid} 领了={claimed} 金币={claimedCoin} 失败={failed}");
+
+        return new ResMail
+        {
+            Code = ErrorCode.Ok,
+            ClaimedCount = claimed,
+            ClaimedCoin = claimedCoin,
+            Message = failed > 0 ? $"部分邮件领取失败（{failed} 封），可重试" : "",
+        };
+    }
+
+    /// <summary>原子发奖（Base 内金币+物品一次完成）。失败返回 false，调用方保持未领状态可重试。</summary>
+    private static async Task<bool> GrantRewardAsync(long pid, long coin, int tid, int num, string reason)
+    {
+        if (coin == 0 && (tid <= 0 || num <= 0)) return true;
+
+        var env = await CallBaseAsync(RpcMethod.GrantReward,
+            new RpcGrantRewardReq { Coin = coin, Tid = tid, Num = num, Reason = reason }, pid).ConfigureAwait(false);
+
+        int code = env?.Payload != null ? RpcCodec.Deserialize<RpcAck>(env.Payload).Code : ErrorCode.SystemErr;
+
+        if (code == ErrorCode.Ok) return true;
+
+        Log.Error($"[trade] 发奖失败 pid={pid} coin={coin} tid={tid} x{num} code={code}");
+        return false;
+    }
+
+    /// <summary>领取计划（actor 内产出、actor 外执行）。</summary>
+    private sealed class MailClaimPlan
+    {
+        public int Code;
+        public long MailId;
+        public long Coin;
+        public int Tid;
+        public int Num;
     }
 
     /// <summary>内部发信（拍卖成交/下架/系统补偿都走它）。只在 actor 线程执行。</summary>

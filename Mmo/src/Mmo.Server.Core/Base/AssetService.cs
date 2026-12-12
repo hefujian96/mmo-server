@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Concurrent;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Linq;
 using Mmo.Core.Diagnostics;
@@ -37,6 +39,9 @@ public sealed class AssetService : IAssetService, IDisposable
     /// <summary>每玩家一把锁：同一个玩家串行，不同玩家并行。</summary>
     private readonly ConcurrentDictionary<long, object> _locks = new();
 
+    /// <summary>每玩家一把异步加载闸（同一玩家并发首访只查一次库）。</summary>
+    private readonly ConcurrentDictionary<long, SemaphoreSlim> _loadGates = new();
+
     public AssetService(PlayerDataRepository repo, DataService data, ItemConfig items)
     {
         _repo = repo;
@@ -45,6 +50,23 @@ public sealed class AssetService : IAssetService, IDisposable
     }
 
     public ItemConfig Items => _items;
+
+    /// <summary>关键写失败次数（物品/金币）。这些写失败意味着数据真的丢了，必须可见。</summary>
+    private long _urgentFailures;
+
+    public long UrgentFailures => Interlocked.Read(ref _urgentFailures);
+
+    /// <summary>关键写（物品/金币/装备）：失败记 Error 并计数，成功返回 true。</summary>
+    private bool WriteUrgentTracked(DataChange c)
+    {
+        var ack = _data.WriteUrgent(c);
+        if (ack != Ack.Failed) return true;
+
+        Interlocked.Increment(ref _urgentFailures);
+        Log.Error($"[base] 关键写失败 kind={c.Kind}（物品/金币可能丢失，见 data failed 计数）");
+        return false;
+    }
+
     public DataService Data => _data;
 
     private object LockOf(long playerId) => _locks.GetOrAdd(playerId, static _ => new object());
@@ -64,6 +86,35 @@ public sealed class AssetService : IAssetService, IDisposable
             var loaded = _repo.Load(playerId);
             if (loaded != null) _cache[playerId] = loaded;
             return loaded;
+        }
+    }
+
+    /// <summary>
+    /// 预热加载（异步）：保证玩家数据已在缓存里，**不阻塞 RPC 车道线程**。
+    /// <para>
+    /// 每玩家一把 <see cref="SemaphoreSlim"/>：同一玩家的并发首访只会查一次库，其余等它加载完。
+    /// handler 的推荐写法是 <c>await GetAsync(pid)</c> 之后再走同步的 AddItem/AddCoin（此时必是缓存命中）。
+    /// </para>
+    /// </summary>
+    public async Task<PlayerData> GetAsync(long playerId)
+    {
+        if (_cache.TryGetValue(playerId, out var cached)) return cached;
+
+        var gate = _loadGates.GetOrAdd(playerId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync().ConfigureAwait(false);
+
+        try
+        {
+            if (_cache.TryGetValue(playerId, out cached)) return cached;
+
+            var loaded = await _repo.LoadAsync(playerId).ConfigureAwait(false);
+            if (loaded != null) _cache[playerId] = loaded;
+
+            return loaded;
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 

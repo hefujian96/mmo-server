@@ -117,8 +117,6 @@ public sealed class BattleService : IDisposable
         if (req.TargetPid == pid || req.TargetPid <= 0)
             return Ok(new ResArenaResult { Code = ErrorCode.InvalidParam, Message = "目标非法" });
 
-        var (score, wins, losses) = _db.LoadOrCreate(pid);
-
         // ① 次数（DB 原子扣减，防并发刷次数）
         if (!_db.TryConsumeChallenge(pid, MaxChallengesPerDay))
             return Ok(new ResArenaResult { Code = ErrorCode.InvalidParam, Message = "今日挑战次数已用完" });
@@ -138,11 +136,10 @@ public sealed class BattleService : IDisposable
         bool win = myPower * roll >= opPower;
 
         int delta = win ? WinDelta : LoseDelta;
-        int newScore = Math.Max(0, score + delta);
 
-        if (win) wins++; else losses++;
-
-        if (!_db.SaveScore(pid, newScore, wins, losses)) Interlocked.Increment(ref _dbFail);
+        // ③ 原子相对更新（并发/多实例下不丢更新），并读回新分
+        var (ok, newScore, _, _) = _db.ApplyResult(pid, delta, win);
+        if (!ok) Interlocked.Increment(ref _dbFail);
         _db.AddRecord(pid, req.TargetPid, win, delta,
             $"{(win ? "胜" : "负")} vs {op.Value.name}(战力 {opPower}) 我的战力 {myPower}");
 

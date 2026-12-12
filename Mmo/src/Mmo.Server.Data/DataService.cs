@@ -43,15 +43,11 @@ public sealed class DataChange
     public EquipSlot[] EquipSlots;
     public long[] EquipInstanceIds;
 
-    /// <summary>幂等键：同一个 version 重复写会被忽略。</summary>
-    public long Version;
-
     public static DataChange ForPlayer(PlayerData p) => new()
     {
         Kind = DataChangeKind.UpsertPlayer,
         Key = p.PlayerId,
         Player = p,
-        Version = p.Version,
     };
 
     public static DataChange ForItem(long ownerId, ItemInstance item) => new()
@@ -167,6 +163,8 @@ public sealed class DataService : IDisposable
     private long _flushed;
     private long _failed;
     private long _busy;
+    private long _dropped;
+    private long _lastDropLogMs;
     private long _urgent;
     private long _lastFlushMs;
 
@@ -181,7 +179,7 @@ public sealed class DataService : IDisposable
 
     public string Stats =>
         $"queued={_enqueued} merged={_merged} flushed={_flushed} urgent={_urgent} " +
-        $"failed={_failed} busy={_busy} pending={Pending} degraded={_degraded} " +
+        $"failed={_failed} busy={_busy} dropped={Interlocked.Read(ref _dropped)} pending={Pending} degraded={_degraded} " +
         $"lastFlush={_lastFlushMs}ms";
 
     public int Pending
@@ -207,6 +205,18 @@ public sealed class DataService : IDisposable
     // ================================================================
 
     /// <summary>普通写入：进队列，等攒批。（位置 / HP）</summary>
+    /// <summary>
+    /// 普通写入：进队列，等攒批。
+    ///
+    /// <para>
+    /// **背压语义（显式约定，别当成"随便丢"）**：
+    /// <list type="bullet">
+    /// <item>关键变更（<c>UpsertPlayer</c> 金币/等级、<c>UpdateProgress</c> 经验）→ 队列满时**兜底直写**，永不丢；</item>
+    /// <item>可丢变更（<c>UpdatePosition</c> 位置、<c>AppendLog</c> 流水）→ 返回 <see cref="Ack.Busy"/>，由调用方丢弃并计数；</item>
+    /// <item>物品/装备走 <see cref="WriteUrgent"/>，不经过这里。</item>
+    /// </list>
+    /// </para>
+    /// </summary>
     public Ack Enqueue(DataChange c)
     {
         if (c == null) return Ack.Failed;
@@ -220,11 +230,14 @@ public sealed class DataService : IDisposable
             {
                 Interlocked.Increment(ref _busy);
 
-                // 背压时对"不能丢"的变更做兜底直写，避免玩家回档/丢经验
+                // 关键变更不能丢：队列满时兜底直写（宁可慢一次，也不能回档丢金币/经验）
                 if (c.Kind == DataChangeKind.UpsertPlayer
                     || c.Kind == DataChangeKind.UpdateProgress)
                     return WriteDirect(c) ? Ack.Ok : Ack.Failed;
 
+                // 可丢变更：显式丢弃并计数（位置丢一帧无感；流水丢一条不影响正确性）
+                Interlocked.Increment(ref _dropped);
+                LogDropped(c.Kind);
                 return Ack.Busy;
             }
 
@@ -236,6 +249,22 @@ public sealed class DataService : IDisposable
         }
 
         return Ack.Accepted;
+    }
+
+    /// <summary>丢弃计数（背压时被丢掉的可丢变更条数）。</summary>
+    public long Dropped => Interlocked.Read(ref _dropped);
+
+    /// <summary>丢包告警限流：每 10 秒最多打一条，避免刷屏。</summary>
+    private void LogDropped(DataChangeKind kind)
+    {
+        long now = Environment.TickCount64;
+        long last = Interlocked.Read(ref _lastDropLogMs);
+
+        if (now - last < 10_000) return;
+        if (Interlocked.CompareExchange(ref _lastDropLogMs, now, last) != last) return;
+
+        Console.WriteLine($"[data] 队列已满({HighWatermark})，丢弃可丢变更 kind={kind} " +
+                 $"累计 dropped={Dropped} failed={Interlocked.Read(ref _failed)} degraded={_degraded}");
     }
 
     /// <summary>关键写入：**同步等落库**。（物品 / 金币）</summary>

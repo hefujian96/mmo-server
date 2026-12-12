@@ -439,3 +439,19 @@ public sealed class RpcPlayerStatsResp : IMessage
     [ProtoMember(6)] public int Defense { get; set; }
     [ProtoMember(7)] public int MaxHp { get; set; }
 }
+
+/// <summary>
+/// 原子发奖：金币 + 物品一次完成。
+/// <para>
+/// 为什么需要它：邮件领取如果分两次调 AddCoin / AddItem，第二次失败时第一次已经生效，
+/// 调用方无论"标记已领"还是"不标记"都会错（丢奖励或重复发）。放进 Base 内部一次做完，
+/// 物品失败时把金币回滚掉，调用方只需要一个布尔结果。
+/// </para>
+[ProtoContract]
+public sealed class RpcGrantRewardReq : IMessage
+{
+    [ProtoMember(1)] public long Coin { get; set; }
+    [ProtoMember(2)] public int Tid { get; set; }
+    [ProtoMember(3)] public int Num { get; set; }
+    [ProtoMember(4)] public string Reason { get; set; } = "";
+}

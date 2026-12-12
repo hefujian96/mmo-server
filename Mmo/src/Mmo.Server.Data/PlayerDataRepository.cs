@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using MySqlConnector;
 using Mmo.Game.Items;
 
@@ -109,6 +110,105 @@ FROM player WHERE id=@id LIMIT 1";
 
             using var r2 = eq.ExecuteReader();
             while (r2.Read())
+            {
+                byte slot = r2.GetByte(0);
+                long instId = r2.GetInt64(1);
+
+                var item = p.Bag.Get(instId);
+                if (item == null) continue;
+
+                p.Bag.RemoveAll(instId);
+                p.Equip[(EquipSlot)slot] = item;
+            }
+        }
+        catch (MySqlException)
+        {
+            // 表还没建（首次升级）——忽略
+        }
+    }
+
+    /// <summary>
+    /// 异步读一个玩家的完整数据。
+    /// <para>
+    /// 存在的意义：Base 的冷加载不能占用 RPC 车道线程。同步 <see cref="Load"/> 在
+    /// 每玩家锁里查库，玩家一多就把车道线程全堵在 MySQL 上（登录洪水时最明显）。
+    /// </para>
+    /// </summary>
+    public async Task<PlayerData> LoadAsync(long playerId)
+    {
+        await using var conn = Open();
+        await conn.OpenAsync().ConfigureAwait(false);
+
+        PlayerData p = null;
+
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = @"
+SELECT id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ
+FROM player WHERE id=@id LIMIT 1";
+            cmd.Parameters.AddWithValue("@id", playerId);
+
+            await using var r = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+            if (!await r.ReadAsync().ConfigureAwait(false)) return null;
+
+            p = new PlayerData
+            {
+                PlayerId = r.GetInt64(0),
+                AccountId = r.GetInt64(1),
+                Name = r.GetString(2),
+                Job = r.GetInt32(3),
+                Level = r.GetInt32(4),
+                Exp = r.GetInt64(5),
+                Hp = r.GetInt32(6),
+                MaxHp = r.GetInt32(7),
+                Mp = r.GetInt32(8),
+                MaxMp = r.GetInt32(9),
+                Coin = r.GetInt64(10),
+                MapId = r.GetInt32(11),
+                X = r.GetFloat(12),
+                Z = r.GetFloat(13),
+            };
+        }
+
+        await LoadItemsAsync(conn, p).ConfigureAwait(false);
+        p.ApplyEquipStats(_items);
+        return p;
+    }
+
+    private async Task LoadItemsAsync(MySqlConnection conn, PlayerData p)
+    {
+        var loaded = new List<ItemInstance>();
+
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id, tid, num, strengthen, bound, affixes FROM item_instance WHERE ownerId=@o";
+            cmd.Parameters.AddWithValue("@o", p.PlayerId);
+
+            await using var r = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
+            while (await r.ReadAsync().ConfigureAwait(false))
+            {
+                loaded.Add(new ItemInstance
+                {
+                    Id = r.GetInt64(0),
+                    Tid = r.GetInt32(1),
+                    Num = r.GetInt32(2),
+                    Strengthen = r.GetInt32(3),
+                    Bound = r.GetBoolean(4),
+                    Affixes = r.IsDBNull(5) ? null : (byte[])r.GetValue(5),
+                });
+            }
+        }
+
+        foreach (var it in loaded) p.Bag.Restore(it);
+
+        try
+        {
+            await using var eq = conn.CreateCommand();
+            eq.CommandText = "SELECT slot, instanceId FROM player_equip WHERE playerId=@p";
+            eq.Parameters.AddWithValue("@p", p.PlayerId);
+
+            await using var r2 = await eq.ExecuteReaderAsync().ConfigureAwait(false);
+            while (await r2.ReadAsync().ConfigureAwait(false))
             {
                 byte slot = r2.GetByte(0);
                 long instId = r2.GetInt64(1);

@@ -34,6 +34,7 @@ public sealed class LifeService : IDisposable
     private long _unlocks;
     private long _equips;
     private long _dbFail;
+    private long _compensations;
 
     public LifeService(string connectionString, int port, LifeConfig cfg)
     {
@@ -53,7 +54,7 @@ public sealed class LifeService : IDisposable
 
     public string Stats =>
         $"unlocks={Interlocked.Read(ref _unlocks)} equips={Interlocked.Read(ref _equips)} " +
-        $"dbFail={Interlocked.Read(ref _dbFail)} items={_cfg.Items.Count}";
+        $"dbFail={Interlocked.Read(ref _dbFail)} comp={Interlocked.Read(ref _compensations)} items={_cfg.Items.Count}";
 
     // =================================================================
     //  RPC
@@ -141,7 +142,28 @@ public sealed class LifeService : IDisposable
             return Ok(new ResLife { Code = ErrorCode.SystemErr, Message = "扣券失败" });
         }
 
-        if (!_db.Add(pid, req.Kind, req.ItemId)) Interlocked.Increment(ref _dbFail);
+        // 券已经扣掉了。从这里开始写库失败必须**把券退回去**，否则玩家白丢一张券。
+        if (!_db.Add(pid, req.Kind, req.ItemId))
+        {
+            Interlocked.Increment(ref _dbFail);
+
+            // 先确认是不是"其实已经拥有"（INSERT ... ON DUPLICATE 影响 0 行）
+            var owned2 = new HashSet<(int, int)>();
+            var equipped2 = new Dictionary<int, int>();
+            _db.Load(pid, owned2, equipped2);
+
+            if (owned2.Contains((req.Kind, req.ItemId)))
+            {
+                var dup = _cfg.ToRes(owned2, equipped2);
+                dup.Code = ErrorCode.InvalidState;
+                dup.Message = "已经拥有";
+                return Ok(dup);
+            }
+
+            await RefundTicketAsync(pid, entry.TicketTid, trace).ConfigureAwait(false);
+
+            return Ok(new ResLife { Code = ErrorCode.SystemErr, Message = "解锁失败，券已退回" });
+        }
 
         owned.Add((req.Kind, req.ItemId));
         _db.Load(pid, owned, equipped);
@@ -151,6 +173,33 @@ public sealed class LifeService : IDisposable
         var view = _cfg.ToRes(owned, equipped);
         view.Message = "解锁成功";
         return Ok(view);
+    }
+
+    /// <summary>补偿：把解锁券退回（失败要记 Error，等于玩家丢券）。</summary>
+    private async Task RefundTicketAsync(long pid, int ticketTid, string trace)
+    {
+        try
+        {
+            var resp = await RpcClient.For("base")
+                .PostAsync(RpcMethod.AddItem,
+                           new RpcAddItemReq { Tid = ticketTid, Num = 1, Reason = "life_unlock_refund" },
+                           opId: RpcCodec.MakeOpId(pid, 0, trace ?? ""))
+                .ConfigureAwait(false);
+
+            if (resp)
+            {
+                Interlocked.Increment(ref _compensations);
+                Log.Warn($"[life] 补偿退回解锁券 pid={pid} ticket={ticketTid}");
+            }
+            else
+            {
+                Log.Error($"[life] 补偿失败！pid={pid} ticket={ticketTid} —— 需要人工补发");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[life] 补偿异常 pid={pid} ticket={ticketTid}", ex);
+        }
     }
 
     /// <summary>装备：必须已拥有；成功后通过 Chat 推送总线通知自己"外观变了"。</summary>
