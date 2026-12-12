@@ -118,14 +118,14 @@ public sealed class PlayerData
     public bool AddCoin(long delta)
     {
         if (delta == 0) return true;
-        if (delta < 0 && Coin + delta < 0) return false;   // 不允许负数
+        if (delta < -Coin || delta > long.MaxValue - Coin) return false;
         Coin += delta;
         Touch();
         return true;
     }
 
     /// <summary>加物品。满包返回 false。</summary>
-    public bool AddItem(int tid, int num, ItemConfig cfg, out ItemInstance added)
+    public bool AddItem(int tid, int num, ItemConfig cfg, out ItemInstance added, List<ItemInstance> changed = null)
     {
         added = null;
         if (tid <= 0 || num <= 0) return false;
@@ -138,9 +138,9 @@ public sealed class PlayerData
             Bound = cfg?.Get(tid)?.BindOnPickup ?? false,
         };
 
-        if (!Bag.TryAdd(inst, cfg, out long realId)) return false;
+        if (!Bag.TryAdd(inst, cfg, out long realId, changed)) return false;
 
-        added = inst;
+        added = Bag.Get(realId);
         Touch();
         return true;
     }

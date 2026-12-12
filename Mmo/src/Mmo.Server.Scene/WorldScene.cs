@@ -38,6 +38,7 @@ public static class SceneMsgKind
 public sealed class EnterPayload
 {
     public SpatialSnapshot Snapshot;
+    public Action BindRoute;
     public TaskCompletionSource<EnterSceneResult> Tcs;
 }
 
@@ -78,6 +79,7 @@ public sealed partial class WorldScene : SceneActor
     private readonly List<TimerEntry> _dueBuf = new();
 
     private readonly SceneDownlink _downlink;
+    private readonly SceneDownlink.SceneBuffer _buffer;
     private readonly int _mapId;
     private long _nextWorldId;
 
@@ -104,6 +106,7 @@ public sealed partial class WorldScene : SceneActor
         Name = $"map{mapId}-line{lineIndex}";
         _mapId = mapId;
         _downlink = downlink;
+        _buffer = downlink.CreateBuffer();
         _nextWorldId = sceneId * 1_000_000 + 1;
         _rng = new XorShiftRandom((ulong)sceneId * 7919UL + 17UL);
     }
@@ -187,6 +190,7 @@ public sealed partial class WorldScene : SceneActor
 
     private void HandleEnter(EnterPayload payload)
     {
+        if (payload.Tcs?.Task.IsCompleted == true) return;
         var snap = payload.Snapshot;
 
         if (_players.TryGetValue(snap.PlayerId, out var existing))
@@ -197,6 +201,7 @@ public sealed partial class WorldScene : SceneActor
             //   ② 观察者收到一次 Leave + 一次 Enter（同一个人"闪一下"）；
             //   ③ 客户端超时重试会把已经站着的角色重建一遍。
             // 这里只给本人重发一次视野快照（客户端按 WorldId 幂等追加），然后直接返回原 WorldId。
+            payload.BindRoute?.Invoke();
             ResendEnterSnapshot(existing);
             payload.Tcs?.TrySetResult(new EnterSceneResult
             {
@@ -208,6 +213,13 @@ public sealed partial class WorldScene : SceneActor
             });
             return;
         }
+
+        if (snap.AccountId <= 0 || snap.MaxHp <= 0)
+        {
+            payload.Tcs?.TrySetResult(new EnterSceneResult { Code = ErrorCode.PlayerNotFound });
+            return;
+        }
+        payload.BindRoute?.Invoke();
 
         var node = new AoiNode
         {
@@ -276,14 +288,15 @@ public sealed partial class WorldScene : SceneActor
 
         Log.Info($"[{Name}] enter player={p.PlayerId} world={p.WorldId} pos=({p.X:F1},{p.Z:F1}) observers={_obsAfter.Count} selfView={view.Count} total={_players.Count}");
 
-        payload.Tcs?.TrySetResult(new EnterSceneResult
+        if (payload.Tcs?.TrySetResult(new EnterSceneResult
         {
             Code = ErrorCode.Ok,
             WorldId = p.WorldId,
             SceneId = Id,
             X = p.X,
             Z = p.Z,
-        });
+        }) == false)
+            RemoveInternal(p, LeaveReason.Timeout, notify: true);
     }
 
     /// <summary>
@@ -362,7 +375,7 @@ public sealed partial class WorldScene : SceneActor
         _grid.Remove(p.Node);
         _nodeIndex.Remove(p.WorldId);
         _players.Remove(p.PlayerId);
-        _downlink.ClearPlayer(p.PlayerId);
+        _buffer.ClearPlayer(p.PlayerId);
         _downlink.ClearRoute(p.PlayerId);
         p.ViewSet.Clear();
         p.Observers.Clear();
@@ -431,8 +444,8 @@ public sealed partial class WorldScene : SceneActor
         // 5) 聚合边界：每 100ms 给每个玩家打一个状态包 + 一个战斗表现包
         if (Frame % MmoConst.AggregateEveryNTick == 0)
         {
-            _downlink.FlushStates((uint)Frame);
-            _downlink.FlushCombat();
+            _buffer.FlushStates((uint)Frame);
+            _buffer.FlushCombat();
         }
         MarkSection(6, ref tMark);
 
@@ -860,7 +873,7 @@ public sealed partial class WorldScene : SceneActor
             // 这些实体已离开我的视野：从我的 outbox 里删掉，避免字典随 worldId 增长
             for (int i = 0; i < _idBuf.Count; i++)
             {
-                _downlink.ForgetState(p.PlayerId, _idBuf[i]);
+                _buffer.ForgetState(p.PlayerId, _idBuf[i]);
 
                 // 逆向索引：这些人我看不见了 → 从他们的观察者集合里去掉我
                 if (FindPlayerByWorldId(_idBuf[i]) is PlayerEntity left)
@@ -913,7 +926,7 @@ public sealed partial class WorldScene : SceneActor
                 {
                     observer.ViewSet.Remove(p.WorldId);
                     p.Observers.Remove(observer);       // 他看不见我了
-                    _downlink.ForgetState(observer.PlayerId, p.WorldId);
+                    _buffer.ForgetState(observer.PlayerId, p.WorldId);
                 }
             }
             _downlink.Broadcast(_broadcastIds, Msg.ResEntityLeave, new ResEntityLeave { WorldId = p.WorldId });
@@ -978,7 +991,7 @@ public sealed partial class WorldScene : SceneActor
                     continue;
                 }
 
-                _downlink.StageMove(viewer.PlayerId, p.WorldId, p.X, p.Z, p.Dir);
+                _buffer.StageMove(viewer.PlayerId, p.WorldId, p.X, p.Z, p.Dir);
             }
         }
     }
@@ -997,7 +1010,7 @@ public sealed partial class WorldScene : SceneActor
     {
         if (_players.TryGetValue(playerId, out var p)) p.ViewSet.Remove(worldId);
         _downlink.Send(playerId, Msg.ResEntityLeave, msg ?? new ResEntityLeave { WorldId = worldId });
-        _downlink.ForgetState(playerId, worldId);
+        _buffer.ForgetState(playerId, worldId);
     }
 
     /// <summary>实体死亡：它不再属于任何人的视野，但不发 ResEntityLeave。</summary>
@@ -1005,7 +1018,7 @@ public sealed partial class WorldScene : SceneActor
     {
         if (_players.TryGetValue(playerId, out var p)) p.ViewSet.Remove(worldId);
         _downlink.Send(playerId, Msg.ResDeath, msg);
-        _downlink.ForgetState(playerId, worldId);
+        _buffer.ForgetState(playerId, worldId);
     }
 
     /// <summary>把能看到某个 node 的玩家写进复用集合（3×3 格，排除自己）。</summary>
@@ -1085,6 +1098,7 @@ public sealed partial class WorldScene : SceneActor
 
     public override void OnClosed()
     {
+        _buffer.Clear();
         _grid.Clear();
         _players.Clear();
         _nodeIndex.Clear();

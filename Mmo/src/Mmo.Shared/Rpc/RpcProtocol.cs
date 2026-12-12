@@ -186,6 +186,7 @@ public enum RpcMethod : int
 
     /// <summary>原子发奖：金币 + 物品一次完成，物品失败回滚金币（邮件领取用）。</summary>
     GrantReward = 1022,
+    TradeSettlement = 1023,
 
     // ---- Scene----
     EnterScene = 2001,
@@ -204,6 +205,7 @@ public enum RpcMethod : int
 
     /// <summary>Base → Data：写一批变更。</summary>
     DataWriteBatch = 3001,
+    DataSettleBatch = 3002,
 
     /// <summary>场景 → 网关：反向批量推送。</summary>
     GatewayPush = 2100,
@@ -419,7 +421,9 @@ public sealed class RpcServer : IDisposable
 
         // 启动自检：Redis 必须可用，否则拒绝启动（服务发现依赖它）
         RedisBus.RequireAvailable(_service);
-        _discovery = new RedisServiceRegistry(_service, "127.0.0.1", _port);
+        string advertised = Environment.GetEnvironmentVariable("MMO_ADVERTISE_HOST");
+        _discovery = new RedisServiceRegistry(_service,
+            string.IsNullOrWhiteSpace(advertised) ? "127.0.0.1" : advertised, _port);
         _discovery.Start();
 
         _ = Task.Run(() => AcceptLoop(_cts.Token));
@@ -511,10 +515,7 @@ public sealed class RpcServer : IDisposable
         long queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         long key = RpcCodec.PidOf(req.OpId);
 
-        if (_lanes.Post(key, () => ExecuteAsync(socket, req, ct, queuedAt))) return;
-
-        // 车道数超上限（极端情况）：降级为并发执行，至少不丢请求
-        _ = Task.Run(() => ExecuteAsync(socket, req, ct, queuedAt), ct);
+        _lanes.Post(key, () => ExecuteAsync(socket, req, ct, queuedAt));
     }
 
     private async Task ExecuteAsync(Socket socket, RpcEnvelope req, CancellationToken ct, long queuedAt)
@@ -637,7 +638,14 @@ public sealed class RpcServer : IDisposable
             if (n <= 0) return;
 
             long tSend = System.Diagnostics.Stopwatch.GetTimestamp();
-            await socket.SendAsync(scratch.AsMemory(0, n), SocketFlags.None, ct).ConfigureAwait(false);
+            int offset = 0;
+            while (offset < n)
+            {
+                int sent = await socket.SendAsync(scratch.AsMemory(offset, n - offset), SocketFlags.None, ct)
+                    .ConfigureAwait(false);
+                if (sent <= 0) throw new SocketException((int)SocketError.ConnectionReset);
+                offset += sent;
+            }
             Interlocked.Add(ref _sendTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tSend);
         }
         finally

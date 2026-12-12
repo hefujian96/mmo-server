@@ -265,11 +265,12 @@ internal static class Program
     //  RPC
     // =================================================================
 
-    /// <summary>按 SceneKey 找到目标线；不带/未知 key 时退回第一条（兼容旧网关）。</summary>
+    /// <summary>按 SceneKey 找到目标线；仅旧网关不带 key 时回退第一条。</summary>
     private static SceneService Resolve(RpcEnvelope env)
     {
-        if (env.SceneKey != 0 && _scenes.TryGetValue(env.SceneKey, out var e)) return e.Service;
-        return _scenes.Values.First().Service;
+        if (env.SceneKey == 0) return _scenes.Values.First().Service;
+        if (_scenes.TryGetValue(env.SceneKey, out var e)) return e.Service;
+        throw new InvalidOperationException($"Unknown SceneKey {env.SceneKey}");
     }
 
     private static void Register()

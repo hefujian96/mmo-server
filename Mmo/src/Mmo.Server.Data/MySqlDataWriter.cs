@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using MySqlConnector;
 using Mmo.Game.Items;
+using Mmo.Shared.Messages;
 
 namespace Mmo.Server.Data;
 
@@ -33,15 +34,30 @@ public sealed class MySqlDataWriter : IDataWriter, IDisposable
 
             switch (c.Kind)
             {
+                case DataChangeKind.TradeSettlement:
+                    Settle(cmd, c.Key, c.Settlement);
+                    n++;
+                    continue;
+
                 case DataChangeKind.UpsertPlayer:
-                    // level/exp 归 UpdateProgress 管，这里不能覆盖（资产缓存里的进度可能比库旧）
+                    if (c.ExpectedCoin.HasValue)
+                    {
+                        // 在同一事务锁住余额，阻止过期缓存把其他已提交的扣款覆盖掉。
+                        cmd.CommandText = "SELECT ucoin FROM player WHERE id=@pid FOR UPDATE";
+                        cmd.Parameters.AddWithValue("@pid", c.Player.PlayerId);
+                        object balance = cmd.ExecuteScalar();
+                        if (balance == null || Convert.ToInt64(balance) != c.ExpectedCoin.Value)
+                            throw new InvalidOperationException($"Balance conflict {c.Player.PlayerId}");
+                        cmd.Parameters.Clear();
+                    }
+                    // 进度和位置由 UpdateProgress、UpdatePosition 独立更新。
                     cmd.CommandText = @"
 INSERT INTO player (id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ, updatedAt)
 VALUES (@id, @acc, @name, @job, @lv, @exp, @hp, @mhp, @mp, @mmp, @coin, @map, @x, @z, @t)
 ON DUPLICATE KEY UPDATE
   hp=VALUES(hp), maxHp=VALUES(maxHp),
   mp=VALUES(mp), maxMp=VALUES(maxMp), ucoin=VALUES(ucoin),
-  mapId=VALUES(mapId), posX=VALUES(posX), posZ=VALUES(posZ), updatedAt=VALUES(updatedAt)";
+  updatedAt=VALUES(updatedAt)";
                     cmd.Parameters.AddWithValue("@id", c.Player.PlayerId);
                     cmd.Parameters.AddWithValue("@acc", c.Player.AccountId);
                     cmd.Parameters.AddWithValue("@name", c.Player.Name);
@@ -135,7 +151,7 @@ VALUES (@tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
                 }
 
                 default:
-                    continue;
+                    throw new InvalidOperationException($"Unknown change {c.Kind}");
             }
 
             cmd.ExecuteNonQuery();
@@ -144,6 +160,55 @@ VALUES (@tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
 
         tx.Commit();
         return n;
+    }
+
+    private static void Settle(MySqlCommand cmd, long pid, RpcTradeSettlement op)
+    {
+        if (op == null || !op.ValidFor(pid)) throw new InvalidOperationException("Invalid settlement");
+        if (op.ClaimId > 0)
+        {
+            cmd.CommandText = @"UPDATE mail SET status=2 WHERE id=@id AND toPid=@pid AND status IN (0,1)
+AND (expireAt=0 OR expireAt>UNIX_TIMESTAMP()) AND attachment <=> @attachment";
+            cmd.Parameters.AddWithValue("@id", op.ClaimId);
+            cmd.Parameters.AddWithValue("@pid", pid);
+            cmd.Parameters.AddWithValue("@attachment", new MailAttachment(op.Coin, op.Tid, op.Num, op.InstanceId).Encode());
+            if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException($"Mail claim conflict {op.ClaimId}");
+            return;
+        }
+
+        if (op.AuctionId > 0)
+        {
+            var item = MailAttachment.Decode(op.BuyerMail.Attachment);
+            cmd.CommandText = @"UPDATE auction SET status=1,buyerPid=@pid
+WHERE id=@id AND mode=0 AND status=0 AND expireAt>UNIX_TIMESTAMP() AND sellerPid=@seller
+  AND price=@price AND instanceId=@instance AND tid=@tid AND num=@num";
+            cmd.Parameters.AddWithValue("@id", op.AuctionId);
+            cmd.Parameters.AddWithValue("@pid", pid);
+            cmd.Parameters.AddWithValue("@seller", op.Mail.ToPid);
+            cmd.Parameters.AddWithValue("@price", -op.Coin);
+            cmd.Parameters.AddWithValue("@instance", item.InstanceId);
+            cmd.Parameters.AddWithValue("@tid", item.Tid);
+            cmd.Parameters.AddWithValue("@num", item.Num);
+            if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException($"Auction conflict {op.AuctionId}");
+            InsertMail(cmd, op.BuyerMail);
+        }
+        InsertMail(cmd, op.Mail);
+    }
+
+    private static void InsertMail(MySqlCommand cmd, TradeMailWrite mail)
+    {
+        cmd.Parameters.Clear();
+        cmd.CommandText = @"INSERT INTO mail (id,toPid,fromPid,title,content,attachment,status,expireAt,createdAt)
+VALUES (@id,@to,@from,@title,@content,@attachment,0,@expires,@created)";
+        cmd.Parameters.AddWithValue("@id", mail.Id);
+        cmd.Parameters.AddWithValue("@to", mail.ToPid);
+        cmd.Parameters.AddWithValue("@from", mail.FromPid);
+        cmd.Parameters.AddWithValue("@title", mail.Title);
+        cmd.Parameters.AddWithValue("@content", mail.Content);
+        cmd.Parameters.AddWithValue("@attachment", mail.Attachment);
+        cmd.Parameters.AddWithValue("@expires", mail.ExpireAt);
+        cmd.Parameters.AddWithValue("@created", mail.CreatedAt);
+        cmd.ExecuteNonQuery();
     }
 
     private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();

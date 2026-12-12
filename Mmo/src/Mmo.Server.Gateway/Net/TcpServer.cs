@@ -242,13 +242,20 @@ public sealed class TcpConnection
 
             if (batch.Count == 0) return;
 
+            int frames = batch.Count;
             try
             {
-                // 一次 syscall 写多帧（Windows 上走 WSASend 的分散聚合）
-                if (batch.Count == 1)
-                    await _socket.SendAsync(batch[0], SocketFlags.None).ConfigureAwait(false);
-                else
-                    await _socket.SendAsync(batch, SocketFlags.None).ConfigureAwait(false);
+                // 不释放池化缓冲，直到最后一个分段也已完整写出。
+                int remaining = bytes;
+                while (remaining > 0)
+                {
+                    int sent = batch.Count == 1
+                        ? await _socket.SendAsync(batch[0], SocketFlags.None).ConfigureAwait(false)
+                        : await _socket.SendAsync(batch, SocketFlags.None).ConfigureAwait(false);
+                    if (sent <= 0) throw new SocketException((int)SocketError.ConnectionReset);
+                    remaining -= sent;
+                    if (remaining > 0) Mmo.Shared.Protocol.SendSegments.Advance(batch, sent);
+                }
             }
             finally
             {
@@ -257,9 +264,9 @@ public sealed class TcpConnection
             }
 
             if (critical) Interlocked.Add(ref _pendingCriticalBytes, -bytes);
-            else Interlocked.Add(ref _pendingSends, -batch.Count);
+            else Interlocked.Add(ref _pendingSends, -frames);
 
-            for (int i = 0; i < batch.Count; i++) Metrics.FrameOut();
+            for (int i = 0; i < frames; i++) Metrics.FrameOut();
         }
     }
 

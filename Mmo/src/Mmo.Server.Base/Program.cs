@@ -341,6 +341,20 @@ internal static class Program
             return Ok(new RpcProfilesResp { Items = items });
         });
 
+        _rpc.Register(RpcMethod.TradeSettlement, async env =>
+        {
+            long pid = RpcCodec.PidOf(env.OpId);
+            await EnsurePlayerAsync(pid);
+            var req = RpcCodec.Deserialize<RpcTradeSettlement>(env.Payload);
+            int code = _assets.Settle(pid, req, RpcCodec.TraceOf(env.OpId));
+            if (code == ErrorCode.Ok && req.Coin != 0)
+            {
+                var pd = _assets.Get(pid);
+                if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
+            }
+            return Ok(new RpcAck { Code = code, Message = req.Reason });
+        });
+
         // ---------------- 原子发奖（邮件/活动通用） ----------------
         _rpc.Register(RpcMethod.GrantReward, env =>
         {
@@ -349,19 +363,12 @@ internal static class Program
             var req = RpcCodec.Deserialize<RpcGrantRewardReq>(env.Payload);
 
             string reason = string.IsNullOrEmpty(req.Reason) ? "grant" : req.Reason;
-            int code = ErrorCode.Ok;
-
-            if (req.Coin != 0) code = _assets.AddCoin(pid, req.Coin, reason, trace);
-
-            if (code == ErrorCode.Ok && req.Tid > 0 && req.Num > 0)
+            int code = _assets.ApplyReward(pid, req.Coin, req.Tid, req.Num, reason, trace);
+            if (code == ErrorCode.Ok && req.Coin != 0)
             {
-                code = _assets.AddItem(pid, req.Tid, req.Num, reason, trace);
-
-                // 物品发不出去（背包满）→ 回滚刚加的金币，调用方看到失败可安全重试
-                if (code != ErrorCode.Ok && req.Coin != 0)
-                    _assets.AddCoin(pid, -req.Coin, reason + "_rollback", trace);
+                var pd = _assets.Get(pid);
+                if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
             }
-
             return Ok(new RpcAck { Code = code });
         });
 

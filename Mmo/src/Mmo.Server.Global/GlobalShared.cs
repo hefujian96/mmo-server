@@ -5,6 +5,7 @@ using System.Linq;
 using MySqlConnector;
 using Mmo.Core.Diagnostics;
 using Mmo.Shared.Protocol;
+using Mmo.Shared.Messages;
 using Mmo.Shared.Rpc;
 using ProtoBuf;
 
@@ -135,6 +136,13 @@ public sealed class Mail
     public long ExpireAt;
 
     /// <summary>快照（异步持久化用）。</summary>
+    public TradeMailWrite ToWrite() => new()
+    {
+        Id = Id, ToPid = ToPid, FromPid = FromPid, Title = Title, Content = Content,
+        CreatedAt = CreatedAt, ExpireAt = ExpireAt,
+        Attachment = new MailAttachment(Coin, ItemTid, ItemNum, InstanceId).Encode()
+    };
+
     public Mail Clone() => new()
     {
         Id = Id, ToPid = ToPid, FromPid = FromPid, Title = Title, Content = Content,
@@ -729,7 +737,8 @@ ON DUPLICATE KEY UPDATE createdAt=createdAt";
             using var conn = Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"SELECT id,sellerPid,instanceId,tid,num,price,status,expireAt,mode,buyoutPrice,curBid,curBidder,bidCount
-FROM auction ORDER BY id DESC LIMIT " + Math.Max(1, limit);
+FROM auction WHERE status=0 OR id >= (SELECT COALESCE(MAX(id),0) FROM auction) - @window ORDER BY id DESC";
+            cmd.Parameters.AddWithValue("@window", Math.Max(1, limit));
 
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -754,12 +763,12 @@ FROM auction ORDER BY id DESC LIMIT " + Math.Max(1, limit);
 
             Log.Info($"[trade] 载入拍卖 {list.Count} 条");
         }
-        catch (Exception ex) { Log.Warn($"[trade] 载入拍卖失败（可能是首次启动）：{ex.Message}"); }
+        catch (Exception ex) { throw new InvalidOperationException("拍卖恢复失败，停止启动以保护已有订单", ex); }
 
         return list;
     }
 
-    /// <summary>写拍卖。返回 false 表示落库失败（调用方要计数并记 Error，不能静默）。</summary>
+    /// <summary>仅新增拍品，主键冲突不得覆盖已售记录。返回 false 表示落库失败（调用方要计数并记 Error，不能静默）。</summary>
     public bool SaveAuction(Auction a)
     {
         try
@@ -767,9 +776,7 @@ FROM auction ORDER BY id DESC LIMIT " + Math.Max(1, limit);
             using var conn = Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"INSERT INTO auction (id,sellerPid,instanceId,tid,num,price,itemBucket,status,expireAt,createdAt,mode,buyoutPrice,curBid,curBidder,bidCount)
-VALUES (@id,@s,@i,@t,@n,@p,@b,@st,@e,@c,@m,@bp,@cb,@cbd,@bc)
-ON DUPLICATE KEY UPDATE status=VALUES(status), price=VALUES(price),
-  curBid=VALUES(curBid), curBidder=VALUES(curBidder), bidCount=VALUES(bidCount)";
+VALUES (@id,@s,@i,@t,@n,@p,@b,@st,@e,@c,@m,@bp,@cb,@cbd,@bc)";
             cmd.Parameters.AddWithValue("@id", a.Id);
             cmd.Parameters.AddWithValue("@s", a.SellerPid);
             cmd.Parameters.AddWithValue("@i", a.InstanceId);
@@ -797,7 +804,7 @@ ON DUPLICATE KEY UPDATE status=VALUES(status), price=VALUES(price),
 
     // ---------------- 邮件（Trade） ----------------
 
-    /// <summary>启动加载邮件（最多 5 万条；过期邮件由 Trade 侧清理）。</summary>
+    /// <summary>恢复未过期的待领取邮件，并保留最近 ID 窗口以恢复序号。</summary>
     public List<Mail> LoadMails(int limit = 50_000)
     {
         var list = new List<Mail>();
@@ -806,14 +813,19 @@ ON DUPLICATE KEY UPDATE status=VALUES(status), price=VALUES(price),
         {
             using var conn = Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"SELECT id,toPid,fromPid,title,content,status,expireAt,createdAt
-FROM mail ORDER BY id DESC LIMIT " + Math.Max(1, limit);
+            cmd.CommandText = @"SELECT id,toPid,fromPid,title,content,status,expireAt,createdAt,attachment
+FROM mail WHERE (status<>2 AND (expireAt=0 OR expireAt>UNIX_TIMESTAMP()))
+OR id >= (SELECT COALESCE(MAX(id),0) FROM mail) - @window ORDER BY id DESC";
+            cmd.Parameters.AddWithValue("@window", Math.Max(1, limit));
 
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
+                var attachment = MailAttachment.Decode(r.IsDBNull(8) ? null : (byte[])r.GetValue(8));
                 list.Add(new Mail
                 {
+                    Coin = attachment.Coin, ItemTid = attachment.Tid,
+                    ItemNum = attachment.Num, InstanceId = attachment.InstanceId,
                     Id = r.GetInt64(0),
                     ToPid = r.GetInt64(1),
                     FromPid = r.GetInt64(2),
@@ -827,9 +839,61 @@ FROM mail ORDER BY id DESC LIMIT " + Math.Max(1, limit);
 
             Log.Info($"[trade] 载入邮件 {list.Count} 条");
         }
-        catch (Exception ex) { Log.Warn($"[trade] 载入邮件失败（可能是首次启动）：{ex.Message}"); }
+        catch (Exception ex) { throw new InvalidOperationException("邮件恢复失败，停止启动以保护已有附件", ex); }
 
         return list;
+    }
+
+    /// <summary>拍品状态和关联邮件在一个事务内提交。版本冲突时不生成邮件。</summary>
+    public bool TransitionAuction(Auction next, int previousBidCount, params Mail[] mails)
+    {
+        try
+        {
+            using var conn = Open();
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = @"UPDATE auction SET status=@status,curBid=@bid,curBidder=@bidder,bidCount=@count,
+buyerPid=@buyer WHERE id=@id AND sellerPid=@seller AND instanceId=@item AND mode=@mode
+AND status=0 AND bidCount=@previous";
+            cmd.Parameters.AddWithValue("@id", next.Id);
+            cmd.Parameters.AddWithValue("@seller", next.SellerPid);
+            cmd.Parameters.AddWithValue("@item", next.InstanceId);
+            cmd.Parameters.AddWithValue("@mode", next.Mode);
+            cmd.Parameters.AddWithValue("@status", next.Status);
+            cmd.Parameters.AddWithValue("@bid", next.CurBid);
+            cmd.Parameters.AddWithValue("@bidder", next.CurBidder);
+            cmd.Parameters.AddWithValue("@buyer", next.Status == 1 ? next.CurBidder : 0);
+            cmd.Parameters.AddWithValue("@count", next.BidCount);
+            cmd.Parameters.AddWithValue("@previous", previousBidCount);
+            if (cmd.ExecuteNonQuery() != 1) return false;
+            foreach (var mail in mails) WriteMail(cmd, mail, updateStatus: false);
+            tx.Commit();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[trade] 拍品状态写入未确认 id={next.Id}", ex);
+            return false;
+        }
+    }
+
+    private static void WriteMail(MySqlCommand cmd, Mail m, bool updateStatus)
+    {
+        cmd.Parameters.Clear();
+        cmd.CommandText = @"INSERT INTO mail (id,toPid,fromPid,title,content,status,expireAt,createdAt,attachment)
+VALUES (@id,@to,@from,@t,@c,@s,@e,@ca,@attachment)";
+        if (updateStatus) cmd.CommandText += " ON DUPLICATE KEY UPDATE status=GREATEST(status,VALUES(status))";
+        cmd.Parameters.AddWithValue("@attachment", m.ToWrite().Attachment);
+        cmd.Parameters.AddWithValue("@id", m.Id);
+        cmd.Parameters.AddWithValue("@to", m.ToPid);
+        cmd.Parameters.AddWithValue("@from", m.FromPid);
+        cmd.Parameters.AddWithValue("@t", m.Title);
+        cmd.Parameters.AddWithValue("@c", m.Content);
+        cmd.Parameters.AddWithValue("@s", m.Status);
+        cmd.Parameters.AddWithValue("@e", m.ExpireAt);
+        cmd.Parameters.AddWithValue("@ca", m.CreatedAt);
+        cmd.ExecuteNonQuery();
     }
 
     /// <summary>写邮件。返回 false 表示落库失败。</summary>
@@ -839,18 +903,7 @@ FROM mail ORDER BY id DESC LIMIT " + Math.Max(1, limit);
         {
             using var conn = Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"INSERT INTO mail (id,toPid,fromPid,title,content,status,expireAt,createdAt)
-VALUES (@id,@to,@from,@t,@c,@s,@e,@ca)
-ON DUPLICATE KEY UPDATE status=VALUES(status)";
-            cmd.Parameters.AddWithValue("@id", m.Id);
-            cmd.Parameters.AddWithValue("@to", m.ToPid);
-            cmd.Parameters.AddWithValue("@from", m.FromPid);
-            cmd.Parameters.AddWithValue("@t", m.Title);
-            cmd.Parameters.AddWithValue("@c", m.Content);
-            cmd.Parameters.AddWithValue("@s", m.Status);
-            cmd.Parameters.AddWithValue("@e", m.ExpireAt);
-            cmd.Parameters.AddWithValue("@ca", m.CreatedAt);
-            cmd.ExecuteNonQuery();
+            WriteMail(cmd, m, updateStatus: true);
             return true;
         }
         catch (Exception ex)

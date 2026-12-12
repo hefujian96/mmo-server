@@ -420,11 +420,17 @@ public sealed partial class GatewayService : IClientDownlink
                 }
             }
 
-            // 向 Line 服务申请线路：返回该玩家被分配到的场景进程与 SceneKey。
-            // 之后这个玩家的所有场景指令都必须带同一个 SceneKey 发到同一个地址。
-            var assign = await _scenes.AssignAsync(session.PlayerId,
-                                                   req.MapId > 0 ? req.MapId : snapshot.MapId).ConfigureAwait(false);
-            if (assign == null)
+            // 重进只携带玩家 ID，必须交回原线恢复实体，不能用精简快照新建角色。
+            var assign = reenter
+                ? new LineAssignResult
+                {
+                    Host = session.SceneHost, Port = session.ScenePort,
+                    SceneKey = session.SceneKey, LineId = session.LineId
+                }
+                : await _scenes.AssignAsync(session.PlayerId,
+                    req.MapId > 0 ? req.MapId : snapshot.MapId).ConfigureAwait(false);
+            if (assign == null || string.IsNullOrWhiteSpace(assign.Host) || assign.Port <= 0
+                || (reenter && assign.SceneKey == 0))
             {
                 Send(session, Msg.ResEnterScene, new ResEnterScene { Code = ErrorCode.SystemErr });
                 return;

@@ -31,7 +31,10 @@ public sealed class RemoteDataWriter : IDataWriter
 
         // 注意：写库是"非幂等但可重试"的——重复写同一行是 upsert，无害；
         // 但流水表会重复插入，所以这里**不重试**（idempotent: false），失败交给上层回队。
-        var resp = Client.CallAsync(RpcMethod.DataWriteBatch, req, TimeoutMs,
+        // 新结算请求使用独立方法号，旧 DataHost 必须拒绝，不能跳过单据仅写资产。
+        var method = Array.Exists(wires, w => w.Settlement != null)
+            ? RpcMethod.DataSettleBatch : RpcMethod.DataWriteBatch;
+        var resp = Client.CallAsync(method, req, TimeoutMs,
                                     idempotent: false, opId: "")
                          .GetAwaiter().GetResult();
 

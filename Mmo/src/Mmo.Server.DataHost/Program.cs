@@ -46,6 +46,7 @@ internal static class Program
 
         _rpc = new RpcServer("data", port);
         _rpc.Register(RpcMethod.DataWriteBatch, HandleWriteBatch);
+        _rpc.Register(RpcMethod.DataSettleBatch, HandleWriteBatch);
         _rpc.Start();
 
         Log.Info($"[data] 端口 {port}");
@@ -98,9 +99,12 @@ internal static class Program
             for (int i = 0; i < wires.Length; i++)
             {
                 var c = DataWireConvert.FromWire(wires[i]);
-                if (c != null) list.Add(c);
+                if (c == null) return new RpcEnvelope { Code = 400, Error = "Unknown data change" };
+                list.Add(c);
             }
 
+            if (env.Method == (int)RpcMethod.DataSettleBatch && list[0].Kind != DataChangeKind.TradeSettlement)
+                return new RpcEnvelope { Code = 400, Error = "Missing settlement" };
             int n = _writer.Write(list);
 
             Interlocked.Increment(ref _batches);

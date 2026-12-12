@@ -24,8 +24,8 @@ namespace Mmo.Server.Core.Base;
 /// <para>
 /// **锁粒度**：
 /// ① 缓存用 ConcurrentDictionary（查表无锁）
-/// ② 每个玩家一把锁（同一个玩家串行，不同玩家并行）
-/// ③ **绝不在锁内做 DB IO**（加载时用双检锁，只有首次加载才进锁）
+/// ② 固定分片锁，同一玩家始终进入相同分片
+/// ③ 关键写在玩家锁内等待事务确认，其他玩家可并行提交
 /// </para>
 /// </summary>
 public sealed class AssetService : IAssetService, IDisposable
@@ -36,11 +36,12 @@ public sealed class AssetService : IAssetService, IDisposable
 
     private readonly ConcurrentDictionary<long, PlayerData> _cache = new();
 
-    /// <summary>每玩家一把锁：同一个玩家串行，不同玩家并行。</summary>
-    private readonly ConcurrentDictionary<long, object> _locks = new();
+    /// <summary>按玩家分片，同一玩家串行，分片数量不随历史玩家数增长。</summary>
+    private readonly object[] _locks = Enumerable.Range(0, 4096).Select(_ => new object()).ToArray();
 
-    /// <summary>每玩家一把异步加载闸（同一玩家并发首访只查一次库）。</summary>
-    private readonly ConcurrentDictionary<long, SemaphoreSlim> _loadGates = new();
+    private readonly SemaphoreSlim[] _loadGates = Enumerable.Range(0, 4096).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+
+    private SemaphoreSlim LoadGate(long playerId) => _loadGates[(uint)playerId % _loadGates.Length];
 
     public AssetService(PlayerDataRepository repo, DataService data, ItemConfig items)
     {
@@ -56,20 +57,20 @@ public sealed class AssetService : IAssetService, IDisposable
 
     public long UrgentFailures => Interlocked.Read(ref _urgentFailures);
 
-    /// <summary>关键写（物品/金币/装备）：失败记 Error 并计数，成功返回 true。</summary>
-    private bool WriteUrgentTracked(DataChange c)
+    private int Commit(PlayerData p, params DataChange[] changes)
     {
-        var ack = _data.WriteUrgent(c);
-        if (ack != Ack.Failed) return true;
+        if (_data.WriteAtomic(changes) == Ack.Ok) return ErrorCode.Ok;
 
+        // 超时可能发生在提交之后。丢弃未经确认的缓存，避免下线时再把它存回。
+        _cache.TryRemove(new KeyValuePair<long, PlayerData>(p.PlayerId, p));
         Interlocked.Increment(ref _urgentFailures);
-        Log.Error($"[base] 关键写失败 kind={c.Kind}（物品/金币可能丢失，见 data failed 计数）");
-        return false;
+        Log.Error($"[base] 资产事务未确认 pid={p.PlayerId} changes={changes.Length}");
+        return ErrorCode.SystemErr;
     }
 
     public DataService Data => _data;
 
-    private object LockOf(long playerId) => _locks.GetOrAdd(playerId, static _ => new object());
+    private object LockOf(long playerId) => _locks[(uint)playerId % _locks.Length];
 
     // ================================================================
     //  加载（双检：只有首次加载才查库，且不占全局锁）
@@ -79,7 +80,9 @@ public sealed class AssetService : IAssetService, IDisposable
     {
         if (_cache.TryGetValue(playerId, out var cached)) return cached;
 
-        lock (LockOf(playerId))
+        var gate = LoadGate(playerId);
+        gate.Wait();
+        try
         {
             if (_cache.TryGetValue(playerId, out cached)) return cached;
 
@@ -87,12 +90,13 @@ public sealed class AssetService : IAssetService, IDisposable
             if (loaded != null) _cache[playerId] = loaded;
             return loaded;
         }
+        finally { gate.Release(); }
     }
 
     /// <summary>
     /// 预热加载（异步）：保证玩家数据已在缓存里，**不阻塞 RPC 车道线程**。
     /// <para>
-    /// 每玩家一把 <see cref="SemaphoreSlim"/>：同一玩家的并发首访只会查一次库，其余等它加载完。
+    /// 同步和异步加载共用分片 <see cref="SemaphoreSlim"/>：同一玩家的并发首访只会查一次库，其余等它加载完。
     /// handler 的推荐写法是 <c>await GetAsync(pid)</c> 之后再走同步的 AddItem/AddCoin（此时必是缓存命中）。
     /// </para>
     /// </summary>
@@ -100,7 +104,7 @@ public sealed class AssetService : IAssetService, IDisposable
     {
         if (_cache.TryGetValue(playerId, out var cached)) return cached;
 
-        var gate = _loadGates.GetOrAdd(playerId, static _ => new SemaphoreSlim(1, 1));
+        var gate = LoadGate(playerId);
         await gate.WaitAsync().ConfigureAwait(false);
 
         try
@@ -118,13 +122,16 @@ public sealed class AssetService : IAssetService, IDisposable
         }
     }
 
-    /// <summary>下线：推给 DataService 并移出缓存。</summary>
+    /// <summary>资产操作成功时已提交。下线只移除缓存，避免全包重写覆盖已提交的新数据。</summary>
     public void Unload(long playerId)
     {
-        if (!_cache.TryRemove(playerId, out var p)) return;
-
-        SaveAll(p, urgent: true);
-        _locks.TryRemove(playerId, out _);
+        lock (LockOf(playerId))
+        {
+            var gate = LoadGate(playerId);
+            gate.Wait();
+            try { _cache.TryRemove(playerId, out _); }
+            finally { gate.Release(); }
+        }
     }
 
     /// <summary>当前在线的玩家数据（快照用）。</summary>
@@ -137,46 +144,58 @@ public sealed class AssetService : IAssetService, IDisposable
     // ================================================================
 
     public int AddItem(long playerId, int tid, int num, string reason, string traceId)
-    {
-        var p = Get(playerId);
-        if (p == null) return ErrorCode.PlayerNotFound;
-
-        lock (LockOf(playerId))
-        {
-            if (!p.AddItem(tid, num, _items, out var added))
-                return ErrorCode.BagFull;
-
-            _data.WriteUrgent(DataChange.ForItem(playerId, added));
-            _data.Enqueue(DataChange.ForPlayer(p));
-            _data.Enqueue(DataChange.ForLog(
-                AssetLogEntry.Item(traceId, playerId, AssetOp.Gain, added.Id, tid, num, reason)));
-
-            return ErrorCode.Ok;
-        }
-    }
+        => tid <= 0 || num <= 0 ? ErrorCode.InvalidParam : ApplyReward(playerId, 0, tid, num, reason, traceId);
 
     public int AddCoin(long playerId, long delta, string reason, string traceId)
-    {
-        var p = Get(playerId);
-        if (p == null) return ErrorCode.PlayerNotFound;
+        => ApplyReward(playerId, delta, 0, 0, reason, traceId);
 
+    /// <summary>金币、实际变动的物品栈和流水通过一次 DataWriteBatch 同时落库。</summary>
+    public int Settle(long playerId, RpcTradeSettlement op, string traceId)
+    {
+        if (op == null || !op.ValidFor(playerId)) return ErrorCode.InvalidParam;
+        return ApplyReward(playerId, op.Coin, op.Tid, op.Num, op.Reason, traceId, op);
+    }
+
+    public int ApplyReward(long playerId, long coin, int tid, int num, string reason, string traceId)
+        => ApplyReward(playerId, coin, tid, num, reason, traceId, null);
+
+    private int ApplyReward(long playerId, long coin, int tid, int num, string reason, string traceId,
+                            RpcTradeSettlement settlement)
+    {
+        if (tid < 0 || num < 0 || (tid == 0) != (num == 0)) return ErrorCode.InvalidParam;
         lock (LockOf(playerId))
         {
-            if (!p.AddCoin(delta)) return ErrorCode.NotEnoughCoin;
+            var p = Get(playerId);
+            if (p == null) return ErrorCode.PlayerNotFound;
+            if (coin < -p.Coin || coin > long.MaxValue - p.Coin) return ErrorCode.NotEnoughCoin;
 
-            _data.Enqueue(DataChange.ForPlayer(p));
-            _data.Enqueue(DataChange.ForLog(AssetLogEntry.Coin(traceId, playerId, delta, reason)));
-            return ErrorCode.Ok;
+            var changes = new List<DataChange>(5);
+            if (settlement != null)
+                changes.Add(new DataChange { Kind = DataChangeKind.TradeSettlement, Key = playerId, Settlement = settlement });
+            if (tid > 0)
+            {
+                var changed = new List<ItemInstance>();
+                if (!p.AddItem(tid, num, _items, out var added, changed)) return ErrorCode.BagFull;
+                foreach (var item in changed) changes.Add(DataChange.ForItem(playerId, item));
+                changes.Add(DataChange.ForLog(
+                    AssetLogEntry.Item(traceId, playerId, AssetOp.Gain, added.Id, tid, num, reason)));
+            }
+            if (coin != 0)
+            {
+                p.AddCoin(coin);
+                changes.Add(DataChange.ForPlayer(p, p.Coin - coin));
+                changes.Add(DataChange.ForLog(AssetLogEntry.Coin(traceId, playerId, coin, reason)));
+            }
+            return changes.Count == 0 ? ErrorCode.Ok : Commit(p, changes.ToArray());
         }
     }
 
     public int Destroy(long playerId, long instanceId, int num, string traceId)
     {
-        var p = Get(playerId);
-        if (p == null) return ErrorCode.PlayerNotFound;
-
         lock (LockOf(playerId))
         {
+            var p = Get(playerId);
+            if (p == null) return ErrorCode.PlayerNotFound;
             var item = p.Bag.Get(instanceId);
             if (item == null) return ErrorCode.ItemNotFound;
 
@@ -185,16 +204,10 @@ public sealed class AssetService : IAssetService, IDisposable
 
             if (!p.ConsumeItem(instanceId, take)) return ErrorCode.NotEnoughItem;
 
-            if (p.Bag.Get(instanceId) == null)
-                _data.Enqueue(DataChange.ForItemDelete(instanceId));
-            else
-                _data.WriteUrgent(DataChange.ForItem(playerId, p.Bag.Get(instanceId)));
-
-            _data.Enqueue(DataChange.ForPlayer(p));
-            _data.Enqueue(DataChange.ForLog(
-                AssetLogEntry.Item(traceId, playerId, AssetOp.Destroy, instanceId, tid, -take, "destroy")));
-
-            return ErrorCode.Ok;
+            var remaining = p.Bag.Get(instanceId);
+            return Commit(p,
+                remaining == null ? DataChange.ForItemDelete(instanceId) : DataChange.ForItem(playerId, remaining),
+                DataChange.ForLog(AssetLogEntry.Item(traceId, playerId, AssetOp.Destroy, instanceId, tid, -take, "destroy")));
         }
     }
 
@@ -207,16 +220,17 @@ public sealed class AssetService : IAssetService, IDisposable
         tid = 0;
         num = 0;
 
-        var p = Get(playerId);
-        if (p == null) return ErrorCode.PlayerNotFound;
+        lock (LockOf(playerId))
+        {
+            var p = Get(playerId);
+            if (p == null) return ErrorCode.PlayerNotFound;
+            var item = p.Bag.Get(instanceId);
+            if (item == null) return ErrorCode.ItemNotFound;
 
-        var item = p.Bag.Get(instanceId);
-        if (item == null) return ErrorCode.ItemNotFound;
-
-        tid = item.Tid;
-        num = item.Num;
-
-        return Destroy(playerId, instanceId, num, Trace.Next());
+            tid = item.Tid;
+            num = item.Num;
+            return Destroy(playerId, instanceId, num, Trace.Next());
+        }
     }
 
     // ================================================================
@@ -225,11 +239,10 @@ public sealed class AssetService : IAssetService, IDisposable
 
     public int Equip(long playerId, long instanceId, string traceId)
     {
-        var p = Get(playerId);
-        if (p == null) return ErrorCode.PlayerNotFound;
-
         lock (LockOf(playerId))
         {
+            var p = Get(playerId);
+            if (p == null) return ErrorCode.PlayerNotFound;
             var before = p.Bag.Get(instanceId);
             if (before == null) return ErrorCode.ItemNotFound;
             int tid = before.Tid;
@@ -237,40 +250,27 @@ public sealed class AssetService : IAssetService, IDisposable
             if (!p.TryEquip(instanceId, _items, out int err)) return err;
 
             p.ApplyEquipStats(_items);
-            _data.WriteUrgent(DataChange.ForEquip(playerId, p.Equip));
-
-            foreach (var kv in p.Equip) _data.WriteUrgent(DataChange.ForItem(playerId, kv.Value));
-            _data.Enqueue(DataChange.ForPlayer(p));
-
-            _data.Enqueue(DataChange.ForLog(
-                AssetLogEntry.Item(traceId, playerId, AssetOp.Equip, instanceId, tid, 0, "equip")));
-
-            return ErrorCode.Ok;
+            return Commit(p, DataChange.ForEquip(playerId, p.Equip), DataChange.ForPlayer(p, p.Coin),
+                DataChange.ForItem(playerId, before),
+                DataChange.ForLog(AssetLogEntry.Item(traceId, playerId, AssetOp.Equip, instanceId, tid, 0, "equip")));
         }
     }
 
     public int Unequip(long playerId, byte slot, string traceId)
     {
-        var p = Get(playerId);
-        if (p == null) return ErrorCode.PlayerNotFound;
-
         lock (LockOf(playerId))
         {
+            var p = Get(playerId);
+            if (p == null) return ErrorCode.PlayerNotFound;
             if (!p.Equip.TryGetValue((EquipSlot)slot, out var item)) return ErrorCode.ItemNotFound;
             int tid = item.Tid;
 
             if (!p.TryUnequip((EquipSlot)slot, out int err)) return err;
 
             p.ApplyEquipStats(_items);
-            _data.WriteUrgent(DataChange.ForEquip(playerId, p.Equip));
-
-            _data.WriteUrgent(DataChange.ForItem(playerId, item));
-            _data.Enqueue(DataChange.ForPlayer(p));
-
-            _data.Enqueue(DataChange.ForLog(
-                AssetLogEntry.Item(traceId, playerId, AssetOp.Unequip, item.Id, tid, 0, "unequip")));
-
-            return ErrorCode.Ok;
+            return Commit(p, DataChange.ForEquip(playerId, p.Equip), DataChange.ForPlayer(p, p.Coin),
+                DataChange.ForItem(playerId, item),
+                DataChange.ForLog(AssetLogEntry.Item(traceId, playerId, AssetOp.Unequip, item.Id, tid, 0, "unequip")));
         }
     }
 
@@ -286,11 +286,10 @@ public sealed class AssetService : IAssetService, IDisposable
         newLevel = 0;
         cost = 0;
 
-        var p = Get(playerId);
-        if (p == null) return ErrorCode.PlayerNotFound;
-
         lock (LockOf(playerId))
         {
+            var p = Get(playerId);
+            if (p == null) return ErrorCode.PlayerNotFound;
             var item = p.Bag.Get(instanceId);
             bool equipped = false;
 
@@ -325,19 +324,11 @@ public sealed class AssetService : IAssetService, IDisposable
             item.Strengthen++;
             newLevel = item.Strengthen;
 
-            _data.WriteUrgent(DataChange.ForItem(playerId, item));
-
-            if (equipped)
-            {
-                p.ApplyEquipStats(_items);
-                _data.WriteUrgent(DataChange.ForEquip(playerId, p.Equip));
-                _data.Enqueue(DataChange.ForPlayer(p));
-            }
-
-            _data.Enqueue(DataChange.ForLog(
-                AssetLogEntry.Item(Trace.Next(), playerId, AssetOp.Equip, instanceId, item.Tid, 0, "strengthen")));
-
-            return ErrorCode.Ok;
+            if (equipped) p.ApplyEquipStats(_items);
+            string trace = Trace.Next();
+            return Commit(p, DataChange.ForItem(playerId, item), DataChange.ForPlayer(p, p.Coin + cost),
+                DataChange.ForLog(AssetLogEntry.Coin(trace, playerId, -cost, "strengthen")),
+                DataChange.ForLog(AssetLogEntry.Item(trace, playerId, AssetOp.Equip, instanceId, item.Tid, 0, "strengthen")));
         }
     }
 
@@ -413,12 +404,7 @@ public sealed class AssetService : IAssetService, IDisposable
 
     public void Dispose()
     {
-        foreach (var kv in _cache)
-        {
-            try { SaveAll(kv.Value, urgent: true); }
-            catch (Exception ex) { Log.Warn($"[asset] flush failed pid={kv.Key}: {ex.Message}"); }
-        }
         _cache.Clear();
-        _locks.Clear();
+        foreach (var gate in _loadGates) gate.Dispose();
     }
 }

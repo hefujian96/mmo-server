@@ -31,37 +31,30 @@ public sealed class SceneService : ISceneService
 
     public async Task<EnterSceneResult> EnterSceneAsync(SpatialSnapshot snapshot, string pushHost = null, int pushPort = 0, long sceneKey = 0)
     {
-        // 先登记回推路由，再进场景 —— 顺序反了的话，
-        // 进场景瞬间产生的 AOI 首帧会被发到错误（或默认）的网关。
-        if (!string.IsNullOrEmpty(pushHost) && pushPort > 0)
-            OnRoute?.Invoke(snapshot.PlayerId, pushHost, pushPort);
+        if (snapshot == null || snapshot.PlayerId <= 0)
+            return new EnterSceneResult { Code = ErrorCode.InvalidParam };
 
         var tcs = new TaskCompletionSource<EnterSceneResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
-        _scene.Post(new SceneMessage(
-            SceneMsgKind.PlayerEnter,
-            snapshot.PlayerId,
-            new EnterPayload { Snapshot = snapshot, Tcs = tcs }));
+        // 路由在地图线程校验通过后、首帧推送前绑定。入队失败不会覆盖原路由。
+        var enter = new EnterPayload { Snapshot = snapshot, Tcs = tcs };
+        if (!string.IsNullOrEmpty(pushHost) && pushPort > 0)
+            enter.BindRoute = () => OnRoute?.Invoke(snapshot.PlayerId, pushHost, pushPort);
+        if (!_scene.Post(new SceneMessage(SceneMsgKind.PlayerEnter, snapshot.PlayerId, enter)))
+            return new EnterSceneResult { Code = ErrorCode.SystemErr };
 
         var result = await WithTimeout(tcs.Task, EnterTimeoutMs, new EnterSceneResult { Code = ErrorCode.Timeout })
                            .ConfigureAwait(false);
-
-        // 超时后场景可能仍会处理 PlayerEnter（排在队列里），必须补一条 Leave 把它清掉，
-        // 否则客户端进图失败但服务端留下幽灵实体。
-        if (result.Code == ErrorCode.Timeout)
-        {
-            OnRoute?.Invoke(snapshot.PlayerId, null, 0);
-            _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, snapshot.PlayerId, LeaveReason.Timeout));
-            Log.Warn($"[scene] enter timeout after {EnterTimeoutMs}ms，已投递清理 player={snapshot.PlayerId}");
-        }
+        // 只取消这次入场，避免迟到的 Leave 误删重连后的实体。
+        if (result.Code == ErrorCode.Timeout && !tcs.TrySetResult(result))
+            return await tcs.Task.ConfigureAwait(false);
 
         return result;
     }
 
     public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0)
     {
-        OnRoute?.Invoke(playerId, null, 0);   // 清除回推路由
         _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason));
     }
 

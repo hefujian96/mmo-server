@@ -6,5 +6,8 @@
     <ProjectReference Include="..\..\src\Mmo.Game\Mmo.Game.csproj" />
     <!-- 聊天历史/去重是纯逻辑，值得单测（分页游标特别容易写错）。 -->
     <ProjectReference Include="..\..\src\Mmo.Server.Global\Mmo.Server.Global.csproj" />
+    <ProjectReference Include="..\..\src\Mmo.Server.Data\Mmo.Server.Data.csproj" />
+    <ProjectReference Include="..\..\src\Mmo.Server.Scene\Mmo.Server.Scene.csproj" />
+    <ProjectReference Include="..\..\src\Mmo.Server.Core\Mmo.Server.Core.csproj" />
   </ItemGroup>
 </Project>

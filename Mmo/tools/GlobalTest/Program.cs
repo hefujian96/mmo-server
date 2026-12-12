@@ -19,7 +19,7 @@ namespace Mmo.Tools.GlobalTest;
 /// 端到端测试：两个真实客户端走完整协议，验证
 /// 公会 / 好友 / 聊天 / 排行 / 邮件 / 拍卖（含托管与幂等）。
 /// <para>
-/// 用法：<c>GlobalTest [httpPort]</c>，服务端需先启动。
+/// 用法：<c>GlobalTest [httpPort] [chatPort] [basePort]</c>，服务端需先启动。
 /// 退出码 0 = 全过，1 = 有失败。
 /// </para>
 /// </summary>
@@ -74,6 +74,20 @@ internal static class Program
         await TestFriend(a, b);
         await TestChat(a, b, gid);
         await TestRank(a);
+        // 测试环境通过 Base 准备初始余额，发邮件只转移已有金币。
+        int basePort = args.Length > 2 ? int.Parse(args[2]) : 7201;
+        var funding = RpcClient.ForEndpoint("base", "127.0.0.1", basePort);
+        foreach (var client in new[] { a, b })
+        {
+            var seed = await funding.CallAsync(RpcMethod.AddCoin,
+                new RpcAddCoinReq { Delta = 150000, Reason = "global_test_seed" },
+                opId: RpcCodec.MakeOpId(client.PlayerId, 0, Guid.NewGuid().ToString("N")));
+            if (seed?.Code != 0 || RpcCodec.Deserialize<RpcAck>(seed.Payload).Code != 0)
+            {
+                Console.WriteLine("[x] 测试角色初始余额准备失败");
+                return 2;
+            }
+        }
         await TestMail(a, b);
         await TestTeam(a, b);
         await TestShop(a);
@@ -727,13 +741,16 @@ internal static class Program
     {
         Console.WriteLine("【商店/强化/签到】");
 
-        // 先给自己发一笔金币邮件（邮件系统自带 Coin 字段），保证买得起
+        var beforeSelfMail = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
         var mail = await a.CallAsync<ResMail>(Msg.ReqMailSend,
             new ReqMailSend { ToPid = a.PlayerId, Title = "测试金币", Coin = 2000 });
         Check("给自己发金币邮件", mail != null && mail.Code == 0, $"code={mail?.Code}");
 
         var claim = await a.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll());
         Check("领取金币邮件", claim != null && claim.Code == 0, $"code={claim?.Code}");
+
+        var afterSelfMail = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        Check("自寄自领不增加金币", beforeSelfMail != null && afterSelfMail?.Coin == beforeSelfMail.Coin);
 
         // ---- 商店 ----
         var list = await a.CallAsync<ResShop>(Msg.ReqShopList, new ReqShopList());
@@ -1330,12 +1347,16 @@ internal static class Program
               list?.Items != null && list.Items.Any(x => x.AuctionId == auctionId),
               $"count={list?.Items?.Length}");
 
+        var buyerBefore = await b.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
         var buy = await b.CallAsync<ResAuction>(Msg.ReqAuctionBuy, new ReqAuctionBuy { AuctionId = auctionId });
         Check("B 购买成功", buy != null && buy.Code == 0, $"code={buy?.Code}");
 
         var buy2 = await b.CallAsync<ResAuction>(Msg.ReqAuctionBuy, new ReqAuctionBuy { AuctionId = auctionId });
         Check("重复购买被拒", buy2 != null && buy2.Code != 0, $"code={buy2?.Code}");
 
+        var buyerAfter = await b.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        Check("一口价成交只扣一次 100 金币", buyerBefore != null && buyerAfter?.Coin == buyerBefore.Coin - 100,
+              $"before={buyerBefore?.Coin} after={buyerAfter?.Coin}");
         var self = await a.CallAsync<ResAuction>(Msg.ReqAuctionBuy, new ReqAuctionBuy { AuctionId = auctionId });
         Check("卖家不能买自己的", self != null && self.Code != 0, $"code={self?.Code}");
 

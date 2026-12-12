@@ -18,7 +18,7 @@ namespace Mmo.SelfTest;
 /// 自测：不依赖测试框架，用断言 + 退出码。
 /// 用法：<c>dotnet run --project tests/Mmo.SelfTest</c>
 /// </summary>
-internal static class Program
+internal static partial class Program
 {
     private static int _pass;
     private static int _fail;
@@ -55,6 +55,11 @@ internal static class Program
         TestChatRateBucket();
         TestChatSensitiveFilter();
         TestEquipStrengthen();
+        TestDataDelivery();
+        TestAssetCommit();
+        TestSceneIsolation();
+        TestTransport();
+        TestTradeSettlement();
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");

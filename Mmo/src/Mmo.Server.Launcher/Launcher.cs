@@ -94,7 +94,7 @@ public sealed class Launcher
         // 网关注册表：报自己的**游戏端口**和连接数，/enter 会选最闲的一台
         // 启动自检：Redis 必须可用，否则拒绝启动
         Mmo.Shared.Redis.RedisBus.RequireAvailable("gateway");
-        _gwRegistry = new Mmo.Shared.Redis.RedisServiceRegistry("gateway", "127.0.0.1", _cfg.GatewayPort);
+        _gwRegistry = new Mmo.Shared.Redis.RedisServiceRegistry("gateway", advertiseHost, _cfg.GatewayPort);
         _gwRegistry.Start();
 
         _cts = new CancellationTokenSource();

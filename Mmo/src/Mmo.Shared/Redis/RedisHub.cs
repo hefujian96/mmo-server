@@ -172,8 +172,8 @@ end";
 /// <summary>
 /// 基于 Redis 的服务发现。
 /// <para>
-/// <c>mmo:svc:{service}</c> 是一个 Hash：field = 实例 id，value = <c>host|port|load</c>。
-/// 每个进程启动时写入并每 5 秒续期（EXPIRE 15s），进程挂掉后 15 秒自动消失。
+/// <c>mmo:svc:{service}</c> 是一个 Hash：field = 实例 id，value = <c>host|port|load|expiresAt</c>。
+/// 每个实例独立记录 15 秒有效期。Hash 的 TTL 只负责最后一个实例退出后的清理。
 /// </para>
 /// <para>
 /// Redis 不可用时退回静态 <c>services.json</c>（见 ServiceCatalog）。
@@ -226,13 +226,28 @@ public sealed class RedisServiceRegistry : IDisposable
         try
         {
             var key = HashKey(_service);
-            RedisBus.Db.HashSet(key, _instanceId, $"{_host}|{_port}|{_load}");
+            long expiresAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + TtlSeconds;
+            RedisBus.Db.HashSet(key, _instanceId, $"{_host}|{_port}|{_load}|{expiresAt}");
             RedisBus.Db.KeyExpire(key, TimeSpan.FromSeconds(TtlSeconds));
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[discovery] 心跳失败：{ex.Message}");
         }
+    }
+
+    /// <summary>只接受带实例过期时间的心跳，避免同服务的健康节点替故障节点续期。</summary>
+    public static bool TryParseHeartbeat(string value, long now, out string host, out int port, out int load)
+    {
+        host = null;
+        port = load = 0;
+        var fields = value?.Split('|');
+        if (fields == null || fields.Length != 4 || string.IsNullOrWhiteSpace(fields[0])
+            || !int.TryParse(fields[1], out port) || port is < 1 or > 65535
+            || !int.TryParse(fields[2], out load) || load < 0
+            || !long.TryParse(fields[3], out long expiresAt) || expiresAt <= now) return false;
+        host = fields[0];
+        return true;
     }
 
     /// <summary>
@@ -251,6 +266,7 @@ public sealed class RedisServiceRegistry : IDisposable
             var entries = RedisBus.Db.HashGetAll(HashKey(service));
             if (entries == null || entries.Length == 0) return false;
 
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             int bestLoad = int.MaxValue;
             int ties = 0;
 
@@ -259,26 +275,17 @@ public sealed class RedisServiceRegistry : IDisposable
             // 在"同样最闲"的实例里均匀随机挑一个，天然把连接摊开。
             foreach (var e in entries)
             {
-                var parts = e.Value.ToString().Split('|');
-                if (parts.Length < 3) continue;
-                if (!int.TryParse(parts[2], out int load)) load = 0;
-
+                if (!TryParseHeartbeat(e.Value.ToString(), now, out var candidate, out var candidatePort, out int load))
+                    continue;
+                if (load > bestLoad) continue;
                 if (load < bestLoad)
                 {
                     bestLoad = load;
-                    ties = 1;
-                    host = parts[0];
-                    if (!int.TryParse(parts[1], out port)) port = 0;
+                    ties = 0;
                 }
-                else if (load == bestLoad)
-                {
-                    ties++;
-                    if (Random.Shared.Next(ties) == 0)
-                    {
-                        host = parts[0];
-                        if (!int.TryParse(parts[1], out port)) port = 0;
-                    }
-                }
+                if (Random.Shared.Next(++ties) != 0) continue;
+                host = candidate;
+                port = candidatePort;
             }
 
             return host != null && port > 0;
@@ -298,8 +305,10 @@ public sealed class RedisServiceRegistry : IDisposable
 
         try
         {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             foreach (var e in RedisBus.Db.HashGetAll(HashKey(service)))
-                result[e.Name.ToString()] = e.Value.ToString();
+                if (TryParseHeartbeat(e.Value.ToString(), now, out _, out _, out _))
+                    result[e.Name.ToString()] = e.Value.ToString();
         }
         catch { }
 

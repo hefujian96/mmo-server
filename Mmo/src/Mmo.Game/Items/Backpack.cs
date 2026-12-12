@@ -35,35 +35,44 @@ public sealed class Backpack
     /// 放入物品。先尝试堆叠，放不下就占新格子。
     /// </summary>
     /// <param name="item">会被修改（堆叠后 Num 可能变 0）。成功时回填真实 instanceId。</param>
-    public bool TryAdd(ItemInstance item, ItemConfig cfg, out long instanceId)
+    public bool TryAdd(ItemInstance item, ItemConfig cfg, out long instanceId, List<ItemInstance> changed = null)
     {
         instanceId = 0;
         if (item == null || item.Num <= 0) return false;
 
         if (item.Id == 0) item.Id = ItemIdGen.Next();
 
-        // ① 堆叠
-        if (TryStack(item, cfg))
+        int maxStack = cfg?.MaxStackOf(item.Tid) ?? 1;
+        if (maxStack > 1 && _byTid.TryGetValue(item.Tid, out var ids))
         {
-            instanceId = item.Id;
-            return true;
+            // 满包时先确认全部放得下，防止返回失败却已增加部分库存。
+            if (IsFull)
+            {
+                int remaining = item.Num;
+                foreach (long id in ids)
+                {
+                    var current = _items[id];
+                    if (CanStack(current, item)) remaining -= Math.Max(0, maxStack - current.Num);
+                    if (remaining <= 0) break;
+                }
+                if (remaining > 0) return false;
+            }
+
+            if (TryStack(item, ids, maxStack, changed, out instanceId)) return true;
         }
 
-        // ② 新格子
         if (IsFull) return false;
-
         _items[item.Id] = item;
         Index(item);
+        changed?.Add(item);
         instanceId = item.Id;
         return true;
     }
 
-    private bool TryStack(ItemInstance item, ItemConfig cfg)
+    private bool TryStack(ItemInstance item, List<long> ids, int maxStack,
+                          List<ItemInstance> changed, out long instanceId)
     {
-        int maxStack = cfg?.MaxStackOf(item.Tid) ?? 1;
-        if (maxStack <= 1) return false;
-        if (!_byTid.TryGetValue(item.Tid, out var ids)) return false;
-
+        instanceId = 0;
         for (int i = 0; i < ids.Count; i++)
         {
             var exist = _items[ids[i]];
@@ -76,7 +85,12 @@ public sealed class Backpack
             exist.Num += move;
             item.Num -= move;
 
-            if (item.Num <= 0) return true;
+            changed?.Add(exist);
+            if (item.Num <= 0)
+            {
+                instanceId = exist.Id;
+                return true;
+            }
         }
 
         return false;

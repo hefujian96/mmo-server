@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Mmo.Game.Items;
 using Mmo.Shared.Protocol;
+using Mmo.Shared.Messages;
 using ProtoBuf;
 
 namespace Mmo.Server.Data;
@@ -79,6 +80,8 @@ public sealed class DataChangeWire
     [ProtoMember(11)] public long Exp { get; set; }
     [ProtoMember(12)] public byte[] EquipSlots { get; set; }
     [ProtoMember(13)] public long[] EquipInstanceIds { get; set; }
+    [ProtoMember(14)] public RpcTradeSettlement Settlement { get; set; }
+    [ProtoMember(15)] public long? ExpectedCoin { get; set; }
 }
 
 [ProtoContract]
@@ -101,9 +104,14 @@ public static class DataWireConvert
 
         switch (c.Kind)
         {
+            case DataChangeKind.TradeSettlement:
+                w.Settlement = Serializer.DeepClone(c.Settlement);
+                break;
+
             case DataChangeKind.UpsertPlayer:
             {
                 var p = c.Player;
+                w.ExpectedCoin = c.ExpectedCoin;
                 w.Player = new PlayerWire
                 {
                     PlayerId = p.PlayerId,
@@ -189,6 +197,9 @@ public static class DataWireConvert
 
         switch (kind)
         {
+            case DataChangeKind.TradeSettlement:
+                return new DataChange { Kind = kind, Key = w.Key, Settlement = w.Settlement };
+
             case DataChangeKind.UpsertPlayer:
             {
                 var pw = w.Player;
@@ -209,7 +220,7 @@ public static class DataWireConvert
                     X = pw.X,
                     Z = pw.Z,
                 };
-                return new DataChange { Kind = kind, Key = w.Key, Player = p };
+                return new DataChange { Kind = kind, Key = w.Key, Player = p, ExpectedCoin = w.ExpectedCoin };
             }
 
             case DataChangeKind.UpsertItem:

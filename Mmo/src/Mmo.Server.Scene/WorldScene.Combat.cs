@@ -850,7 +850,7 @@ public sealed partial class WorldScene
         {
             // 格内传送：观察者不变，直接用增量集合批量写位置（不再 Query9）
             foreach (var observer in p.Observers)
-                _downlink.StageMove(observer.PlayerId, p.WorldId, p.X, p.Z, p.Dir);
+                _buffer.StageMove(observer.PlayerId, p.WorldId, p.X, p.Z, p.Dir);
         }
     }
 
@@ -1023,7 +1023,7 @@ public sealed partial class WorldScene
         // 复活点可能离死亡点很远：给观察者补一帧最新位置
         FillObservers(p.Node, _obsAfter);
         foreach (var pid in _obsAfter)
-            _downlink.StageMove(pid, p.WorldId, p.X, p.Z, p.Dir);
+            _buffer.StageMove(pid, p.WorldId, p.X, p.Z, p.Dir);
 
         if (crossed) OnCellChanged(p, _obsBefore);
 
@@ -1212,12 +1212,12 @@ public sealed partial class WorldScene
 
             // 攻击者永远要看到自己的伤害数字，哪怕刚好在半径边缘外
             if (p.PlayerId == attackerPid || d2 <= r2)
-                _downlink.StageCombat(p.PlayerId, wire);
+                _buffer.StageCombat(p.PlayerId, wire);
 
             // 血条只给 48m 内（和 LOD 中档一致）：50 米外的血条没人看，
             // 而每个伤害事件给 3×3 内所有人都 StageHp 是几十万次/秒的无谓字典写。
             if (hpTarget != null && d2 <= LodMidSq)
-                _downlink.StageHp(p.PlayerId, hpTarget.WorldId, hpTarget.Hp);
+                _buffer.StageHp(p.PlayerId, hpTarget.WorldId, hpTarget.Hp);
         }
     }
 
@@ -1354,7 +1354,7 @@ public sealed partial class WorldScene
                 // 不直接发 ResMonsterState，写入各观察者的 outbox，由 100ms 聚合包统一发
                 for (int k = 0; k < _broadcastIds.Count; k++)
                 {
-                    _downlink.StageMonster(_broadcastIds[k], m.WorldId, m.X, m.Z, m.Dir,
+                    _buffer.StageMonster(_broadcastIds[k], m.WorldId, m.X, m.Z, m.Dir,
                                            m.Hp, (byte)m.Ai, m.TargetWorldId);
                 }
             }

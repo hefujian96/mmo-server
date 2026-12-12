@@ -20,21 +20,13 @@ namespace Mmo.Shared.Concurrency;
 /// 语义（这就是 C-lite 里的 Actor 信箱）：
 /// <list type="bullet">
 /// <item>同一个 key：严格 FIFO，**永不并发**；</item>
-/// <item>不同 key：并行，互不阻塞；</item>
+/// <item>不同 key 分散在固定数量的槽内，不同槽可并行，碰撞时共享 FIFO；</item>
 /// <item>空闲车道不占线程：只有队列从空变非空时才起一个消费任务，队列空即退出；</item>
 /// <item>一次唤醒连续处理最多 <c>maxBatch</c> 条，摊薄唤醒开销。</item>
 /// </list>
 /// </para>
 ///
-/// <para>
-/// 性能：线程数不随玩家数增长。稳态开销 = 每消息几十纳秒入队 + 一次跨线程唤醒（按批摊销），
-/// 相对场景 50ms 的帧周期可以忽略。
-/// </para>
-///
-/// <para>
-/// 注意：车道对象**永不回收**（回收会与并发 Post 竞争，可能产生同一 key 两条消费链 → 破坏顺序）。
-/// 每个玩家约 100B，单进程几万玩家也只有几 MB。
-/// </para>
+/// 车道按需分配，固定映射避免回收期间同一 key 出现两条执行链。
 /// </summary>
 public sealed class OrderedLanes
 {
@@ -58,7 +50,6 @@ public sealed class OrderedLanes
     private long _posted;
     private long _executed;
     private long _faulted;
-    private long _rejected;
     private long _maxQueue;
     private long _maxItemTicks;
 
@@ -69,7 +60,7 @@ public sealed class OrderedLanes
     }
 
     /// <summary>
-    /// 投递一个工作项，返回 false 表示被拒绝（车道数超上限），调用方需自行降级。
+    /// 投递一个工作项。只有空委托会返回 false。
     /// <para>同一 key 的工作项严格按 Post 顺序执行，前一个 await 完成后才执行下一个。</para>
     /// </summary>
     public bool Post(long key, Func<Task> job)
@@ -83,13 +74,10 @@ public sealed class OrderedLanes
         }
         else
         {
-            if (_lanes.Count >= _maxLanes && !_lanes.ContainsKey(key))
-            {
-                Interlocked.Increment(ref _rejected);
-                return false;
-            }
-
-            lane = _lanes.GetOrAdd(key, static _ => new Lane());
+            // 先混合高低位，避免分区 ID 或自增步长与槽数有公因数时出现热点。
+            ulong hash = unchecked((ulong)key * 11400714819323198485UL);
+            long slot = (long)((hash ^ (hash >> 32)) % (uint)_maxLanes);
+            lane = _lanes.GetOrAdd(slot, static _ => new Lane());
         }
 
         bool start;
@@ -151,7 +139,7 @@ public sealed class OrderedLanes
         }
     }
 
-    /// <summary>诊断：车道数 / 投递 / 执行 / 失败 / 拒绝 / 最大队列 / 单项最大耗时。</summary>
+    /// <summary>诊断：车道数 / 投递 / 执行 / 失败 / 最大队列 / 单项最大耗时。</summary>
     public string Stats
     {
         get
@@ -159,7 +147,7 @@ public sealed class OrderedLanes
             double f = System.Diagnostics.Stopwatch.Frequency / 1000.0;
             return $"lanes={_lanes.Count} posted={Interlocked.Read(ref _posted)} " +
                    $"exec={Interlocked.Read(ref _executed)} err={Interlocked.Read(ref _faulted)} " +
-                   $"rejected={Interlocked.Read(ref _rejected)} maxQ={Interlocked.Read(ref _maxQueue)} " +
+                   $"maxQ={Interlocked.Read(ref _maxQueue)} " +
                    $"maxItemMs={(f <= 0 ? 0 : Interlocked.Read(ref _maxItemTicks) / f):F1}";
         }
     }

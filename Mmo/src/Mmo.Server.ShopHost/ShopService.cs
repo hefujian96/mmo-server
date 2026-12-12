@@ -20,8 +20,7 @@ namespace Mmo.Server.ShopHost;
 /// </para>
 ///
 /// <para>
-/// **资产操作只走 Base**：扣钱/发货都是 Base 的 RPC（Base 是资产的唯一写入方），
-/// 失败要退款 —— 这条和 Trade 的托管是同一个原则。
+/// 扣款和发货通过一次 Base 调用提交，订单由 Shop 单独记录。
 /// </para>
 /// </summary>
 public sealed class ShopService : IDisposable
@@ -33,7 +32,6 @@ public sealed class ShopService : IDisposable
     private long _orders;
     private long _coinsSpent;
     private long _dbFail;
-    private long _refunds;
 
     public ShopService(string connectionString, int port, ShopConfig cfg)
     {
@@ -53,7 +51,7 @@ public sealed class ShopService : IDisposable
 
     public string Stats =>
         $"orders={Interlocked.Read(ref _orders)} coinsSpent={Interlocked.Read(ref _coinsSpent)} " +
-        $"dbFail={Interlocked.Read(ref _dbFail)} refunds={Interlocked.Read(ref _refunds)} " +
+        $"dbFail={Interlocked.Read(ref _dbFail)} " +
         $"items={_cfg.Items.Count}";
 
     // =================================================================
@@ -110,62 +108,33 @@ public sealed class ShopService : IDisposable
         int giveNum = entry.Num * buyNum;
         string opId = RpcCodec.MakeOpId(pid, 0, trace ?? "");
 
-        // ② 扣钱（Base 是资产唯一写入方；余额不足 Base 会返回 NotEnoughCoin）
-        int payCode;
+        // 一笔资产命令。超时无法确定提交结果，禁止另发退款或重试扣款。
+        int code;
         try
         {
-            var payEnv = await RpcClient.For("base")
-                .CallAsync(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = -cost, Reason = "shop_buy" }, opId: opId)
-                .ConfigureAwait(false);
-
-            payCode = payEnv?.Payload != null
-                ? RpcCodec.Deserialize<RpcAck>(payEnv.Payload).Code
-                : ErrorCode.SystemErr;
+            var result = await RpcClient.For("base").CallAsync(RpcMethod.GrantReward,
+                new RpcGrantRewardReq { Coin = -cost, Tid = entry.Tid, Num = giveNum, Reason = "shop_buy" },
+                idempotent: false, opId: opId).ConfigureAwait(false);
+            code = result?.Code == 0 && result.Payload != null
+                ? RpcCodec.Deserialize<RpcAck>(result.Payload).Code : ErrorCode.SystemErr;
         }
         catch (Exception ex)
         {
-            Log.Warn($"[shop] 扣钱失败 pid={pid}: {ex.Message}");
-            return Ok(new ResShopBuy { Code = ErrorCode.SystemErr, Message = "支付失败" });
+            Log.Warn($"[shop] 购买未确认 pid={pid} trace={trace}: {ex.Message}");
+            code = ErrorCode.SystemErr;
         }
-
-        if (payCode != ErrorCode.Ok)
-            return Ok(new ResShopBuy { Code = payCode, Tid = entry.Tid, Cost = cost, Message = "金币不足" });
-
-        // ③ 发货；失败必须退款
-        int giveCode;
-        try
+        if (code != ErrorCode.Ok)
         {
-            var giveEnv = await RpcClient.For("base")
-                .CallAsync(RpcMethod.AddItem, new RpcAddItemReq { Tid = entry.Tid, Num = giveNum, Reason = "shop_buy" }, opId: opId)
-                .ConfigureAwait(false);
-
-            giveCode = giveEnv?.Payload != null
-                ? RpcCodec.Deserialize<RpcAck>(giveEnv.Payload).Code
-                : ErrorCode.SystemErr;
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[shop] 发货失败 pid={pid}: {ex.Message}");
-            giveCode = ErrorCode.SystemErr;
-        }
-
-        if (giveCode != ErrorCode.Ok)
-        {
-            try
+            string message = code switch
             {
-                await RpcClient.For("base")
-                    .CallAsync(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = cost, Reason = "shop_refund" }, opId: opId)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) { Log.Error($"[shop] 退款失败 pid={pid} cost={cost}", ex); }
-
-            Interlocked.Increment(ref _refunds);
-
-            return Ok(new ResShopBuy { Code = giveCode, Tid = entry.Tid, Cost = cost, Message = "背包已满，已退款" });
+                ErrorCode.NotEnoughCoin => "金币不足",
+                ErrorCode.BagFull => "背包已满",
+                _ => "购买结果未确认，请核对背包"
+            };
+            return Ok(new ResShopBuy { Code = code, Tid = entry.Tid, Cost = cost, Message = message });
         }
 
-        // ④ 记账（订单失败不影响玩家，但要计数）
-        // ④ 记账：失败重试一次；仍失败就记 Error（有货无账，只能靠对账补录）
+        // 订单仍由 Shop 记录，失败重试一次并报警。
         if (!_db.AddOrder(pid, entry.Tid, buyNum, cost, trace) &&
             !_db.AddOrder(pid, entry.Tid, buyNum, cost, trace))
         {
