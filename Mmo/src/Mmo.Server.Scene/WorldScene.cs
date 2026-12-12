@@ -92,7 +92,6 @@ public sealed partial class WorldScene : SceneActor
 
     /// <summary>战斗事件里需要写回 Base 的部分（经验、掉落进背包）。</summary>
     public Action<long, long, int, int> OnPlayerGainExp;      // playerId, exp, level, levelUp
-    public Action<long, int, int, long> OnPlayerGainItem;    // playerId, tid, num, instanceId
 
     public int MapId => _mapId;
     public int PlayerCount => _players.Count;
@@ -428,6 +427,7 @@ public sealed partial class WorldScene : SceneActor
         long allocStart = GC.GetAllocatedBytesForCurrentThread();
 
         Frame++;
+        ResolvePickups(nowMs);
 
         // 用真实时钟算本帧步长：进程被挂起/调度延迟时不会让角色瞬移一大步
         if (_lastTickMs != 0)

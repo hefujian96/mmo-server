@@ -12,8 +12,17 @@ namespace Mmo.Server.Data;
 /// 真正的 SQL 执行在 Data 进程里。
 /// </para>
 /// </summary>
-public sealed class RemoteDataWriter : IDataWriter
+public sealed class RemoteDataWriter : IDataWriter, IAssetWriter
 {
+    public async System.Threading.Tasks.Task<AssetReceipt> SubmitAsync(AssetBatchWire batch)
+    {
+        var r = batch.Receipt;
+        var resp = await Client.CallAsync(RpcMethod.DataAssetCommand, batch, TimeoutMs,
+            opId: RpcCodec.MakeOpId(r.PlayerId, 0, r.CommandId), idempotent: false, commandId: r.CommandId);
+        if (resp.Code != 0) throw new InvalidOperationException($"asset write failed {resp.Code} {resp.Error}");
+        return RpcCodec.Deserialize<AssetReceipt>(resp.Payload);
+    }
+
     private const int TimeoutMs = 10000;
 
     private static RpcClient Client => RpcClient.For("data");

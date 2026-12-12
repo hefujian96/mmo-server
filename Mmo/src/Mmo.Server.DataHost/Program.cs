@@ -46,6 +46,14 @@ internal static class Program
 
         _rpc = new RpcServer("data", port);
         _rpc.Register(RpcMethod.DataWriteBatch, HandleWriteBatch);
+        _rpc.Register(RpcMethod.DataAssetCommand, async env =>
+        {
+            var batch = RpcCodec.Deserialize<AssetBatchWire>(env.Payload);
+            if (batch.Receipt == null || batch.Receipt.PlayerId != RpcCodec.PidOf(env.OpId)
+                || batch.Receipt.CommandId != env.CommandId) return new RpcEnvelope { Code = 400 };
+            var receipt = await _writer.SubmitAsync(batch);
+            return new RpcEnvelope { Payload = RpcCodec.Serialize(receipt) };
+        });
         _rpc.Register(RpcMethod.DataSettleBatch, HandleWriteBatch);
         _rpc.Start();
 

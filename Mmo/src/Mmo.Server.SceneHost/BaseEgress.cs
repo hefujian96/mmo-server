@@ -38,7 +38,7 @@ internal sealed class BaseEgress
             _workers[i] = Task.Run(WorkerAsync);
     }
 
-    /// <summary>非阻塞投递；队列满返回 false（调用方只计数，不重试）。</summary>
+    /// <summary>非阻塞投递；队列满返回 false，由调用方决定是否重试。</summary>
     public bool Post(Func<Task> job)
     {
         if (job == null) return false;

@@ -54,6 +54,51 @@ internal static class Program
     private static RpcServer _rpc;
     private static BaseEgress _baseEgress;
 
+    private static Task<PickupOutcome?> BeginPickup(PickupOrder order)
+    {
+        var completion = new TaskCompletionSource<PickupOutcome?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool accepted = _baseEgress.Post(async () =>
+        {
+            PickupOutcome? outcome = null;
+            try { outcome = await SubmitPickupAsync(order); }
+            finally { completion.TrySetResult(outcome); }
+        });
+        return accepted ? completion.Task : null;
+    }
+
+    private static async Task<PickupOutcome?> SubmitPickupAsync(PickupOrder order)
+    {
+        var client = RpcClient.For("base");
+        var op = RpcCodec.MakeOpId(order.PlayerId, 0, order.CommandId);
+        var request = new RpcAddItemReq { Tid = order.Tid, Num = order.Num, Reason = "monster_drop" };
+        if (order.Retry)
+        {
+            var query = await client.CallAsync(RpcMethod.AssetResult, new RpcAck(), 2000,
+                opId: op, commandId: order.CommandId);
+            if (query.Code == 0)
+            {
+                var r = RpcCodec.Deserialize<AssetReceipt>(query.Payload);
+                var hash = System.Security.Cryptography.SHA256.HashData(RpcCodec.Serialize(request));
+                if (r.PlayerId != order.PlayerId || r.CommandId != order.CommandId
+                    || r.Method != (int)RpcMethod.PickupGrant || !hash.AsSpan().SequenceEqual(r.RequestHash))
+                {
+                    Log.Error($"[pickup] 命令冲突 pid={order.PlayerId} cmd={order.CommandId}");
+                    return null;
+                }
+                var recorded = RpcCodec.Deserialize<RpcAck>(r.Result);
+                return new PickupOutcome(recorded.Code, recorded.InstanceId);
+            }
+            // 查无记录时旧事务仍可能在执行，重发必须沿用原命令号。
+            if (query.Code != 404) return null;
+        }
+
+        var response = await client.CallAsync(RpcMethod.PickupGrant, request, 2000,
+            opId: op, commandId: order.CommandId);
+        if (response.Code != 0) return null;
+        var ack = RpcCodec.Deserialize<RpcAck>(response.Payload);
+        return new PickupOutcome(ack.Code, ack.InstanceId);
+    }
+
     private static string _advertiseHost;
     private static int _scenePort;
     private static int _capacity;
@@ -113,10 +158,7 @@ internal static class Program
                     new RpcGainExpReq { Exp = exp, Level = level }, 2000, true,
                     RpcCodec.MakeOpId(pid, 0, Trace.Next())));
 
-            scene.OnPlayerGainItem = (pid, tid, num, instId) =>
-                _baseEgress.Post(() => RpcClient.For("base").CallAsync(RpcMethod.AddItem,
-                    new RpcAddItemReq { Tid = tid, Num = num, InstanceId = instId, Reason = "monster_drop" },
-                    2000, true, RpcCodec.MakeOpId(pid, 0, Trace.Next())));
+            scene.BeginPickup = BeginPickup;
 
             scene.OnPlayerLeft = (pid, map, x, z, epoch) =>
                 _baseEgress.Post(async () =>

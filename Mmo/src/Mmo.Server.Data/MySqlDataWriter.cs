@@ -9,7 +9,7 @@ namespace Mmo.Server.Data;
 /// <summary>
 /// MySQL 写入器。一个批次放在**一个事务**里，减少往返。
 /// </summary>
-public sealed class MySqlDataWriter : IDataWriter, IDisposable
+public sealed partial class MySqlDataWriter : IDataWriter, IDisposable
 {
     private readonly string _cs;
 
@@ -23,7 +23,15 @@ public sealed class MySqlDataWriter : IDataWriter, IDisposable
         conn.Open();
         using var tx = conn.BeginTransaction();
 
+        int count = Apply(conn, tx, batch);
+        tx.Commit();
+        return count;
+    }
+
+    private static int Apply(MySqlConnection conn, MySqlTransaction tx, IReadOnlyList<DataChange> batch, string commandId = null)
+    {
         int n = 0;
+        int entry = 0;
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
 
@@ -98,8 +106,10 @@ ON DUPLICATE KEY UPDATE num=VALUES(num), strengthen=VALUES(strengthen),
 
                 case DataChangeKind.AppendLog:
                     cmd.CommandText = @"
-INSERT INTO item_log (traceId, playerId, op, instanceId, tid, deltaNum, deltaCoin, reason, createdAt)
-VALUES (@tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
+INSERT INTO item_log (commandId, entryNo, traceId, playerId, op, instanceId, tid, deltaNum, deltaCoin, reason, createdAt)
+VALUES (@command, @entry, @tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
+                    cmd.Parameters.AddWithValue("@command", commandId);
+                    cmd.Parameters.AddWithValue("@entry", commandId == null ? (int?)null : ++entry);
                     cmd.Parameters.AddWithValue("@tr", Truncate(c.Log.TraceId, 32));
                     cmd.Parameters.AddWithValue("@pid", c.Log.PlayerId);
                     cmd.Parameters.AddWithValue("@op", (byte)c.Log.Op);
@@ -158,7 +168,6 @@ VALUES (@tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
             n++;
         }
 
-        tx.Commit();
         return n;
     }
 

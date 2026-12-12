@@ -62,6 +62,8 @@ public sealed class RpcEnvelope : IMessage
     /// </summary>
     [ProtoMember(12)] public bool Idempotent { get; set; }
     [ProtoMember(13)] public long SessionEpoch { get; set; }
+    [ProtoMember(14)] public int QueueBudgetMs { get; set; }
+    [ProtoMember(15)] public string CommandId { get; set; } = "";
 }
 
 public enum RpcMethod : int
@@ -188,6 +190,8 @@ public enum RpcMethod : int
     /// <summary>原子发奖：金币 + 物品一次完成，物品失败回滚金币（邮件领取用）。</summary>
     GrantReward = 1022,
     TradeSettlement = 1023,
+    AssetResult = 1024,
+    PickupGrant = 1025,
 
     // ---- Scene----
     EnterScene = 2001,
@@ -207,6 +211,7 @@ public enum RpcMethod : int
     /// <summary>Base → Data：写一批变更。</summary>
     DataWriteBatch = 3001,
     DataSettleBatch = 3002,
+    DataAssetCommand = 3003,
 
     /// <summary>场景 → 网关：反向批量推送。</summary>
     GatewayPush = 2100,
@@ -448,6 +453,7 @@ public sealed class RpcServer : IDisposable
     {
         using (socket)
         {
+            _sendGates[socket] = new SemaphoreSlim(1, 1);
             var buf = new byte[64 * 1024];
             int len = 0;
 
@@ -475,7 +481,9 @@ public sealed class RpcServer : IDisposable
 
                         // **读与处理解耦**：读到就派发，响应按 RequestId 回给客户端（顺序无关）。
                         // 处理完再读下一个请求会让同一条连接上的请求完全串行。
-                        Dispatch(socket, req, ct);
+                        if (!Dispatch(socket, req, ct) && !req.OneWay)
+                            await ReplyAsync(socket, req, new RpcEnvelope { Code = 503, Error = "RPC queue full" }, ct)
+                                .ConfigureAwait(false);
                     }
 
                     if (offset > 0)
@@ -488,6 +496,7 @@ public sealed class RpcServer : IDisposable
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { RpcLog.Debug($"[rpc] serve error: {ex.Message}"); }
+            finally { _sendGates.TryRemove(socket, out _); }
         }
     }
 
@@ -511,12 +520,14 @@ public sealed class RpcServer : IDisposable
     /// 保证批次之间也有序。
     /// </para>
     /// </summary>
-    private void Dispatch(Socket socket, RpcEnvelope req, CancellationToken ct)
+    private bool Dispatch(Socket socket, RpcEnvelope req, CancellationToken ct)
     {
         long queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         long key = RpcCodec.PidOf(req.OpId);
 
-        _lanes.Post(key, () => ExecuteAsync(socket, req, ct, queuedAt));
+        bool control = (RpcMethod)req.Method is RpcMethod.Offline or RpcMethod.LeaveScene
+            or RpcMethod.SavePosition or RpcMethod.AssetResult or RpcMethod.LineRelease;
+        return _lanes.Post(key, () => ExecuteAsync(socket, req, ct, queuedAt), req.Payload?.Length ?? 0, control);
     }
 
     private async Task ExecuteAsync(Socket socket, RpcEnvelope req, CancellationToken ct, long queuedAt)
@@ -524,6 +535,15 @@ public sealed class RpcServer : IDisposable
         long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         Interlocked.Increment(ref _dispatchCount);
         Interlocked.Add(ref _queueTicks, startedAt - queuedAt);
+
+        // 下线和释放预占即使迟到也应按会话版本处理。
+        if (req.QueueBudgetMs > 0 && (RpcMethod)req.Method is not (RpcMethod.Offline or RpcMethod.LeaveScene or RpcMethod.LineRelease)
+            && System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt, startedAt).TotalMilliseconds >= req.QueueBudgetMs)
+        {
+            if (!req.OneWay) await ReplyAsync(socket, req, new RpcEnvelope { Code = 504, Error = "Expired in queue" }, ct)
+                .ConfigureAwait(false);
+            return;
+        }
 
         // 单向请求：只执行，不回包。
         // 移动/施法/攻击/拾取/设目标/心跳/背压都是这种：调用方只关心"到达顺序"，
@@ -536,25 +556,32 @@ public sealed class RpcServer : IDisposable
             return;
         }
 
+        var resp = await HandleAsync(req).ConfigureAwait(false);
+        await ReplyAsync(socket, req, resp, ct).ConfigureAwait(false);
+    }
+
+    private async Task ReplyAsync(Socket socket, RpcEnvelope req, RpcEnvelope resp, CancellationToken ct)
+    {
+        resp.RequestId = req.RequestId;
+        resp.IsResponse = true;
+        resp.Service = req.Service;
+        resp.TraceId = req.TraceId;
+        if (!_sendGates.TryGetValue(socket, out var gate)) return;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(RpcClient.SendTimeoutMs);
         try
         {
-            var resp = await HandleAsync(req).ConfigureAwait(false);
-            resp.RequestId = req.RequestId;
-            resp.IsResponse = true;
-            resp.Service = req.Service;
-            resp.TraceId = req.TraceId;
-
-            var gate = _sendGates.GetOrAdd(socket, _ => new SemaphoreSlim(1, 1));
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            try { await SendAsync(socket, resp, ct).ConfigureAwait(false); }
+            await gate.WaitAsync(deadline.Token).ConfigureAwait(false);
+            try { await SendAsync(socket, resp, deadline.Token).ConfigureAwait(false); }
             finally { gate.Release(); }
-
             Interlocked.Increment(ref _responseCount);
             Interlocked.Add(ref _respPayloadBytes, resp.Payload?.Length ?? 0);
         }
-        catch (ObjectDisposedException) { }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { RpcLog.Error($"[rpc] 派发失败 {req.Method}", ex); }
+        catch (Exception ex)
+        {
+            socket.Dispose();
+            RpcLog.Debug($"[rpc] 回包中断 {req.Method}: {ex.Message}");
+        }
     }
 
     private async Task<RpcEnvelope> HandleAsync(RpcEnvelope req)
@@ -563,7 +590,9 @@ public sealed class RpcServer : IDisposable
         // 高频单向/非幂等请求（移动、施法、推送）不再拼字符串、不再抢 _opLock。
         // key 必须包含 Method——同一个 OpId 用在不同方法上不能互相命中
         //（曾经只按 OpId 缓存，导致 SavePosition 的结果把 Offline 吞掉）。
-        bool cacheable = req.Idempotent && !req.OneWay && !string.IsNullOrEmpty(req.OpId);
+        bool cacheable = req.Idempotent && !req.OneWay && !string.IsNullOrEmpty(req.OpId)
+            && (RpcMethod)req.Method is not (RpcMethod.AssetResult or RpcMethod.DataAssetCommand)
+            && !AssetMethods.IsMutation((RpcMethod)req.Method);
         string opKey = cacheable ? req.Method + "|" + req.OpId : null;
 
         if (opKey != null)
@@ -604,7 +633,7 @@ public sealed class RpcServer : IDisposable
             return new RpcEnvelope { Code = 404, Error = $"method {req.Method} not found" };
         }
 
-        if (opKey != null)
+        if (opKey != null && resp.Code == 0)
         {
             Interlocked.Increment(ref _cacheStores);
             lock (_opLock)

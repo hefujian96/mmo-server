@@ -32,8 +32,21 @@ public sealed class PlayerData
     public float X;
     public float Z;
 
-    public readonly Backpack Bag = new();
-    public readonly Dictionary<EquipSlot, ItemInstance> Equip = new();
+    public Backpack Bag { get; private set; } = new();
+    public Dictionary<EquipSlot, ItemInstance> Equip { get; private set; } = new();
+
+    // 每个已裁决的命令推进一次，与内存中的 Touch 次数无关。
+    public long AssetVersion;
+
+    public PlayerData CloneForAssets()
+    {
+        var copy = (PlayerData)MemberwiseClone();
+        copy.Bag = new Backpack { Capacity = Bag.Capacity };
+        foreach (var item in Bag.All) copy.Bag.Restore(item.Clone());
+        copy.Equip = new();
+        foreach (var pair in Equip) copy.Equip.Add(pair.Key, pair.Value.Clone());
+        return copy;
+    }
 
     /// <summary>版本号：每次变更 +1，用于 DataService 幂等。</summary>
     public long Version;

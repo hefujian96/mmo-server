@@ -132,7 +132,12 @@ public sealed partial class GatewayService : IClientDownlink
 
         // 投递到会话邮箱，由串行消费者按"到达顺序"处理。
         // 这里不 await：读循环必须立刻回去读下一个包，否则同一条连接会被串行化。
-        session.Mailbox.Post(header.MsgId, msg);
+        if (!session.Mailbox.Post(header.MsgId, msg, (int)header.Length))
+        {
+            Metrics.RateLimit();
+            session.Conn.Close();
+            return;
+        }
         TryDrain(session);
     }
 
@@ -639,7 +644,11 @@ public sealed partial class GatewayService : IClientDownlink
                 s.MoveFlushPosted = true;     // 已经投过，等消费者处理完再投
             }
 
-            s.Mailbox.Post(InternalFlushMove, null);
+            if (!s.Mailbox.Post(InternalFlushMove, null))
+            {
+                lock (s.MoveGate) s.MoveFlushPosted = false;
+                continue;
+            }
             TryDrain(s);
             posted++;
         }

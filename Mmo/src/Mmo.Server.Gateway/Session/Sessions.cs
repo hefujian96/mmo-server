@@ -51,21 +51,39 @@ public sealed class TokenBucket
 /// </summary>
 public sealed class SessionMailbox
 {
-    private readonly ConcurrentQueue<(uint msgId, Mmo.Shared.Protocol.IMessage msg)> _queue = new();
+    private const int MaxMessages = 256;
+    private const int MaxBytes = 512 * 1024;
+    private readonly Queue<(uint msgId, Mmo.Shared.Protocol.IMessage msg, int bytes, long time)> _queue = new();
+    private int _bytes;
     private int _draining;
 
-    public int Count => _queue.Count;
-    public bool IsEmpty => _queue.IsEmpty;
+    public int Count { get { lock (_queue) return _queue.Count; } }
+    public bool IsEmpty => Count == 0;
+    public int QueuedBytes { get { lock (_queue) return _bytes; } }
+    public long OldestMs { get { lock (_queue) return _queue.TryPeek(out var item) ? Environment.TickCount64 - item.time : 0; } }
 
-    public void Post(uint msgId, Mmo.Shared.Protocol.IMessage msg) => _queue.Enqueue((msgId, msg));
+    public bool Post(uint msgId, Mmo.Shared.Protocol.IMessage msg, int bytes = 0)
+    {
+        lock (_queue)
+        {
+            if (bytes < 0 || bytes > MaxBytes - _bytes || _queue.Count >= MaxMessages) return false;
+            _queue.Enqueue((msgId, msg, bytes, Environment.TickCount64));
+            _bytes += bytes;
+            return true;
+        }
+    }
 
     public bool TryDequeue(out uint msgId, out Mmo.Shared.Protocol.IMessage msg)
     {
-        if (_queue.TryDequeue(out var item))
+        lock (_queue)
         {
-            msgId = item.msgId;
-            msg = item.msg;
-            return true;
+            if (_queue.TryDequeue(out var item))
+            {
+                _bytes -= item.bytes;
+                msgId = item.msgId;
+                msg = item.msg;
+                return true;
+            }
         }
 
         msgId = 0;

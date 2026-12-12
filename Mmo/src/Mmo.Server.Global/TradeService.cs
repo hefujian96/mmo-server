@@ -369,7 +369,7 @@ public sealed class TradeService : IDisposable
             new RpcAddItemReq { Tid = tid, Num = num <= 0 ? 1 : num, Reason = "auction_refund" }, pid)
             .ConfigureAwait(false);
 
-        int code = resp?.Payload != null ? RpcCodec.Deserialize<RpcAck>(resp.Payload).Code : ErrorCode.SystemErr;
+        int code = resp?.Code == 0 && resp.Payload != null ? RpcCodec.Deserialize<RpcAck>(resp.Payload).Code : ErrorCode.SystemErr;
 
         if (code == ErrorCode.Ok)
         {
@@ -552,7 +552,7 @@ public sealed class TradeService : IDisposable
     }
 
     private static bool AckOk(RpcEnvelope env)
-        => env?.Payload != null && RpcCodec.Deserialize<RpcAck>(env.Payload).Code == ErrorCode.Ok;
+        => env?.Code == 0 && env.Payload != null && RpcCodec.Deserialize<RpcAck>(env.Payload).Code == ErrorCode.Ok;
 
     private static async Task<int> SettleAsync(long pid, RpcTradeSettlement op)
     {

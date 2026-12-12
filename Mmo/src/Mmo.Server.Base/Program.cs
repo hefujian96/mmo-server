@@ -187,46 +187,21 @@ internal static class Program
             return Ok(_assets.GetBackpack(pid));
         });
 
-        _rpc.Register(RpcMethod.Equip, async env =>
+        _rpc.Register(RpcMethod.AssetResult, _assets.QueryAsync);
+        foreach (var method in AssetMethods.Mutations)
         {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
-            long pid = RpcCodec.PidOf(env.OpId);
-            var req = RpcCodec.Deserialize<ReqEquip>(env.Payload);
-            string trace = RpcCodec.TraceOf(env.OpId);
-
-            int code = _assets.Equip(pid, req.InstanceId, trace);
-            _assets.GetEquipSummary(pid, out int atk, out int def, out int mhp);
-
-            return Ok(new ResEquip
+            _rpc.Register(method, async env =>
             {
-                Code = code,
-                InstanceId = req.InstanceId,
-                Attack = atk,
-                Defense = def,
-                MaxHp = mhp,
+                var result = await _assets.ExecuteAsync(env);
+                if (result.Code == 0 && method is RpcMethod.AddCoin or RpcMethod.TradeSettlement
+                    or RpcMethod.GrantReward or RpcMethod.EquipStrengthen)
+                {
+                    var pd = await _assets.GetAsync(RpcCodec.PidOf(env.OpId));
+                    if (pd != null) RankWriter.Publish(pd.PlayerId, pd.Name, pd.Level, pd.Coin);
+                }
+                return result;
             });
-        });
-
-        _rpc.Register(RpcMethod.Unequip, async env =>
-        {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
-            long pid = RpcCodec.PidOf(env.OpId);
-            var req = RpcCodec.Deserialize<ReqUnequip>(env.Payload);
-            int code = _assets.Unequip(pid, req.Slot, RpcCodec.TraceOf(env.OpId));
-            return Ok(new ResUnequip { Code = code, Slot = req.Slot });
-        });
-
-        _rpc.Register(RpcMethod.DestroyItem, async env =>
-        {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
-            long pid = RpcCodec.PidOf(env.OpId);
-            var req = RpcCodec.Deserialize<ReqDestroyItem>(env.Payload);
-            int code = _assets.Destroy(pid, req.InstanceId, req.Num, RpcCodec.TraceOf(env.OpId));
-            return Ok(new ResDestroyItem { Code = code, InstanceId = req.InstanceId });
-        });
+        }
 
         _rpc.Register(RpcMethod.SavePosition, async env =>
         {
@@ -236,35 +211,6 @@ internal static class Program
             var req = RpcCodec.Deserialize<RpcSavePosReq>(env.Payload);
             _base.SavePosition(pid, req.MapId, req.X, req.Z);
             return Ok(new RpcAck());
-        });
-
-        _rpc.Register(RpcMethod.AddItem, async env =>
-        {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
-            long pid = RpcCodec.PidOf(env.OpId);
-            var req = RpcCodec.Deserialize<RpcAddItemReq>(env.Payload);
-            string trace = RpcCodec.TraceOf(env.OpId);
-
-            int code = _assets.AddItem(pid, req.Tid, req.Num,
-                string.IsNullOrEmpty(req.Reason) ? "rpc_add" : req.Reason, trace);
-
-            return Ok(new RpcAck { Code = code });
-        });
-
-        _rpc.Register(RpcMethod.AddCoin, async env =>
-        {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
-            long pid = RpcCodec.PidOf(env.OpId);
-            var req = RpcCodec.Deserialize<RpcAddCoinReq>(env.Payload);
-            int code = _assets.AddCoin(pid, req.Delta,
-                string.IsNullOrEmpty(req.Reason) ? "rpc_coin" : req.Reason, RpcCodec.TraceOf(env.OpId));
-
-            var pd = _assets.Get(pid);
-            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
-
-            return Ok(new RpcAck { Code = code });
         });
 
         _rpc.Register(RpcMethod.GainExp, async env =>
@@ -279,17 +225,6 @@ internal static class Program
             if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
 
             return Ok(new RpcAck());
-        });
-
-        _rpc.Register(RpcMethod.EscrowItem, async env =>
-        {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
-            long pid = RpcCodec.PidOf(env.OpId);
-            var req = RpcCodec.Deserialize<RpcEscrowReq>(env.Payload);
-
-            int code = _assets.Escrow(pid, req.InstanceId, out int tid, out int num);
-            return Ok(new RpcEscrowResp { Code = code, Tid = tid, Num = num });
         });
 
         _rpc.Register(RpcMethod.Offline, async env =>
@@ -345,37 +280,6 @@ internal static class Program
             return Ok(new RpcProfilesResp { Items = items });
         });
 
-        _rpc.Register(RpcMethod.TradeSettlement, async env =>
-        {
-            long pid = RpcCodec.PidOf(env.OpId);
-            await EnsurePlayerAsync(pid);
-            var req = RpcCodec.Deserialize<RpcTradeSettlement>(env.Payload);
-            int code = _assets.Settle(pid, req, RpcCodec.TraceOf(env.OpId));
-            if (code == ErrorCode.Ok && req.Coin != 0)
-            {
-                var pd = _assets.Get(pid);
-                if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
-            }
-            return Ok(new RpcAck { Code = code, Message = req.Reason });
-        });
-
-        // ---------------- 原子发奖（邮件/活动通用） ----------------
-        _rpc.Register(RpcMethod.GrantReward, env =>
-        {
-            long pid = RpcCodec.PidOf(env.OpId);
-            string trace = RpcCodec.TraceOf(env.OpId);
-            var req = RpcCodec.Deserialize<RpcGrantRewardReq>(env.Payload);
-
-            string reason = string.IsNullOrEmpty(req.Reason) ? "grant" : req.Reason;
-            int code = _assets.ApplyReward(pid, req.Coin, req.Tid, req.Num, reason, trace);
-            if (code == ErrorCode.Ok && req.Coin != 0)
-            {
-                var pd = _assets.Get(pid);
-                if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
-            }
-            return Ok(new RpcAck { Code = code });
-        });
-
         // ---------------- P2：战力快照（Battle 用） ----------------
         _rpc.Register(RpcMethod.PlayerStats, async env =>
         {
@@ -402,28 +306,6 @@ internal static class Program
             });
         });
         // ---------------- P0：装备强化 ----------------
-        _rpc.Register(RpcMethod.EquipStrengthen, async env =>
-        {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
-            long pid = RpcCodec.PidOf(env.OpId);
-            var req = RpcCodec.Deserialize<ReqEquipStrengthen>(env.Payload);
-
-            int code = _assets.Strengthen(pid, req.InstanceId, out int level, out long cost);
-            var pd = _assets.Get(pid);
-
-            return Ok(new ResEquipStrengthen
-            {
-                Code = code,
-                InstanceId = req.InstanceId,
-                Strengthen = level,
-                Cost = cost,
-                Coin = pd?.Coin ?? 0,
-                Message = code == ErrorCode.Ok ? "" : "强化失败",
-            });
-        });
-
-
     }
 
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };

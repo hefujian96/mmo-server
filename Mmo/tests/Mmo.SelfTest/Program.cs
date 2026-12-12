@@ -50,6 +50,8 @@ internal static partial class Program
         TestStatePacketWriter();
         TestLongObjectMap();
         TestOrderedLanes();
+        TestRpcLimits().GetAwaiter().GetResult();
+        TestPickupConfirmation();
         TestChatHistoryRing();
         TestChatDedupe();
         TestChatRateBucket();

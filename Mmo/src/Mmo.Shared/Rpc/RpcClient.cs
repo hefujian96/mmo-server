@@ -48,7 +48,7 @@ public static class RpcDiag
 /// 语义（对应设计 §2.1）：
 /// ① 超时 3 秒
 /// ② 只对**幂等**操作重试，最多 1 次
-/// ③ 写操作必须带 OpId（接收方去重）
+/// ③ 资产写入使用 CommandId 回放，传输失败后由业务方决定是否重试
 /// ④ 断连时在途请求立即失败
 /// ⑤ 单连接在途上限 4096（背压）
 /// </para>
@@ -76,13 +76,21 @@ public sealed class RpcClient : IDisposable
     private readonly MessageRegistry _registry = MessageRegistry.CreateDefault();
     private readonly ProtobufNetCodec _codec;
 
-    private readonly ConcurrentDictionary<long, TaskCompletionSource<RpcEnvelope>> _pending = new();
-    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    // 每次重连独享一份等待表和发送锁，迟到的接收循环只清理自己的连接。
+    private sealed class Connection
+    {
+        public readonly Socket Socket = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        public readonly SemaphoreSlim SendLock = new(1, 1);
+        public readonly ConcurrentDictionary<long, TaskCompletionSource<RpcEnvelope>> Pending = new();
+    }
 
-    private Socket _socket;
+    private readonly object _connectGate = new();
+    private Task<Connection> _connecting;
+    private Connection _connection;
+    private bool _disposed;
     private long _reqId;
     private int _inFlight;
-    private volatile bool _running;
+    public int InFlight => Volatile.Read(ref _inFlight);
 
     private readonly string _hostOverride;
     private readonly int _portOverride;
@@ -119,170 +127,90 @@ public sealed class RpcClient : IDisposable
     //  调用
     // ================================================================
 
-    public async Task<RpcEnvelope> CallAsync(RpcMethod method, IMessage req,
-                                             int timeoutMs = DefaultTimeoutMs,
-                                             bool idempotent = false,
-                                             string opId = null,
-                                             string traceId = null,
-                                             long sceneKey = 0, long sessionEpoch = 0)
+    public Task<RpcEnvelope> CallAsync(RpcMethod method, IMessage req, int timeoutMs = DefaultTimeoutMs,
+        bool idempotent = false, string opId = null, string traceId = null, long sceneKey = 0,
+        long sessionEpoch = 0, string commandId = null)
+        => InvokeAsync(method, req, timeoutMs, idempotent, opId, traceId, sceneKey, sessionEpoch, commandId, false);
+
+    public async Task<bool> PostAsync(RpcMethod method, IMessage req, int timeoutMs = DefaultTimeoutMs,
+        string opId = null, string traceId = null, long sceneKey = 0, long sessionEpoch = 0, string commandId = null)
+        => (await InvokeAsync(method, req, timeoutMs, false, opId, traceId, sceneKey, sessionEpoch,
+            commandId, true).ConfigureAwait(false)).Code == 0;
+
+    private async Task<RpcEnvelope> InvokeAsync(RpcMethod method, IMessage req, int timeoutMs, bool idempotent,
+        string opId, string traceId, long sceneKey, long sessionEpoch, string commandId, bool oneWay)
     {
+        if (timeoutMs <= 0) return TimeoutResponse();
         if (Interlocked.Increment(ref _inFlight) > MaxInFlight)
         {
             Interlocked.Decrement(ref _inFlight);
             return new RpcEnvelope { Code = 503, Error = "in-flight limit" };
         }
-
         try
         {
-            var resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId, idempotent, sceneKey, sessionEpoch).ConfigureAwait(false);
-
-            // 超时/断连 且 幂等 → 重试一次
-            if (idempotent && resp != null && resp.Code == 504)
-            {
-                RpcLog.Warn($"[rpc] {_service}/{method} 超时，幂等重试一次");
-                resp = await CallOnceAsync(method, req, timeoutMs, opId, traceId, idempotent, sceneKey, sessionEpoch).ConfigureAwait(false);
-            }
-
-            return resp ?? new RpcEnvelope { Code = 500, Error = "no response" };
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _inFlight);
-        }
-    }
-
-    /// <summary>
-    /// **单向发送**：只保证"写进 socket"，不等响应。
-    /// <para>
-    /// 用于移动/施法/攻击/拾取/设目标/心跳/背压这类"只关心到达顺序"的高频指令：
-    /// 服务端不回包，省掉每个请求一次序列化 + 一次 syscall。
-    /// </para>
-    /// <para>
-    /// 顺序保证：<see cref="SendAsync"/> 内部持发送锁写完整个帧才返回，
-    /// 调用方按队列顺序逐条 await，TCP 字节序 = 到达顺序。
-    /// </para>
-    /// </summary>
-    public async Task<bool> PostAsync(RpcMethod method, IMessage req, int timeoutMs = DefaultTimeoutMs,
-                                      string opId = null, string traceId = null, long sceneKey = 0, long sessionEpoch = 0)
-    {
-        try
-        {
-            if (!await EnsureConnectedAsync(timeoutMs).ConfigureAwait(false))
-                return false;
-
+            long deadline = Environment.TickCount64 + timeoutMs;
+            using var budget = new CancellationTokenSource(timeoutMs);
             var payload = Serialize(req, out _);
             if (payload == null)
             {
                 Interlocked.Increment(ref RpcDiag.PayloadOverflows);
-                RpcLog.Error($"[rpc] {_service}/{method} 单向请求体超过单帧上限，拒绝发送", null);
-                return false;
+                return new RpcEnvelope { Code = 413, Error = "payload too large" };
             }
-
             var env = new RpcEnvelope
             {
-                RequestId = 0,                 // 单向：不注册 pending，也不会有响应
-                Service = _service,
-                Method = (int)method,
-                Payload = payload,
-                OpId = opId ?? "",
-                TraceId = traceId ?? "",
-                SceneKey = sceneKey,
-                SessionEpoch = sessionEpoch,
-                OneWay = true,
+                Method = (int)method, Service = _service, Payload = payload, OneWay = oneWay,
+                SceneKey = sceneKey, SessionEpoch = sessionEpoch, OpId = opId ?? "",
+                TraceId = traceId ?? "", Idempotent = idempotent,
+                CommandId = commandId ?? (AssetMethods.IsMutation(method) ? Guid.NewGuid().ToString("N") : "")
             };
-
-            await SendAsync(env).ConfigureAwait(false);
-            Interlocked.Increment(ref RpcDiag.OneWaySent);
-            return true;
+            var result = await CallOnceAsync(env, deadline, budget.Token).ConfigureAwait(false);
+            if (result.Code == 502 && idempotent && !string.IsNullOrEmpty(opId) &&
+                !AssetMethods.IsMutation(method) && Environment.TickCount64 < deadline)
+                result = await CallOnceAsync(env, deadline, budget.Token).ConfigureAwait(false);
+            return result;
         }
-        catch (Exception ex)
-        {
-            RpcLog.Warn($"[rpc] {_service}/{method} 单向发送失败：{ex.Message}");
-            return false;
-        }
+        catch (OperationCanceledException) { return TimeoutResponse(); }
+        catch (Exception ex) { return new RpcEnvelope { Code = 502, Error = ex.Message }; }
+        finally { Interlocked.Decrement(ref _inFlight); }
     }
 
-    private async Task<RpcEnvelope> CallOnceAsync(RpcMethod method, IMessage req, int timeoutMs, string opId, string traceId, bool idempotent, long sceneKey = 0, long sessionEpoch = 0)
+    private static RpcEnvelope TimeoutResponse() => new() { Code = 504, Error = "RPC deadline exceeded" };
+
+    private async Task<RpcEnvelope> CallOnceAsync(RpcEnvelope env, long deadline, CancellationToken ct)
     {
         long tA = System.Diagnostics.Stopwatch.GetTimestamp();
-
-        if (!await EnsureConnectedAsync(timeoutMs).ConfigureAwait(false))
-            return new RpcEnvelope { Code = 502, Error = "connect failed" };
-
+        var conn = await ConnectAsync(ct).ConfigureAwait(false);
         long tB = System.Diagnostics.Stopwatch.GetTimestamp();
-        long id = Interlocked.Increment(ref _reqId);
-
-        var tcs = new TaskCompletionSource<RpcEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[id] = tcs;
-
-        // 先序列化：超限必须显式失败，不能把空 payload 发出去让对端当成"空请求"
-        var payload = Serialize(req, out _);
-        if (payload == null)
-        {
-            _pending.TryRemove(id, out _);
-            Interlocked.Increment(ref RpcDiag.PayloadOverflows);
-            RpcLog.Error($"[rpc] {_service}/{method} 请求体超过单帧上限（>{MaxPayloadBytes}B 或序列化失败），拒绝发送", null);
-            return new RpcEnvelope { Code = 413, Error = $"payload too large (>{MaxPayloadBytes}B)" };
-        }
-
-        var env = new RpcEnvelope
-        {
-            RequestId = id,
-            Service = _service,
-            Method = (int)method,
-            Payload = payload,
-            OpId = opId ?? "",
-            TraceId = traceId ?? "",
-            SceneKey = sceneKey,
-            SessionEpoch = sessionEpoch,
-            Idempotent = idempotent,
-        };
-
-        long tC = System.Diagnostics.Stopwatch.GetTimestamp();
-
+        env.RequestId = env.OneWay ? 0 : Interlocked.Increment(ref _reqId);
+        var waiter = env.OneWay ? null : new TaskCompletionSource<RpcEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (waiter != null) conn.Pending[env.RequestId] = waiter;
         try
         {
-            await SendAsync(env).ConfigureAwait(false);
+            long tC = System.Diagnostics.Stopwatch.GetTimestamp();
+            await SendAsync(conn, env, deadline, ct).ConfigureAwait(false);
+            if (waiter == null) return new RpcEnvelope();
+            long tD = System.Diagnostics.Stopwatch.GetTimestamp();
+            var result = await waiter.Task.WaitAsync(ct).ConfigureAwait(false);
+            long tE = System.Diagnostics.Stopwatch.GetTimestamp();
+            // 诊断累计（每次调用一次）
+            if (_diagEnabled)
+            {
+                Interlocked.Increment(ref RpcDiag.Calls);
+                Interlocked.Add(ref RpcDiag.ConnectTicks, tB - tA);
+                Interlocked.Add(ref RpcDiag.BuildTicks, tC - tB);
+                Interlocked.Add(ref RpcDiag.SendTicks, tD - tC);
+                Interlocked.Add(ref RpcDiag.WaitTicks, tE - tD);
+                Interlocked.Add(ref RpcDiag.PayloadBytes, env.Payload?.Length ?? 0);
+                long waitTicks = tE - tD;
+                if (waitTicks > Interlocked.Read(ref RpcDiag.MaxWaitTicks))
+                    Interlocked.Exchange(ref RpcDiag.MaxWaitTicks, waitTicks);
+            }
+            return result;
         }
-        catch (Exception ex)
+        finally
         {
-            _pending.TryRemove(id, out _);
-            RpcLog.Warn($"[rpc] {_service}/{method} 发送失败：{ex.Message}");
-            return new RpcEnvelope { Code = 502, Error = ex.Message };
+            if (waiter != null) conn.Pending.TryRemove(env.RequestId, out _);
         }
-
-        long tD = System.Diagnostics.Stopwatch.GetTimestamp();
-
-        // 超时
-        using var cts = new CancellationTokenSource(timeoutMs);
-        var timeoutTask = Task.Delay(Timeout.Infinite, cts.Token);
-
-        var done = await Task.WhenAny(tcs.Task, timeoutTask).ConfigureAwait(false);
-        long tE = System.Diagnostics.Stopwatch.GetTimestamp();
-
-        // 诊断累计（每次调用一次）
-        if (_diagEnabled)
-        {
-            Interlocked.Increment(ref RpcDiag.Calls);
-            Interlocked.Add(ref RpcDiag.ConnectTicks, tB - tA);
-            Interlocked.Add(ref RpcDiag.BuildTicks, tC - tB);
-            Interlocked.Add(ref RpcDiag.SendTicks, tD - tC);
-            Interlocked.Add(ref RpcDiag.WaitTicks, tE - tD);
-            Interlocked.Add(ref RpcDiag.PayloadBytes, env.Payload?.Length ?? 0);
-            long waitTicks = tE - tD;
-            if (waitTicks > Interlocked.Read(ref RpcDiag.MaxWaitTicks))
-                Interlocked.Exchange(ref RpcDiag.MaxWaitTicks, waitTicks);
-        }
-
-        if (done == tcs.Task)
-        {
-            cts.Cancel();
-            _pending.TryRemove(id, out _);
-            return await tcs.Task.ConfigureAwait(false);
-        }
-
-        _pending.TryRemove(id, out _);
-        return new RpcEnvelope { Code = 504, Error = "timeout" };
     }
 
     /// <summary>
@@ -318,55 +246,56 @@ public sealed class RpcClient : IDisposable
     //  连接
     // ================================================================
 
-    private async Task<bool> EnsureConnectedAsync(int timeoutMs)
+    private Task<Connection> ConnectAsync(CancellationToken ct)
     {
-        if (_socket != null && _running) return true;
-
-        string host = _hostOverride;
-        int port = _portOverride;
-
-        // 按地址直连的客户端（ForEndpoint）跳过服务发现；
-        // 按服务名的客户端先查 Redis（动态、带负载），失败再退回静态 services.json
-        if (host == null)
+        lock (_connectGate)
         {
-            if (!RedisServiceRegistry.TryResolve(_service, out host, out port)
-                && !ServiceRegistry.TryResolve(_service, out host, out port))
-            {
-                RpcLog.Warn($"[rpc] 服务 {_service} 未注册");
-                return false;
-            }
-        }
-
-        try
-        {
-            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-            socket.NoDelay = true;
-
-            using var cts = new CancellationTokenSource(timeoutMs);
-            await socket.ConnectAsync(host, port, cts.Token).ConfigureAwait(false);
-
-            _socket = socket;
-            _running = true;
-
-            _ = Task.Run(ReceiveLoopAsync);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            RpcLog.Warn($"[rpc] 连接 {_service} @{host}:{port} 失败：{ex.Message}");
-            return false;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_connection != null) return Task.FromResult(_connection);
+            // 调用方超时只取消自己的等待，不能终止其他请求共用的建连。
+            if (_connecting == null || _connecting.IsCompleted)
+                _connecting = Task.Run(OpenAsync);
+            return _connecting.WaitAsync(ct);
         }
     }
 
-    private async Task ReceiveLoopAsync()
+    private async Task<Connection> OpenAsync()
     {
-        var socket = _socket;
+        string host = _hostOverride;
+        int port = _portOverride;
+        if (host == null && !RedisServiceRegistry.TryResolve(_service, out host, out port)
+            && !ServiceRegistry.TryResolve(_service, out host, out port))
+            throw new IOException($"Service {_service} is not registered");
+
+        var conn = new Connection();
+        try
+        {
+            using var cts = new CancellationTokenSource(SendTimeoutMs);
+            await conn.Socket.ConnectAsync(host, port, cts.Token).ConfigureAwait(false);
+            lock (_connectGate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _connection = conn;
+            }
+            _ = ReceiveLoopAsync(conn);
+            return conn;
+        }
+        catch
+        {
+            conn.Socket.Dispose();
+            throw;
+        }
+    }
+
+    private async Task ReceiveLoopAsync(Connection conn)
+    {
+        var socket = conn.Socket;
         var buf = new byte[64 * 1024];
         int len = 0;
 
         try
         {
-            while (_running && socket.Connected)
+            while (socket.Connected)
             {
                 int n = await socket.ReceiveAsync(buf.AsMemory(len), SocketFlags.None).ConfigureAwait(false);
                 if (n <= 0) break;
@@ -376,7 +305,7 @@ public sealed class RpcClient : IDisposable
                 while (len - offset >= FrameHeader.Size)
                 {
                     var span = buf.AsSpan(offset, len - offset);
-                    if (!FrameHeader.TryRead(span, out var header)) { _running = false; return; }
+                    if (!FrameHeader.TryRead(span, out var header)) return;
 
                     int total = (int)header.Length;
                     if (span.Length < total) break;
@@ -384,7 +313,7 @@ public sealed class RpcClient : IDisposable
                     var resp = _codec.Decode(in header, span.Slice(FrameHeader.Size, total - FrameHeader.Size)) as RpcEnvelope;
                     offset += total;
 
-                    if (resp != null && _pending.TryRemove(resp.RequestId, out var tcs))
+                    if (resp != null && conn.Pending.TryRemove(resp.RequestId, out var tcs))
                         tcs.TrySetResult(resp);
                 }
 
@@ -400,66 +329,66 @@ public sealed class RpcClient : IDisposable
         {
             RpcLog.Debug($"[rpc] {_service} 接收循环结束：{ex.Message}");
         }
-        finally
-        {
-            _running = false;
-
-            // 在途请求立即失败（不能永远挂着）
-            foreach (var kv in _pending)
-            {
-                kv.Value.TrySetResult(new RpcEnvelope { Code = 502, Error = "disconnected", RequestId = kv.Key });
-                _pending.TryRemove(kv.Key, out _);
-            }
-        }
+        finally { Disconnect(conn); }
     }
 
-    private async Task SendAsync(RpcEnvelope env)
+    private void Disconnect(Connection conn)
     {
-        var scratch = ArrayPool<byte>.Shared.Rent(256 * 1024);
+        lock (_connectGate)
+        {
+            if (ReferenceEquals(_connection, conn)) _connection = null;
+        }
+        conn.Socket.Dispose();
+        foreach (var kv in conn.Pending)
+            if (conn.Pending.TryRemove(kv.Key, out var waiter))
+                waiter.TrySetResult(new RpcEnvelope { Code = 502, Error = "disconnected", RequestId = kv.Key });
+    }
+
+    private async Task SendAsync(Connection conn, RpcEnvelope env, long deadline, CancellationToken ct)
+    {
+        await conn.SendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, env, scratch);
-            if (n <= 0) throw new InvalidOperationException("encode failed");
-
-            // 直接从池化缓冲发送，不再 new byte[n] 拷一份（每批 ~26KB，800 批/秒）
-            if (!await _sendLock.WaitAsync(SendTimeoutMs).ConfigureAwait(false))
-                throw new TimeoutException("send lock timeout");
-
+            long remaining = deadline - Environment.TickCount64;
+            if (remaining <= 0) throw new OperationCanceledException(ct);
+            env.QueueBudgetMs = (int)remaining;
+            var scratch = ArrayPool<byte>.Shared.Rent(64 * 1024);
             try
             {
-                var socket = _socket ?? throw new InvalidOperationException("not connected");
-
-                using var cts = new CancellationTokenSource(SendTimeoutMs);
-                int offset = 0;
-                while (offset < n)
+                int n = _codec.Encode(Msg.RpcEnvelopeId, 0, Channel.Reliable, env, scratch);
+                if (n <= 0) throw new InvalidOperationException("encode failed");
+                ct.ThrowIfCancellationRequested();
+                try
                 {
-                    int sent = await socket.SendAsync(scratch.AsMemory(offset, n - offset), SocketFlags.None, cts.Token)
-                                             .ConfigureAwait(false);
-                    if (sent <= 0) throw new IOException("send returned 0");
-                    offset += sent;
+                    int offset = 0;
+                    while (offset < n)
+                    {
+                        int sent = await conn.Socket.SendAsync(scratch.AsMemory(offset, n - offset), SocketFlags.None, ct)
+                            .ConfigureAwait(false);
+                        if (sent <= 0) throw new IOException("send returned 0");
+                        offset += sent;
+                    }
+                }
+                catch
+                {
+                    // 半帧写入后无法继续复用字节流。
+                    Disconnect(conn);
+                    throw;
                 }
             }
-            catch
-            {
-                // 发送卡住/失败后连接可能已经半帧，直接断开让下次调用重连
-                _running = false;
-                try { _socket?.Close(); } catch { }
-                throw;
-            }
-            finally
-            {
-                _sendLock.Release();
-            }
+            finally { ArrayPool<byte>.Shared.Return(scratch); }
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(scratch);
-        }
+        finally { conn.SendLock.Release(); }
     }
 
     public void Dispose()
     {
-        _running = false;
-        try { _socket?.Close(); } catch { }
+        Connection conn;
+        lock (_connectGate)
+        {
+            _disposed = true;
+            conn = _connection;
+        }
+        if (conn != null) Disconnect(conn);
     }
 }

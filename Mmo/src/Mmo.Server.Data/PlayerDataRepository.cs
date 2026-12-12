@@ -24,6 +24,9 @@ public sealed class PlayerDataRepository
         _items = items;
     }
 
+    public System.Threading.Tasks.Task<Mmo.Shared.Rpc.AssetReceipt> FindCommandAsync(long pid, string id)
+        => MySqlDataWriter.FindCommandAsync(_cs, pid, id);
+
     private MySqlConnection Open() => new MySqlConnection(_cs);
 
     /// <summary>读一个玩家的完整数据（含背包与装备）。</summary>
@@ -37,7 +40,7 @@ public sealed class PlayerDataRepository
         using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
-SELECT id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ
+SELECT id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ, assetVersion
 FROM player WHERE id=@id LIMIT 1";
             cmd.Parameters.AddWithValue("@id", playerId);
 
@@ -60,6 +63,7 @@ FROM player WHERE id=@id LIMIT 1";
                 MapId = r.GetInt32(11),
                 X = r.GetFloat(12),
                 Z = r.GetFloat(13),
+                AssetVersion = r.GetInt64(14),
             };
         }
 
@@ -144,7 +148,7 @@ FROM player WHERE id=@id LIMIT 1";
         await using (var cmd = conn.CreateCommand())
         {
             cmd.CommandText = @"
-SELECT id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ
+SELECT id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ, assetVersion
 FROM player WHERE id=@id LIMIT 1";
             cmd.Parameters.AddWithValue("@id", playerId);
 
@@ -167,6 +171,7 @@ FROM player WHERE id=@id LIMIT 1";
                 MapId = r.GetInt32(11),
                 X = r.GetFloat(12),
                 Z = r.GetFloat(13),
+                AssetVersion = r.GetInt64(14),
             };
         }
 

@@ -32,8 +32,9 @@ public sealed class OrderedLanes
 {
     private sealed class Lane
     {
-        public readonly Queue<Func<Task>> Queue = new(8);
+        public readonly Queue<(Func<Task> Run, int Bytes)> Queue = new(8);
         public bool Running;
+        public int Outstanding;
     }
 
     private readonly ConcurrentDictionary<long, Lane> _lanes = new();
@@ -47,25 +48,37 @@ public sealed class OrderedLanes
     private readonly int _maxBatch;
     private readonly int _maxLanes;
 
+    private readonly int _perLane, _total, _reserve;
+    private readonly long _byteLimit;
+    private long _rejected, _bytes;
+    private int _outstanding;
+    public int Outstanding => Volatile.Read(ref _outstanding);
+    public long Rejected => Interlocked.Read(ref _rejected);
+
     private long _posted;
     private long _executed;
     private long _faulted;
     private long _maxQueue;
     private long _maxItemTicks;
 
-    public OrderedLanes(int maxBatch = 64, int maxLanes = 100_000)
+    public OrderedLanes(int maxBatch = 64, int maxLanes = 100_000, int perLane = 4096,
+        int total = 16384, int controlReserve = 128, long byteLimit = 64L * 1024 * 1024)
     {
+        _perLane = Math.Max(1, perLane);
+        _total = Math.Max(1, total);
+        _reserve = Math.Max(0, controlReserve);
+        _byteLimit = Math.Max(1, byteLimit);
         _maxBatch = Math.Max(1, maxBatch);
         _maxLanes = Math.Max(1, maxLanes);
     }
 
     /// <summary>
-    /// 投递一个工作项。只有空委托会返回 false。
+    /// 投递一个工作项。超限时拒绝新工作，控制消息可使用额外容量，仍按 FIFO 执行。
     /// <para>同一 key 的工作项严格按 Post 顺序执行，前一个 await 完成后才执行下一个。</para>
     /// </summary>
-    public bool Post(long key, Func<Task> job)
+    public bool Post(long key, Func<Task> job, int bytes = 0, bool control = false)
     {
-        if (job == null) return false;
+        if (job == null || bytes < 0) return false;
 
         Lane lane;
         if (key == 0)
@@ -84,7 +97,19 @@ public sealed class OrderedLanes
         int depth;
         lock (lane)
         {
-            lane.Queue.Enqueue(job);
+            int reserve = control ? _reserve : 0;
+            int total = Interlocked.Increment(ref _outstanding);
+            long pending = Interlocked.Add(ref _bytes, bytes);
+            if (lane.Outstanding >= _perLane + reserve || total > _total + reserve ||
+                pending > _byteLimit + reserve * 1024L)
+            {
+                Interlocked.Decrement(ref _outstanding);
+                Interlocked.Add(ref _bytes, -bytes);
+                Interlocked.Increment(ref _rejected);
+                return false;
+            }
+            lane.Outstanding++;
+            lane.Queue.Enqueue((job, bytes));
             depth = lane.Queue.Count;
             start = !lane.Running;
             if (start) lane.Running = true;
@@ -103,7 +128,7 @@ public sealed class OrderedLanes
         {
             for (int i = 0; i < _maxBatch; i++)
             {
-                Func<Task> job;
+                (Func<Task> Run, int Bytes) job;
                 lock (lane)
                 {
                     if (lane.Queue.Count == 0)
@@ -119,7 +144,7 @@ public sealed class OrderedLanes
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
-                    await job().ConfigureAwait(false);
+                    await job.Run().ConfigureAwait(false);
                     Interlocked.Increment(ref _executed);
                 }
                 catch (Exception ex)
@@ -129,6 +154,9 @@ public sealed class OrderedLanes
                 }
                 finally
                 {
+                    lock (lane) lane.Outstanding--;
+                    Interlocked.Decrement(ref _outstanding);
+                    Interlocked.Add(ref _bytes, -job.Bytes);
                     long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
                     if (dt > Interlocked.Read(ref _maxItemTicks)) Interlocked.Exchange(ref _maxItemTicks, dt);
                 }
@@ -145,7 +173,7 @@ public sealed class OrderedLanes
         get
         {
             double f = System.Diagnostics.Stopwatch.Frequency / 1000.0;
-            return $"lanes={_lanes.Count} posted={Interlocked.Read(ref _posted)} " +
+            return $"lanes={_lanes.Count} outstanding={Outstanding} queuedBytes={Interlocked.Read(ref _bytes)} rejected={Rejected} posted={Interlocked.Read(ref _posted)} " +
                    $"exec={Interlocked.Read(ref _executed)} err={Interlocked.Read(ref _faulted)} " +
                    $"maxQ={Interlocked.Read(ref _maxQueue)} " +
                    $"maxItemMs={(f <= 0 ? 0 : Interlocked.Read(ref _maxItemTicks) / f):F1}";

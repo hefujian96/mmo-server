@@ -92,7 +92,7 @@ internal static class Program
         await TestTeam(a, b);
         await TestShop(a);
         await TestLife(a);
-        await TestSecurity(a, b);
+        await TestSecurity(a, b, tag, httpPort);
         await TestArena(a, b);
         await TestDungeon(a);
         await TestHome(a, b);
@@ -1022,22 +1022,40 @@ internal static class Program
 
     // ---------------------------------------------------------------- 安全：越权校验
 
-    private static async Task TestSecurity(TestClient a, TestClient b)
+    private static async Task TestSecurity(TestClient a, TestClient b, string tag, int httpPort)
     {
         Console.WriteLine("【安全】");
 
-        // A 用自己账号会话去选 B 的角色：Base 必须按 accountId 拒绝（否则任意账号可拉别人角色）
-        var stolen = await a.CallAsync<ResSelectPlayer>(Msg.ReqSelectPlayer,
-            new ReqSelectPlayer { PlayerId = b.PlayerId });
+        // 选角只能用"已鉴权、未选角"的新会话验证（已进场景的会话按新语义会拒绝重复选角）
+        using var x = new TestClient("gtsec" + tag + "x", httpPort);
+        using var y = new TestClient("gtsec" + tag + "y", httpPort);
+
+        if (!await x.ConnectAuthedAsync() || !await y.ConnectAuthedAsync())
+        {
+            Check("安全用例建连", false, "handshake failed");
+            Console.WriteLine();
+            return;
+        }
+
+        // X 用自己的会话去选 Y 的角色：Base 必须按 accountId 拒绝（否则任意账号可拉别人角色）
+        var stolen = await x.CallAsync<ResSelectPlayer>(Msg.ReqSelectPlayer,
+            new ReqSelectPlayer { PlayerId = y.PlayerId });
 
         Check("不能选别人的角色", stolen != null && stolen.Code == ErrorCode.NoPermission,
               $"code={stolen?.Code}");
 
         // 自己的角色仍然能选（回归：归属校验不能误伤）
-        var own = await a.CallAsync<ResSelectPlayer>(Msg.ReqSelectPlayer,
-            new ReqSelectPlayer { PlayerId = a.PlayerId });
+        var own = await x.CallAsync<ResSelectPlayer>(Msg.ReqSelectPlayer,
+            new ReqSelectPlayer { PlayerId = x.PlayerId });
 
         Check("自己的角色可以正常选", own != null && own.Code == ErrorCode.Ok, $"code={own?.Code}");
+
+        // 已进场景的会话不能重复选角（防止在场景内换绑）
+        var again = await a.CallAsync<ResSelectPlayer>(Msg.ReqSelectPlayer,
+            new ReqSelectPlayer { PlayerId = a.PlayerId });
+
+        Check("已进场景的会话拒绝重复选角", again != null && again.Code == ErrorCode.InvalidState,
+              $"code={again?.Code}");
 
         Console.WriteLine();
     }
@@ -1549,6 +1567,22 @@ internal sealed class TestClient : IDisposable
 
     public async Task<bool> ConnectAsync()
     {
+        if (!await HandshakeAsync()) return false;
+
+        await SendAsync(Msg.ReqSelectPlayer, new ReqSelectPlayer { PlayerId = PlayerId });
+        await Task.Delay(200);
+
+        await SendAsync(Msg.ReqEnterScene, new ReqEnterScene { MapId = 1 });
+        await Task.Delay(500);
+
+        return true;
+    }
+
+    /// <summary>只完成登录 + 鉴权 + 角色列表，不选角（用于越权/重复选角用例）。</summary>
+    public async Task<bool> ConnectAuthedAsync() => await HandshakeAsync();
+
+    private async Task<bool> HandshakeAsync()
+    {
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 
         var loginResp = await http.PostAsync($"http://127.0.0.1:{_httpPort}/login",
@@ -1586,12 +1620,6 @@ internal sealed class TestClient : IDisposable
         if (list?.Players == null || list.Players.Length == 0) return false;
 
         PlayerId = list.Players[0].PlayerId;
-        await SendAsync(Msg.ReqSelectPlayer, new ReqSelectPlayer { PlayerId = PlayerId });
-        await Task.Delay(200);
-
-        await SendAsync(Msg.ReqEnterScene, new ReqEnterScene { MapId = 1 });
-        await Task.Delay(500);
-
         return true;
     }
 

@@ -141,6 +141,9 @@ public sealed class DataService : IDisposable
 
     private const int BatchBytes = RpcClient.MaxPayloadBytes - 4096;
     private readonly IDataWriter _writer;
+
+    public System.Threading.Tasks.Task<AssetReceipt> SubmitAsync(AssetBatchWire batch)
+        => ((IAssetWriter)_writer).SubmitAsync(batch);
     private readonly record struct ChangeKey(DataChangeKind Kind, long Id);
     private sealed record Entry(ChangeKey Key, DataChangeWire Wire, int Bytes);
     private readonly Dictionary<ChangeKey, Entry> _pending = new();

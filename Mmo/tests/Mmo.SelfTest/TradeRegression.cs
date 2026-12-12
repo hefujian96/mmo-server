@@ -25,7 +25,7 @@ internal static partial class Program
         Check("损坏附件禁止当空信领取", invalid);
         CheckEq("固定价成交扣税", 95L, RpcTradeSettlement.SellerIncome(100));
 
-        // 仅显式提供测试连接串时执行。使用独立空库，预先应用 schema、m3、m4、m13。
+        // 仅显式提供测试连接串时执行。使用独立空库，预先应用 schema、m3、m4、m13、m14。
         string cs = Environment.GetEnvironmentVariable("MMO_SELFTEST_MYSQL");
         if (string.IsNullOrWhiteSpace(cs)) return;
         var settings = new MySqlConnectionStringBuilder(cs);
@@ -138,5 +138,76 @@ internal static partial class Program
             repo.Load(buyer).Coin == 192);
         Check("商城同事务保留双流水", assets.ApplyReward(buyer, -3, 5005, 1, "shop", "shop") == ErrorCode.Ok &&
             Read($"SELECT COUNT(*) FROM item_log WHERE playerId={buyer} AND traceId='shop'") == 2);
+        TestAssetCommands(cs, buyer + 101, Read).GetAwaiter().GetResult();
+    }
+
+    private sealed class LostAssetReply : IDataWriter, IAssetWriter
+    {
+        private readonly MySqlDataWriter _writer;
+        public LostAssetReply(MySqlDataWriter writer) => _writer = writer;
+        public int Write(System.Collections.Generic.IReadOnlyList<DataChange> batch) => _writer.Write(batch);
+        public async Task<AssetReceipt> SubmitAsync(AssetBatchWire batch)
+        {
+            var wire = RpcCodec.Deserialize<AssetBatchWire>(RpcCodec.Serialize(batch));
+            await _writer.SubmitAsync(wire);
+            throw new TimeoutException("commit succeeded but reply was lost");
+        }
+    }
+
+    private static async Task TestAssetCommands(string cs, long pid, Func<string, long> read)
+    {
+        using var writer = new MySqlDataWriter(cs);
+        var cfg = new ItemConfig { Items = new[] { new ItemDef { Tid = 5004, MaxStack = 10 } } }.Build();
+        var repo = new PlayerDataRepository(cs, cfg);
+        using var data = new DataService(cs, writer);
+        using var lostData = new DataService(cs, new LostAssetReply(writer));
+        using var first = new AssetService(repo, lostData, cfg);
+        using var second = new AssetService(repo, data, cfg);
+        var p = new PlayerData { PlayerId = pid, AccountId = pid, Name = "a" + pid, Coin = 100 };
+        p.AddItem(5004, 1, cfg, out var stack);
+        writer.Write(new[] { DataChange.ForPlayer(p), DataChange.ForItem(pid, stack) });
+        RpcEnvelope Command(string id, RpcMethod method, Mmo.Shared.Protocol.IMessage req) => new()
+        {
+            Method = (int)method, CommandId = id, OpId = RpcCodec.MakeOpId(pid, 0, "same-trace"),
+            Payload = RpcCodec.Serialize(req)
+        };
+        var pickup = Command("pick", RpcMethod.PickupGrant, new RpcAddItemReq { Tid = 5004, Num = 2 });
+        second.Get(pid);
+        var confirmed = await first.ExecuteAsync(pickup);
+        Check("提交后丢回包按原单查回真实堆叠 ID", confirmed.Code == 0 &&
+            RpcCodec.Deserialize<RpcAck>(confirmed.Payload).InstanceId == stack.Id && repo.Load(pid).Bag.CountOf(5004) == 3);
+        var reward = Command("reward", RpcMethod.GrantReward, new RpcGrantRewardReq { Coin = -30, Tid = 5004, Num = 1 });
+        Check("旧资产版本不能覆盖已入账物品", (await second.ExecuteAsync(reward)).Code != 0 &&
+            repo.Load(pid).Coin == 100 && await repo.FindCommandAsync(pid, "reward") == null);
+        var repeated = await second.ExecuteAsync(pickup);
+        Check("换 Base 实例后重放原始回包", repeated.Code == 0 && repeated.Payload.SequenceEqual(confirmed.Payload)
+            && repo.Load(pid).Bag.CountOf(5004) == 3);
+        var conflict = Command("pick", RpcMethod.PickupGrant, new RpcAddItemReq { Tid = 5004, Num = 3 });
+        Check("同单异参拒绝", (await second.ExecuteAsync(conflict)).Code == 409);
+        var concurrently = await Task.WhenAll(first.ExecuteAsync(reward), second.ExecuteAsync(reward));
+        var after = repo.Load(pid);
+        Check("两个 Base 并发提交同一命令只发一次", concurrently.All(x => x.Code == 0)
+            && after.Coin == 70 && after.Bag.CountOf(5004) == 4 && after.AssetVersion == 2);
+        Check("相同 trace 不同命令分别记录，单笔保留物品和金币两条流水",
+            read($"SELECT COUNT(*) FROM item_log WHERE playerId={pid} AND commandId='reward'") == 2 &&
+            read($"SELECT COUNT(*) FROM item_log WHERE playerId={pid} AND commandId='pick'") == 1);
+        var insufficient = Command("insufficient", RpcMethod.AddCoin, new RpcAddCoinReq { Delta = -80 });
+        var rejected = await second.ExecuteAsync(insufficient);
+        await second.ExecuteAsync(Command("deposit", RpcMethod.AddCoin, new RpcAddCoinReq { Delta = 20 }));
+        var replay = await second.ExecuteAsync(insufficient);
+        Check("余额变化后重试仍返回首次拒绝", rejected.Code == 0 &&
+            RpcCodec.Deserialize<RpcAck>(rejected.Payload).Code == ErrorCode.NotEnoughCoin &&
+            rejected.Payload.SequenceEqual(replay.Payload) && repo.Load(pid).Coin == 90);
+        var lookup = await second.QueryAsync(pickup);
+        Check("按玩家和单号查询已提交结果", lookup.Code == 0 &&
+            RpcCodec.Deserialize<AssetReceipt>(lookup.Payload).Result.SequenceEqual(confirmed.Payload));
+        var unknown = Command("missing", RpcMethod.AssetResult, null);
+        Check("查无记录不当作业务拒绝", (await second.QueryAsync(unknown)).Code == 404);
+        var broken = Command("broken", RpcMethod.TradeSettlement, new RpcTradeSettlement
+            { ClaimId = long.MaxValue, Coin = 7 });
+        long version = repo.Load(pid).AssetVersion;
+        Check("业务单据冲突时命令、版本与资产一起回滚", (await second.ExecuteAsync(broken)).Code != 0
+            && await repo.FindCommandAsync(pid, "broken") == null && repo.Load(pid).AssetVersion == version
+            && repo.Load(pid).Coin == 90);
     }
 }

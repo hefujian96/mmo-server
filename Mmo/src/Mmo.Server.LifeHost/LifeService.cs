@@ -132,7 +132,7 @@ public sealed class LifeService : IDisposable
                            opId: RpcCodec.MakeOpId(pid, 0, trace ?? ""))
                 .ConfigureAwait(false);
 
-            int code = delEnv?.Payload != null ? RpcCodec.Deserialize<ResDestroyItem>(delEnv.Payload).Code : ErrorCode.SystemErr;
+            int code = delEnv?.Code == 0 && delEnv.Payload != null ? RpcCodec.Deserialize<ResDestroyItem>(delEnv.Payload).Code : ErrorCode.SystemErr;
             if (code != ErrorCode.Ok)
                 return Ok(new ResLife { Code = code, Message = "扣券失败" });
         }

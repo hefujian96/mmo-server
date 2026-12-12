@@ -4,7 +4,6 @@ using Mmo.Core.Actor;
 using Mmo.Core.Diagnostics;
 using Mmo.Core.Timing;
 using Mmo.Game.Combat;
-using Mmo.Game.Items;
 using Mmo.Game.Players;
 using Mmo.Game.World;
 using Mmo.Shared.Common;
@@ -437,13 +436,10 @@ public sealed partial class WorldScene
     /// </summary>
     private const int MaxDrops = 2_000;
 
-    /// <summary>掉落物生成顺序，用于达到上限时淘汰最老的。</summary>
-    private readonly Queue<DropEntity> _dropFifo = new();
-
     /// <summary>移除一个掉落物并通知观察者（过期与淘汰共用）。</summary>
     private void RemoveDrop(DropEntity d)
     {
-        if (!_drops.Remove(d.WorldId)) return;   // 已被拾取/已移除
+        if (_pickups.ContainsKey(d.WorldId) || !_drops.Remove(d.WorldId)) return;   // 已被拾取/已移除
 
         FillObservers(d.Node, _obsBefore);
         _grid.Remove(d.Node);
@@ -457,14 +453,15 @@ public sealed partial class WorldScene
     /// <summary>超出上限时淘汰最老的掉落物（跳过已经被拾取的）。</summary>
     private void TrimDrops()
     {
-        while (_drops.Count > MaxDrops && _dropFifo.Count > 0)
-        {
-            var old = _dropFifo.Dequeue();
-            if (old != null) RemoveDrop(old);
-        }
+        // 按递增的 WorldId 淘汰，避免保留所有已移除掉落的历史引用。
+        DropEntity oldest = null;
+        foreach (var drop in _drops.Values)
+            if (!_pickups.ContainsKey(drop.WorldId) && (oldest == null || drop.WorldId < oldest.WorldId))
+                oldest = drop;
+        if (oldest != null) RemoveDrop(oldest);
     }
 
-    private void SpawnDrop(int tid, int num, float x, float z, long ownerPlayerId, long instanceId)
+    private void SpawnDrop(int tid, int num, float x, float z, long ownerPlayerId)
     {
         var node = new AoiNode
         {
@@ -480,7 +477,6 @@ public sealed partial class WorldScene
             Node = node,
             Tid = tid,
             Num = num,
-            InstanceId = instanceId,
             OwnerPlayerId = ownerPlayerId,
             // 25 秒后消失：战斗量级拉起来以后，60 秒会让地图上同时躺着几千个掉落物，
             // 每个掉落物都是 AOI 实体，进出视野都要发消息，纯属自找负载。
@@ -498,7 +494,6 @@ public sealed partial class WorldScene
         foreach (var pid in _obsAfter)
             SendEntityEnter(pid, node.WorldId, view);
 
-        _dropFifo.Enqueue(d);
         if (_drops.Count > MaxDrops) TrimDrops();
     }
 
@@ -669,29 +664,7 @@ public sealed partial class WorldScene
             return;
         }
 
-        // 从场景移除
-        FillObservers(d.Node, _obsBefore);
-        _grid.Remove(d.Node);
-        _nodeIndex.Remove(d.WorldId);
-        _drops.Remove(d.WorldId);
-
-        var leave = new ResEntityLeave { WorldId = d.WorldId };
-        foreach (var pid in _obsBefore)
-            SendEntityLeave(pid, d.WorldId, leave);
-
-        // 生成物品实例并通知 Base
-        if (d.InstanceId <= 0) d.InstanceId = ItemIdGen.Next();
-        OnPlayerGainItem?.Invoke(p.PlayerId, d.Tid, d.Num, d.InstanceId);
-
-        _downlink.Send(p.PlayerId, Msg.ResPickup, new ResPickup
-        {
-            Code = ErrorCode.Ok,
-            Tid = d.Tid,
-            Num = d.Num,
-            InstanceId = d.InstanceId,
-        });
-
-        Log.Info($"[{Name}] pickup player={p.PlayerId} tid={d.Tid} num={d.Num} inst={d.InstanceId}");
+        ReservePickup(playerId, p.SessionEpoch, d);
     }
 
     // ================================================================
@@ -1094,7 +1067,7 @@ public sealed partial class WorldScene
             float off = 1.5f;
             float dx = (_rng.NextFloat() - 0.5f) * off;
             float dz = (_rng.NextFloat() - 0.5f) * off;
-            SpawnDrop(tid, num, x + dx, z + dz, killer.PlayerId, 0);
+            SpawnDrop(tid, num, x + dx, z + dz, killer.PlayerId);
         }
     }
 

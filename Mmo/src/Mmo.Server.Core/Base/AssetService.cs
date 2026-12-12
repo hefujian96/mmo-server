@@ -13,22 +13,8 @@ using Mmo.Shared.Messages;
 
 namespace Mmo.Server.Core.Base;
 
-/// <summary>
-/// 资产服务：背包 / 装备 / 金币。
-/// <para>
-/// **所有资产变更都经过这里**，这样：
-/// ① 每个变更都能记流水（可追溯）
-/// ② 变更只在 Base 内串行（不会物品复制）
-/// ③ 写库统一走 DataService（分级 + 批量）
-/// </para>
-/// <para>
-/// **锁粒度**：
-/// ① 缓存用 ConcurrentDictionary（查表无锁）
-/// ② 固定分片锁，同一玩家始终进入相同分片
-/// ③ 关键写在玩家锁内等待事务确认，其他玩家可并行提交
-/// </para>
-/// </summary>
-public sealed class AssetService : IAssetService, IDisposable
+/// <summary>Base 资产缓存。RPC 由玩家车道串行调度，事务确认后才发布候选数据。</summary>
+public sealed partial class AssetService : IAssetService, IDisposable
 {
     private readonly PlayerDataRepository _repo;
     private readonly DataService _data;
@@ -97,7 +83,6 @@ public sealed class AssetService : IAssetService, IDisposable
     /// 预热加载（异步）：保证玩家数据已在缓存里，**不阻塞 RPC 车道线程**。
     /// <para>
     /// 同步和异步加载共用分片 <see cref="SemaphoreSlim"/>：同一玩家的并发首访只会查一次库，其余等它加载完。
-    /// handler 的推荐写法是 <c>await GetAsync(pid)</c> 之后再走同步的 AddItem/AddCoin（此时必是缓存命中）。
     /// </para>
     /// </summary>
     public async Task<PlayerData> GetAsync(long playerId)
@@ -143,193 +128,59 @@ public sealed class AssetService : IAssetService, IDisposable
     //  物品
     // ================================================================
 
+    // 进程内同步接口复用相同的规则。跨进程资产命令统一走 ExecuteAsync。
+    private int Run(long pid, Func<AssetDraft, int> apply)
+    {
+        lock (LockOf(pid))
+        {
+            var p = Get(pid);
+            if (p == null) return ErrorCode.PlayerNotFound;
+            var draft = new AssetDraft(p, _items);
+            int code = apply(draft);
+            return code == ErrorCode.Ok && draft.Changes.Length > 0 ? Commit(p, draft.Changes) : code;
+        }
+    }
+
     public int AddItem(long playerId, int tid, int num, string reason, string traceId)
-        => tid <= 0 || num <= 0 ? ErrorCode.InvalidParam : ApplyReward(playerId, 0, tid, num, reason, traceId);
+        => Run(playerId, d => d.AddItem(playerId, tid, num, reason, traceId));
 
     public int AddCoin(long playerId, long delta, string reason, string traceId)
-        => ApplyReward(playerId, delta, 0, 0, reason, traceId);
+        => Run(playerId, d => d.AddCoin(playerId, delta, reason, traceId));
 
-    /// <summary>金币、实际变动的物品栈和流水通过一次 DataWriteBatch 同时落库。</summary>
     public int Settle(long playerId, RpcTradeSettlement op, string traceId)
-    {
-        if (op == null || !op.ValidFor(playerId)) return ErrorCode.InvalidParam;
-        return ApplyReward(playerId, op.Coin, op.Tid, op.Num, op.Reason, traceId, op);
-    }
+        => Run(playerId, d => d.Settle(playerId, op, traceId));
 
     public int ApplyReward(long playerId, long coin, int tid, int num, string reason, string traceId)
-        => ApplyReward(playerId, coin, tid, num, reason, traceId, null);
-
-    private int ApplyReward(long playerId, long coin, int tid, int num, string reason, string traceId,
-                            RpcTradeSettlement settlement)
-    {
-        if (tid < 0 || num < 0 || (tid == 0) != (num == 0)) return ErrorCode.InvalidParam;
-        lock (LockOf(playerId))
-        {
-            var p = Get(playerId);
-            if (p == null) return ErrorCode.PlayerNotFound;
-            if (coin < -p.Coin || coin > long.MaxValue - p.Coin) return ErrorCode.NotEnoughCoin;
-
-            var changes = new List<DataChange>(5);
-            if (settlement != null)
-                changes.Add(new DataChange { Kind = DataChangeKind.TradeSettlement, Key = playerId, Settlement = settlement });
-            if (tid > 0)
-            {
-                var changed = new List<ItemInstance>();
-                if (!p.AddItem(tid, num, _items, out var added, changed)) return ErrorCode.BagFull;
-                foreach (var item in changed) changes.Add(DataChange.ForItem(playerId, item));
-                changes.Add(DataChange.ForLog(
-                    AssetLogEntry.Item(traceId, playerId, AssetOp.Gain, added.Id, tid, num, reason)));
-            }
-            if (coin != 0)
-            {
-                p.AddCoin(coin);
-                changes.Add(DataChange.ForPlayer(p, p.Coin - coin));
-                changes.Add(DataChange.ForLog(AssetLogEntry.Coin(traceId, playerId, coin, reason)));
-            }
-            return changes.Count == 0 ? ErrorCode.Ok : Commit(p, changes.ToArray());
-        }
-    }
+        => Run(playerId, d => d.ApplyReward(playerId, coin, tid, num, reason, traceId));
 
     public int Destroy(long playerId, long instanceId, int num, string traceId)
-    {
-        lock (LockOf(playerId))
-        {
-            var p = Get(playerId);
-            if (p == null) return ErrorCode.PlayerNotFound;
-            var item = p.Bag.Get(instanceId);
-            if (item == null) return ErrorCode.ItemNotFound;
+        => Run(playerId, d => d.Destroy(playerId, instanceId, num, traceId));
 
-            int take = num <= 0 ? item.Num : Math.Min(num, item.Num);
-            int tid = item.Tid;
-
-            if (!p.ConsumeItem(instanceId, take)) return ErrorCode.NotEnoughItem;
-
-            var remaining = p.Bag.Get(instanceId);
-            return Commit(p,
-                remaining == null ? DataChange.ForItemDelete(instanceId) : DataChange.ForItem(playerId, remaining),
-                DataChange.ForLog(AssetLogEntry.Item(traceId, playerId, AssetOp.Destroy, instanceId, tid, -take, "destroy")));
-        }
-    }
-
-    /// <summary>
-    /// 托管：把物品从背包原子扣走，返回它的 tid/num。
-    /// <para>拍卖上架用它——**扣物品这件事只在 Base 里做**，Trade 不碰资产。</para>
-    /// </summary>
     public int Escrow(long playerId, long instanceId, out int tid, out int num)
     {
-        tid = 0;
-        num = 0;
-
-        lock (LockOf(playerId))
-        {
-            var p = Get(playerId);
-            if (p == null) return ErrorCode.PlayerNotFound;
-            var item = p.Bag.Get(instanceId);
-            if (item == null) return ErrorCode.ItemNotFound;
-
-            tid = item.Tid;
-            num = item.Num;
-            return Destroy(playerId, instanceId, num, Trace.Next());
-        }
+        int t = 0, n = 0;
+        int code = Run(playerId, d => d.Escrow(playerId, instanceId, out t, out n));
+        tid = t;
+        num = n;
+        return code;
     }
-
-    // ================================================================
-    //  装备
-    // ================================================================
 
     public int Equip(long playerId, long instanceId, string traceId)
-    {
-        lock (LockOf(playerId))
-        {
-            var p = Get(playerId);
-            if (p == null) return ErrorCode.PlayerNotFound;
-            var before = p.Bag.Get(instanceId);
-            if (before == null) return ErrorCode.ItemNotFound;
-            int tid = before.Tid;
-
-            if (!p.TryEquip(instanceId, _items, out int err)) return err;
-
-            p.ApplyEquipStats(_items);
-            return Commit(p, DataChange.ForEquip(playerId, p.Equip), DataChange.ForPlayer(p, p.Coin),
-                DataChange.ForItem(playerId, before),
-                DataChange.ForLog(AssetLogEntry.Item(traceId, playerId, AssetOp.Equip, instanceId, tid, 0, "equip")));
-        }
-    }
+        => Run(playerId, d => d.Equip(playerId, instanceId, traceId));
 
     public int Unequip(long playerId, byte slot, string traceId)
-    {
-        lock (LockOf(playerId))
-        {
-            var p = Get(playerId);
-            if (p == null) return ErrorCode.PlayerNotFound;
-            if (!p.Equip.TryGetValue((EquipSlot)slot, out var item)) return ErrorCode.ItemNotFound;
-            int tid = item.Tid;
+        => Run(playerId, d => d.Unequip(playerId, slot, traceId));
 
-            if (!p.TryUnequip((EquipSlot)slot, out int err)) return err;
+    public const int MaxStrengthen = AssetDraft.MaxStrengthen;
 
-            p.ApplyEquipStats(_items);
-            return Commit(p, DataChange.ForEquip(playerId, p.Equip), DataChange.ForPlayer(p, p.Coin),
-                DataChange.ForItem(playerId, item),
-                DataChange.ForLog(AssetLogEntry.Item(traceId, playerId, AssetOp.Unequip, item.Id, tid, 0, "unequip")));
-        }
-    }
-
-    /// <summary>强化等级上限（P0 固定 10）。</summary>
-    public const int MaxStrengthen = 10;
-
-    /// <summary>
-    /// 装备强化：消耗金币提升强化等级。
-    /// <para>P0 规则：cost = 100 × (当前强化 + 1)，上限 +10；强化只影响已装备的属性。</para>
-    /// </summary>
     public int Strengthen(long playerId, long instanceId, out int newLevel, out long cost)
     {
-        newLevel = 0;
-        cost = 0;
-
-        lock (LockOf(playerId))
-        {
-            var p = Get(playerId);
-            if (p == null) return ErrorCode.PlayerNotFound;
-            var item = p.Bag.Get(instanceId);
-            bool equipped = false;
-
-            if (item == null)
-            {
-                foreach (var kv in p.Equip)
-                {
-                    if (kv.Value.Id != instanceId) continue;
-                    item = kv.Value;
-                    equipped = true;
-                    break;
-                }
-            }
-            else
-            {
-                foreach (var kv in p.Equip)
-                {
-                    if (kv.Value.Id != instanceId) continue;
-                    equipped = true;
-                    break;
-                }
-            }
-
-            if (item == null) return ErrorCode.ItemNotFound;
-
-            newLevel = item.Strengthen;
-            if (item.Strengthen >= MaxStrengthen) return ErrorCode.InvalidParam;
-
-            cost = 100L * (item.Strengthen + 1);
-            if (!p.AddCoin(-cost)) return ErrorCode.NotEnoughCoin;
-
-            item.Strengthen++;
-            newLevel = item.Strengthen;
-
-            if (equipped) p.ApplyEquipStats(_items);
-            string trace = Trace.Next();
-            return Commit(p, DataChange.ForItem(playerId, item), DataChange.ForPlayer(p, p.Coin + cost),
-                DataChange.ForLog(AssetLogEntry.Coin(trace, playerId, -cost, "strengthen")),
-                DataChange.ForLog(AssetLogEntry.Item(trace, playerId, AssetOp.Equip, instanceId, item.Tid, 0, "strengthen")));
-        }
+        int level = 0;
+        long amount = 0;
+        int code = Run(playerId, d => d.Strengthen(playerId, instanceId, out level, out amount));
+        newLevel = level;
+        cost = amount;
+        return code;
     }
 
     // ================================================================

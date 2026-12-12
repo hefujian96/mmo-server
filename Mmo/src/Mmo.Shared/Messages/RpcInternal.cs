@@ -9,6 +9,7 @@ namespace Mmo.Shared.Messages;
 [ProtoContract]
 public sealed class RpcAck : IMessage
 {
+    [ProtoMember(3)] public long InstanceId { get; set; }
     [ProtoMember(1)] public int Code { get; set; }
     [ProtoMember(2)] public string Message { get; set; } = "";
 }
