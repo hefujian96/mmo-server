@@ -15,7 +15,7 @@ $csv = Join-Path $dir "samples.csv"
 $services = @("login", "gateway", "scene", "base", "data", "center", "trade", "chat",
               "activity", "shop", "life", "battle", "dungeon", "home", "line")
 
-$procs = Get-Process | Where-Object { $_.ProcessName -like "*Mmo*" -and $_.ProcessName -notlike "*Stress*" }
+$procs = Get-Process | Where-Object { $_.ProcessName -like "*Mmo*" -and $_.ProcessName -notlike "*Stress*" -and $_.ProcessName -notlike "*WriteLoad*" }
 $map = @{}
 foreach ($p in $procs)
 {

@@ -15,7 +15,8 @@ public static class EnvConfig
     /// <summary>内置开发用连接串（仅本机 127.0.0.1，禁止用于生产）。</summary>
     public const string DevMySql =
         "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
-        "SslMode=None;AllowPublicKeyRetrieval=True;";
+        "SslMode=None;AllowPublicKeyRetrieval=True;Pooling=true;" +
+        "MinimumPoolSize=0;MaximumPoolSize=8;ConnectionTimeout=5;";
 
     private static int _warned;
 

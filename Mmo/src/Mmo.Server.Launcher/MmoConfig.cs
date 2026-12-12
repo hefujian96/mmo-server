@@ -24,8 +24,7 @@ public sealed class MmoConfig
 
     /// <summary>MySQL 连接串；连不上时进程拒绝启动。</summary>
     public string MySql { get; set; } =
-        EnvConfig.DevMySql +
-        "Pooling=true;MinimumPoolSize=2;MaximumPoolSize=50;ConnectionTimeout=5;";
+        EnvConfig.DevMySql;
 
     public int LooperCount { get; set; } = 2;
     public int TargetFps { get; set; } = 20;
