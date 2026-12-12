@@ -1,0 +1,78 @@
+using System;
+using System.Text;
+using System.Threading;
+using Mmo.Core.Diagnostics;
+using Mmo.Shared.Rpc;
+
+namespace Mmo.Server.HomeHost;
+
+/// <summary>Home 进程：家园（摆放/等级/拜访）7214。</summary>
+internal static class Program
+{
+    private const string DefaultCs =
+        "Server=127.0.0.1;Port=3306;User ID=root;Password=123456;Database=mmo;" +
+        "SslMode=None;AllowPublicKeyRetrieval=True;";
+
+    private static HomeService _svc;
+
+    private static int Main(string[] args)
+    {
+        try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        Log.MinLevel = LogLevel.Info;
+
+        var baseDir = AppContext.BaseDirectory;
+        var catalogPath = ServiceCatalog.FindDefault(baseDir);
+        if (catalogPath != null) ServiceCatalog.LoadFromFile(catalogPath);
+
+        int port = args.Length > 0 ? int.Parse(args[0]) : 7214;
+        string cs = Environment.GetEnvironmentVariable("MMO_MYSQL") ?? DefaultCs;
+
+        Log.Info("================ Home 启动（家园）================");
+
+        var cfg = HomeConfig.Load(baseDir);
+
+        try { _svc = new HomeService(cs, port, cfg); }
+        catch (Exception ex)
+        {
+            Log.Error($"[home] 初始化失败，拒绝启动：{ex.Message}");
+            return 1;
+        }
+
+        _svc.Start();
+
+        Log.Info($"[home] 端口 {port}");
+        Log.Info("================ 启动完成 ================");
+
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            while (true)
+            {
+                try { await System.Threading.Tasks.Task.Delay(10_000); } catch { break; }
+                try { Log.Info($"[home] {_svc.Stats}"); }
+                catch (Exception ex) { Log.Warn($"[home] stats failed: {ex.Message}"); }
+            }
+        });
+
+        using var stop = new ManualResetEventSlim(false);
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; Shutdown(); stop.Set(); };
+
+        try
+        {
+            var reg = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+                System.Runtime.InteropServices.PosixSignal.SIGTERM,
+                ctx => { ctx.Cancel = true; Shutdown(); stop.Set(); });
+            stop.Wait();
+            reg.Dispose();
+        }
+        catch (PlatformNotSupportedException) { stop.Wait(); }
+
+        return 0;
+    }
+
+    private static void Shutdown()
+    {
+        Log.Info("[home] 正在关闭…");
+        try { _svc?.Dispose(); } catch { }
+        Log.Info("[home] 关闭完成");
+    }
+}

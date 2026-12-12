@@ -40,6 +40,8 @@ $Services = @(
     @{ Name = "shop";     Exe = "Mmo.Server.ShopHost";     Proj = "Mmo.Server.ShopHost";     Port = 7210 },
     @{ Name = "life";     Exe = "Mmo.Server.LifeHost";     Proj = "Mmo.Server.LifeHost";     Port = 7211 },
     @{ Name = "battle";   Exe = "Mmo.Server.BattleHost";   Proj = "Mmo.Server.BattleHost";   Port = 7212 },
+    @{ Name = "dungeon";  Exe = "Mmo.Server.DungeonHost";  Proj = "Mmo.Server.DungeonHost";  Port = 7213 },
+    @{ Name = "home";     Exe = "Mmo.Server.HomeHost";     Proj = "Mmo.Server.HomeHost";     Port = 7214 },
     @{ Name = "gateway-a"; Exe = "Mmo.Server.Launcher"; Proj = "Mmo.Server.Launcher";   Port = 7001 },
     @{ Name = "login";   Exe = "Mmo.Server.LoginHost";  Proj = "Mmo.Server.LoginHost";  Port = 8080 }
 )
@@ -80,7 +82,7 @@ foreach ($s in $Services) {
     }
 
     if ($s.Name -eq "scene") {
-        Start-One $s.Name $exe $dir @{ MMO_SCENE_LINES = "1:0"; MMO_SCENE_PORT = "7202" } | Out-Null
+        Start-One $s.Name $exe $dir @{ MMO_SCENE_LINES = "1:0,2:0"; MMO_SCENE_PORT = "7202" } | Out-Null
     } else {
         Start-One $s.Name $exe $dir $null | Out-Null
     }
@@ -113,7 +115,7 @@ if ($Dual) {
 
 Start-Sleep -Seconds 4
 
-$ports = @(7201, 7202, 7203, 7204, 7205, 7206, 7207, 7209, 7210, 7211, 7212, 7001, 7002, 8080)
+$ports = @(7201, 7202, 7203, 7204, 7205, 7206, 7207, 7209, 7210, 7211, 7212, 7213, 7214, 7001, 7002, 8080)
 if ($Dual) { $ports += 7011, 7012 }
 if ($MultiScene) { $ports += 7208 }
 

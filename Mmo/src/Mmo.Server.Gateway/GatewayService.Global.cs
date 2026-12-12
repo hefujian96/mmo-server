@@ -104,6 +104,16 @@ public sealed partial class GatewayService
         [Msg.ReqArenaInfo] = new() { Service = "battle", Method = RpcMethod.ArenaInfo, ResponseMsgId = Msg.ResArenaInfo, ResponseType = typeof(ResArena), Idempotent = true },
         [Msg.ReqArenaChallenge] = new() { Service = "battle", Method = RpcMethod.ArenaChallenge, ResponseMsgId = Msg.ResArenaChallenge, ResponseType = typeof(ResArenaResult) },
 
+        // ---- Dungeon（副本）----
+        [Msg.ReqDungeonList] = new() { Service = "dungeon", Method = RpcMethod.DungeonList, ResponseMsgId = Msg.ResDungeonList, ResponseType = typeof(ResDungeonList), Idempotent = true },
+        [Msg.ReqDungeonEnter] = new() { Service = "dungeon", Method = RpcMethod.DungeonEnter, ResponseMsgId = Msg.ResDungeonEnter, ResponseType = typeof(ResDungeonEnter) },
+        [Msg.ReqDungeonSettle] = new() { Service = "dungeon", Method = RpcMethod.DungeonSettle, ResponseMsgId = Msg.ResDungeonSettle, ResponseType = typeof(ResDungeonSettle) },
+
+        // ---- Home（家园）----
+        [Msg.ReqHomeInfo] = new() { Service = "home", Method = RpcMethod.HomeInfo, ResponseMsgId = Msg.ResHomeInfo, ResponseType = typeof(ResHome), Idempotent = true },
+        [Msg.ReqHomePlace] = new() { Service = "home", Method = RpcMethod.HomePlace, ResponseMsgId = Msg.ResHomePlace, ResponseType = typeof(ResHome) },
+        [Msg.ReqHomeVisit] = new() { Service = "home", Method = RpcMethod.HomeVisit, ResponseMsgId = Msg.ResHomeVisit, ResponseType = typeof(ResHomeVisit), Idempotent = true },
+
         // ---- 邮件 ----
         [Msg.ReqMailList]  = new() { Service = "trade", Method = RpcMethod.MailList,  ResponseMsgId = Msg.ResMailList,  ResponseType = typeof(ResMail), Idempotent = true },
         [Msg.ReqMailSend]  = new() { Service = "trade", Method = RpcMethod.MailSend,  ResponseMsgId = Msg.ResMailSend,  ResponseType = typeof(ResMail) },

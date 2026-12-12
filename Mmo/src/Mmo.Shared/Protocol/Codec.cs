@@ -54,6 +54,18 @@ public sealed class MessageRegistry
         r.Add(Msg.ResArenaInfo, typeof(ResArena));
         r.Add(Msg.ReqArenaChallenge, typeof(ReqArenaChallenge));
         r.Add(Msg.ResArenaChallenge, typeof(ResArenaResult));
+        r.Add(Msg.ReqDungeonList, typeof(ReqDungeonList));
+        r.Add(Msg.ResDungeonList, typeof(ResDungeonList));
+        r.Add(Msg.ReqDungeonEnter, typeof(ReqDungeonEnter));
+        r.Add(Msg.ResDungeonEnter, typeof(ResDungeonEnter));
+        r.Add(Msg.ReqDungeonSettle, typeof(ReqDungeonSettle));
+        r.Add(Msg.ResDungeonSettle, typeof(ResDungeonSettle));
+        r.Add(Msg.ReqHomeInfo, typeof(ReqHomeInfo));
+        r.Add(Msg.ResHomeInfo, typeof(ResHome));
+        r.Add(Msg.ReqHomePlace, typeof(ReqHomePlace));
+        r.Add(Msg.ResHomePlace, typeof(ResHome));
+        r.Add(Msg.ReqHomeVisit, typeof(ReqHomeVisit));
+        r.Add(Msg.ResHomeVisit, typeof(ResHomeVisit));
         r.Add(Msg.ReqDebugGrantItem, typeof(RpcAddItemReq));
         r.Add(Msg.ResDebugGrantItem, typeof(RpcAck));
 

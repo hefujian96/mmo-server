@@ -569,6 +569,7 @@ public static class NotifyKind
     public const int GuildKicked = 7;        // 被踢出公会          Arg1 = 公会 id
     public const int FriendOnline = 8;       // 好友上线            Arg1 = 对方 pid
     public const int AppearanceChanged = 9;  // 外观变更            Arg1 = kind, Arg2 = itemId
+    public const int HomeLevelUp = 10;       // 家园升级
 }
 
 /// <summary>
@@ -715,4 +716,131 @@ public sealed class ResArenaResult : IMessage
     [ProtoMember(7)] public int ChallengesLeft { get; set; }
     [ProtoMember(8)] public string Log { get; set; } = "";
     [ProtoMember(9)] public string Message { get; set; } = "";
+}
+
+// =====================================================================
+//  P2：Dungeon 服务（副本）
+// =====================================================================
+
+[ProtoContract]
+public sealed class DungeonInfo
+{
+    [ProtoMember(1)] public int Id { get; set; }
+    [ProtoMember(2)] public string Name { get; set; } = "";
+    [ProtoMember(3)] public string Desc { get; set; } = "";
+    [ProtoMember(4)] public int MapId { get; set; }
+    [ProtoMember(5)] public int DailyLimit { get; set; }
+    [ProtoMember(6)] public int UsedToday { get; set; }
+    [ProtoMember(7)] public int Remaining { get; set; }
+    [ProtoMember(8)] public long RewardCoin { get; set; }
+    [ProtoMember(9)] public long RewardExp { get; set; }
+    [ProtoMember(10)] public int MinLevel { get; set; }
+
+    /// <summary>进了本但还没结算的次数（客户端提示"可结算"）。</summary>
+    [ProtoMember(11)] public int PendingSettle { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqDungeonList : IMessage
+{
+}
+
+[ProtoContract]
+public sealed class ResDungeonList : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public DungeonInfo[] Dungeons { get; set; }
+    [ProtoMember(3)] public string Message { get; set; } = "";
+}
+
+[ProtoContract]
+public sealed class ReqDungeonEnter : IMessage
+{
+    [ProtoMember(1)] public int DungeonId { get; set; }
+}
+
+[ProtoContract]
+public sealed class ResDungeonEnter : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public int DungeonId { get; set; }
+
+    /// <summary>客户端拿到后走正常进图（ReqEnterScene{MapId}）。</summary>
+    [ProtoMember(3)] public int MapId { get; set; }
+
+    [ProtoMember(4)] public int UsedToday { get; set; }
+    [ProtoMember(5)] public int Remaining { get; set; }
+    [ProtoMember(6)] public string Message { get; set; } = "";
+}
+
+[ProtoContract]
+public sealed class ReqDungeonSettle : IMessage
+{
+    [ProtoMember(1)] public int DungeonId { get; set; }
+}
+
+[ProtoContract]
+public sealed class ResDungeonSettle : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public long RewardCoin { get; set; }
+    [ProtoMember(3)] public long RewardExp { get; set; }
+    [ProtoMember(4)] public string Message { get; set; } = "";
+}
+
+// =====================================================================
+//  P2：Home 服务（家园）
+// =====================================================================
+
+[ProtoContract]
+public sealed class HomeItem
+{
+    [ProtoMember(1)] public int FurnitureId { get; set; }
+    [ProtoMember(2)] public float X { get; set; }
+    [ProtoMember(3)] public float Z { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqHomeInfo : IMessage
+{
+}
+
+[ProtoContract]
+public sealed class ResHome : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public int Level { get; set; }
+    [ProtoMember(3)] public long Exp { get; set; }
+    [ProtoMember(4)] public long NextExp { get; set; }
+    [ProtoMember(5)] public int Visits { get; set; }
+    [ProtoMember(6)] public HomeItem[] Furniture { get; set; }
+    [ProtoMember(7)] public string Message { get; set; } = "";
+}
+
+[ProtoContract]
+public sealed class ReqHomePlace : IMessage
+{
+    [ProtoMember(1)] public int FurnitureId { get; set; }
+    [ProtoMember(2)] public float X { get; set; }
+    [ProtoMember(3)] public float Z { get; set; }
+}
+
+[ProtoContract]
+public sealed class ReqHomeVisit : IMessage
+{
+    /// <summary>0 = 看自己家。</summary>
+    [ProtoMember(1)] public long TargetPid { get; set; }
+}
+
+[ProtoContract]
+public sealed class ResHomeVisit : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public long OwnerPid { get; set; }
+    [ProtoMember(3)] public string OwnerName { get; set; } = "";
+    [ProtoMember(4)] public int Level { get; set; }
+    [ProtoMember(5)] public long Exp { get; set; }
+    [ProtoMember(6)] public long NextExp { get; set; }
+    [ProtoMember(7)] public HomeItem[] Furniture { get; set; }
+    [ProtoMember(8)] public string Message { get; set; } = "";
 }

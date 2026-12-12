@@ -20,6 +20,7 @@ public enum Module : ushort
     Dungeon = 112, // M4
     Life = 113,    // P1
     Battle = 114,  // P2
+    Home = 115,    // P2
 }
 
 public static class MsgId
@@ -84,6 +85,28 @@ public static class SceneCmd
     public const ushort ResMonsterState = 124;  // 怪物状态同步（5Hz）
     public const ushort ResDropSpawn = 126;     // 掉落物出现
     public const ushort ResEntityStates = 128;  // 按玩家聚合的状态包（100ms）
+}
+
+/// <summary>Home 模块命令号。</summary>
+public static class HomeCmd
+{
+    public const ushort ReqHomeInfo = 100;
+    public const ushort ResHomeInfo = 101;
+    public const ushort ReqHomePlace = 102;
+    public const ushort ResHomePlace = 103;
+    public const ushort ReqHomeVisit = 104;
+    public const ushort ResHomeVisit = 105;
+}
+
+/// <summary>Dungeon 模块命令号。</summary>
+public static class DungeonCmd
+{
+    public const ushort ReqDungeonList = 100;
+    public const ushort ResDungeonList = 101;
+    public const ushort ReqDungeonEnter = 102;
+    public const ushort ResDungeonEnter = 103;
+    public const ushort ReqDungeonSettle = 104;
+    public const ushort ResDungeonSettle = 105;
 }
 
 /// <summary>Battle 模块命令号。</summary>
@@ -406,6 +429,22 @@ public static class Msg
     public static readonly uint ResArenaInfo = MsgId.Make(Module.Battle, BattleCmd.ResArenaInfo);
     public static readonly uint ReqArenaChallenge = MsgId.Make(Module.Battle, BattleCmd.ReqArenaChallenge);
     public static readonly uint ResArenaChallenge = MsgId.Make(Module.Battle, BattleCmd.ResArenaChallenge);
+
+    // ---- Dungeon ----
+    public static readonly uint ReqDungeonList = MsgId.Make(Module.Dungeon, DungeonCmd.ReqDungeonList);
+    public static readonly uint ResDungeonList = MsgId.Make(Module.Dungeon, DungeonCmd.ResDungeonList);
+    public static readonly uint ReqDungeonEnter = MsgId.Make(Module.Dungeon, DungeonCmd.ReqDungeonEnter);
+    public static readonly uint ResDungeonEnter = MsgId.Make(Module.Dungeon, DungeonCmd.ResDungeonEnter);
+    public static readonly uint ReqDungeonSettle = MsgId.Make(Module.Dungeon, DungeonCmd.ReqDungeonSettle);
+    public static readonly uint ResDungeonSettle = MsgId.Make(Module.Dungeon, DungeonCmd.ResDungeonSettle);
+
+    // ---- Home ----
+    public static readonly uint ReqHomeInfo = MsgId.Make(Module.Home, HomeCmd.ReqHomeInfo);
+    public static readonly uint ResHomeInfo = MsgId.Make(Module.Home, HomeCmd.ResHomeInfo);
+    public static readonly uint ReqHomePlace = MsgId.Make(Module.Home, HomeCmd.ReqHomePlace);
+    public static readonly uint ResHomePlace = MsgId.Make(Module.Home, HomeCmd.ResHomePlace);
+    public static readonly uint ReqHomeVisit = MsgId.Make(Module.Home, HomeCmd.ReqHomeVisit);
+    public static readonly uint ResHomeVisit = MsgId.Make(Module.Home, HomeCmd.ResHomeVisit);
 
     public static readonly uint ReqPullBackpack = MsgId.Make(Module.Item, ItemCmd.ReqPullBackpack);
     public static readonly uint ResBackpack = MsgId.Make(Module.Item, ItemCmd.ResBackpack);

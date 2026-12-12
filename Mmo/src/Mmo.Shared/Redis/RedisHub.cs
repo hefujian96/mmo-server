@@ -326,6 +326,33 @@ public static class RankWriter
 {
     private static long _lastWriteMs;
 
+    /// <summary>
+    /// 跨服榜：同一个 Redis 里用 <c>cross:rank:*</c> 聚合多个区。
+    /// member 用 <c>serverId:pid</c>，避免不同区的 pid 撞车；名字放 hash 里。
+    /// </summary>
+    public static void PublishCross(long pid, string name, int level, long coin)
+    {
+        if (!RedisBus.IsAvailable || pid <= 0) return;
+
+        try
+        {
+            string serverId = Environment.GetEnvironmentVariable("MMO_SERVER_ID");
+            if (string.IsNullOrEmpty(serverId)) serverId = "s1";
+
+            string member = serverId + ":" + pid;
+
+            RedisBus.Db.SortedSetAdd(RedisBus.Key("cross:rank:level"), member, level);
+            RedisBus.Db.SortedSetAdd(RedisBus.Key("cross:rank:coin"), member, coin);
+
+            if (!string.IsNullOrEmpty(name))
+                RedisBus.Db.HashSet(RedisBus.Key("cross:rank:name"), member, name);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[rank] cross publish 失败：{ex.Message}");
+        }
+    }
+
     public static void Publish(long pid, string name, int level, long coin)
     {
         if (!RedisBus.IsAvailable || pid <= 0) return;
@@ -338,6 +365,9 @@ public static class RankWriter
                 RedisBus.Db.HashSet(RedisBus.Key("rank:name"), pid, name);
 
             _lastWriteMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            // 跨服榜（同一 Redis 聚合多区）
+            PublishCross(pid, name, level, coin);
         }
         catch (Exception ex)
         {

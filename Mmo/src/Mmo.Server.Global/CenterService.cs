@@ -1173,28 +1173,42 @@ public sealed class CenterService : IDisposable
 
         try
         {
-            var key = RedisBus.Key(type == 2 ? "rank:coin" : "rank:level");
+            // P2 跨服榜：type 9 = 跨服等级榜，10 = 跨服金币榜（member 形如 s1:1001）
+            bool cross = type >= 9;
+
+            var key = cross
+                ? RedisBus.Key(type == 10 ? "cross:rank:coin" : "cross:rank:level")
+                : RedisBus.Key(type == 2 ? "rank:coin" : "rank:level");
+
             var zs = RedisBus.Db.SortedSetRangeByRankWithScores(key, 0, count - 1,
                 StackExchange.Redis.Order.Descending);
 
             if (zs.Length == 0) return false;
 
-            var names = RedisBus.Db.HashGetAll(RedisBus.Key("rank:name"));
-            var nameMap = new Dictionary<long, string>();
+            var names = RedisBus.Db.HashGetAll(RedisBus.Key(cross ? "cross:rank:name" : "rank:name"));
+            var nameMap = new Dictionary<string, string>();
             foreach (var n in names)
-                if (long.TryParse(n.Name.ToString(), out long np)) nameMap[np] = n.Value.ToString();
+                nameMap[n.Name.ToString()] = n.Value.ToString();
 
             var entries = new List<RankEntry>();
             int rank = 1;
 
             foreach (var z in zs)
             {
-                long rpid = (long)z.Element;
+                string member = (string)z.Element;
+
+                // 跨服：member = "serverId:pid"，本服：member = "pid"
+                long rpid;
+                if (cross && member.LastIndexOf(':') is int colon && colon > 0)
+                    long.TryParse(member.Substring(colon + 1), out rpid);
+                else
+                    long.TryParse(member, out rpid);
+
                 entries.Add(new RankEntry
                 {
                     Rank = rank++,
                     PlayerId = rpid,
-                    Name = nameMap.TryGetValue(rpid, out var nm) ? nm : $"玩家{rpid}",
+                    Name = nameMap.TryGetValue(member, out var nm) ? nm : $"玩家{rpid}",
                     Score = (long)z.Score,
                 });
             }

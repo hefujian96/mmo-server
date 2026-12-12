@@ -12,5 +12,7 @@
   "activity": { "host": "127.0.0.1", "port": 7209 },
   "shop":     { "host": "127.0.0.1", "port": 7210 },
   "life":     { "host": "127.0.0.1", "port": 7211 },
-  "battle":   { "host": "127.0.0.1", "port": 7212 }
+  "battle":   { "host": "127.0.0.1", "port": 7212 },
+  "dungeon":  { "host": "127.0.0.1", "port": 7213 },
+  "home":     { "host": "127.0.0.1", "port": 7214 }
 }

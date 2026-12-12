@@ -181,6 +181,9 @@ public enum RpcMethod : int
     /// <summary>玩家战力快照（Battle 用；Base 是属性唯一来源）。</summary>
     PlayerStats = 1021,
 
+    /// <summary>原子发奖：金币 + 物品一次完成，物品失败回滚金币（邮件领取用）。</summary>
+    GrantReward = 1022,
+
     // ---- Scene----
     EnterScene = 2001,
     LeaveScene = 2002,
@@ -205,6 +208,26 @@ public enum RpcMethod : int
     // ---- Activity ----
     /// <summary>活动列表（Activity 服务）。</summary>
     ActivityList = 901,
+
+    // ---- Home（家园）----
+    /// <summary>我的家园（等级/经验/家具）。</summary>
+    HomeInfo = 951,
+
+    /// <summary>摆放/移动家具。</summary>
+    HomePlace = 952,
+
+    /// <summary>拜访（看别人家园）。</summary>
+    HomeVisit = 953,
+
+    // ---- Dungeon（副本）----
+    /// <summary>副本列表（次数/奖励）。</summary>
+    DungeonList = 941,
+
+    /// <summary>进副本（校验日限/等级，回地图 id）。</summary>
+    DungeonEnter = 942,
+
+    /// <summary>副本结算（发奖，防重复）。</summary>
+    DungeonSettle = 943,
 
     // ---- Battle（异步竞技场）----
     /// <summary>竞技场信息（积分/段位/可挑战列表）。</summary>

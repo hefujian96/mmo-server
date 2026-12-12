@@ -79,6 +79,9 @@ internal static class Program
         await TestShop(a);
         await TestLife(a);
         await TestArena(a, b);
+        await TestDungeon(a);
+        await TestHome(a, b);
+        await TestConcurrency(a, b, tag, httpPort);
         await TestAuction(a, b);
 
         Console.WriteLine("==================================================");
@@ -608,6 +611,12 @@ internal static class Program
         var r2 = await a.CallAsync<ResRank>(Msg.ReqRankTop, new ReqRankTop { Type = 2, Count = 5 });
         Check("查询金币榜", r2 != null && r2.Code == 0, $"code={r2?.Code}");
 
+        // P2 跨服榜（同一 Redis 聚合多区，member = serverId:pid）
+        var cross = await a.CallAsync<ResRank>(Msg.ReqRankTop, new ReqRankTop { Type = 9, Count = 10 });
+        Check("跨服等级榜可查", cross != null && cross.Code == 0, $"code={cross?.Code}");
+        Check("跨服榜条目带名字", cross?.Entries == null || cross.Entries.All(e => !string.IsNullOrEmpty(e.Name)),
+              string.Join(",", (cross?.Entries ?? Array.Empty<RankEntry>()).Select(e => e.Name)));
+
         var mine = await a.CallAsync<ResRankMyRank>(Msg.ReqRankMyRank, new ReqRankMyRank { Type = 1 });
         Check("查我的等级排名", mine != null && mine.Code == 0 && mine.Rank >= 1,
               $"code={mine?.Code} rank={mine?.Rank} score={mine?.Score}");
@@ -906,6 +915,153 @@ internal static class Program
         Console.WriteLine();
     }
 
+    // ---------------------------------------------------------------- 副本（Dungeon 服务）
+
+    private static async Task TestDungeon(TestClient a)
+    {
+        Console.WriteLine("【副本（Dungeon 服务）】");
+
+        var list = await a.CallAsync<ResDungeonList>(Msg.ReqDungeonList, new ReqDungeonList());
+        Check("副本列表非空", list != null && list.Code == 0 && list.Dungeons != null && list.Dungeons.Length >= 2,
+              $"code={list?.Code} n={list?.Dungeons?.Length}");
+        Check("副本带地图 id", list?.Dungeons != null && list.Dungeons.All(d => d.MapId > 0),
+              string.Join(",", (list?.Dungeons ?? Array.Empty<DungeonInfo>()).Select(d => $"{d.Id}:{d.MapId}")));
+        Check("初始次数 = 每日上限",
+              list?.Dungeons != null && list.Dungeons.All(d => d.Remaining == d.DailyLimit),
+              string.Join(",", (list?.Dungeons ?? Array.Empty<DungeonInfo>()).Select(d => $"{d.Id}:{d.Remaining}/{d.DailyLimit}")));
+
+        // 等级不足的副本（幽暗地宫要求 5 级，测试号 1 级）
+        var lowLevel = await a.CallAsync<ResDungeonEnter>(Msg.ReqDungeonEnter, new ReqDungeonEnter { DungeonId = 2 });
+        Check("等级不足被拒", lowLevel != null && lowLevel.Code != 0, $"code={lowLevel?.Code} {lowLevel?.Message}");
+
+        // 试炼洞窟：2 次
+        var e1 = await a.CallAsync<ResDungeonEnter>(Msg.ReqDungeonEnter, new ReqDungeonEnter { DungeonId = 1 });
+        Check("进入副本成功", e1 != null && e1.Code == 0, $"code={e1?.Code} {e1?.Message}");
+        Check("进本返回副本地图 id", e1?.MapId == 2, $"map={e1?.MapId}");
+        Check("进本后剩余次数 -1", e1?.Remaining == 1, $"left={e1?.Remaining}");
+
+        var e2 = await a.CallAsync<ResDungeonEnter>(Msg.ReqDungeonEnter, new ReqDungeonEnter { DungeonId = 1 });
+        Check("第二次进入成功", e2 != null && e2.Code == 0, $"code={e2?.Code} {e2?.Message}");
+
+        var e3 = await a.CallAsync<ResDungeonEnter>(Msg.ReqDungeonEnter, new ReqDungeonEnter { DungeonId = 1 });
+        Check("超过日限被拒", e3 != null && e3.Code != 0, $"code={e3?.Code} {e3?.Message}");
+
+        // 结算：进了 2 次，所以能结算 2 次，第 3 次才该拒
+        var s1 = await a.CallAsync<ResDungeonSettle>(Msg.ReqDungeonSettle, new ReqDungeonSettle { DungeonId = 1 });
+        Check("副本结算成功", s1 != null && s1.Code == 0, $"code={s1?.Code} {s1?.Message}");
+        Check("结算带金币与经验", s1 != null && s1.RewardCoin > 0 && s1.RewardExp > 0,
+              $"coin={s1?.RewardCoin} exp={s1?.RewardExp}");
+
+        var s2 = await a.CallAsync<ResDungeonSettle>(Msg.ReqDungeonSettle, new ReqDungeonSettle { DungeonId = 1 });
+        Check("第二次结算成功（进过 2 次）", s2 != null && s2.Code == 0, $"code={s2?.Code} {s2?.Message}");
+
+        var s3 = await a.CallAsync<ResDungeonSettle>(Msg.ReqDungeonSettle, new ReqDungeonSettle { DungeonId = 1 });
+        Check("超过进本次数后结算被拒", s3 != null && s3.Code != 0, $"code={s3?.Code} {s3?.Message}");
+
+        var list2 = await a.CallAsync<ResDungeonList>(Msg.ReqDungeonList, new ReqDungeonList());
+        var d1 = list2?.Dungeons?.FirstOrDefault(x => x.Id == 1);
+        Check("列表显示已进 2 次、剩余 0", d1 != null && d1.UsedToday == 2 && d1.Remaining == 0,
+              $"used={d1?.UsedToday} left={d1?.Remaining}");
+
+        Console.WriteLine();
+    }
+
+    // ---------------------------------------------------------------- 家园（Home 服务）
+
+    private static async Task TestHome(TestClient a, TestClient b)
+    {
+        Console.WriteLine("【家园（Home 服务）】");
+
+        var info = await a.CallAsync<ResHome>(Msg.ReqHomeInfo, new ReqHomeInfo());
+        Check("家园信息", info != null && info.Code == 0, $"code={info?.Code}");
+        Check("初始 1 级 0 经验", info?.Level == 1 && info.Exp == 0, $"level={info?.Level} exp={info?.Exp}");
+        Check("初始没有家具", info?.Furniture == null || info.Furniture.Length == 0, $"n={info?.Furniture?.Length}");
+
+        // 摆桌椅：木桌 100 + 木椅 50 = 150 经验 → 升到 2 级（阈值 100）
+        var p1 = await a.CallAsync<ResHome>(Msg.ReqHomePlace, new ReqHomePlace { FurnitureId = 1, X = 1.5f, Z = 2.5f });
+        Check("摆放家具成功", p1 != null && p1.Code == 0, $"code={p1?.Code} {p1?.Message}");
+        Check("摆放后加经验", p1 != null && p1.Exp == 100, $"exp={p1?.Exp}");
+        Check("经验到阈值自动升级", p1?.Level == 2, $"level={p1?.Level}");
+
+        var p2 = await a.CallAsync<ResHome>(Msg.ReqHomePlace, new ReqHomePlace { FurnitureId = 2, X = 3, Z = 4 });
+        Check("第二件家具", p2 != null && p2.Code == 0 && p2.Furniture?.Length == 2,
+              $"code={p2?.Code} n={p2?.Furniture?.Length}");
+
+        // 重复摆放同一件：只改位置，不再加经验
+        var p3 = await a.CallAsync<ResHome>(Msg.ReqHomePlace, new ReqHomePlace { FurnitureId = 1, X = 9, Z = 9 });
+        Check("重复摆放不加经验", p3 != null && p3.Exp == 150, $"exp={p3?.Exp}");
+
+        // 拜访别人家
+        var visit = await b.CallAsync<ResHomeVisit>(Msg.ReqHomeVisit, new ReqHomeVisit { TargetPid = a.PlayerId });
+        Check("拜访别人家园", visit != null && visit.Code == 0, $"code={visit?.Code} {visit?.Message}");
+        Check("看到主人的家具", visit?.Furniture != null && visit.Furniture.Length == 2, $"n={visit?.Furniture?.Length}");
+        Check("带主人名字", !string.IsNullOrEmpty(visit?.OwnerName), $"name={visit?.OwnerName}");
+        Check("主人等级正确", visit?.Level == 2, $"level={visit?.Level}");
+
+        Console.WriteLine();
+    }
+
+    // ---------------------------------------------------------------- 并发（限购 / 拍卖竞态 / 冷加载）
+
+    private static async Task TestConcurrency(TestClient a, TestClient b, string tag, int httpPort)
+    {
+        Console.WriteLine("【并发】");
+
+        // ---- ① 同一玩家并发购买：限购 2，10 个并发只能成功 2 ----
+        await a.CallAsync<ResMail>(Msg.ReqMailSend,
+            new ReqMailSend { ToPid = a.PlayerId, Title = "并发金币", Coin = 100000 });
+        await a.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll());
+
+        // 用铜戒指（限购 2，前面没买过），否则会撞上前面用例已经买满的剑
+        var buys = await Task.WhenAll(Enumerable.Range(0, 10)
+            .Select(_ => a.CallAsync<ResShopBuy>(Msg.ReqShopBuy, new ReqShopBuy { Tid = 5008, Num = 1 })));
+
+        int buyOk = buys.Count(r => r != null && r.Code == 0);
+        Check("同一玩家 10 并发购买 → 只成功 2（日限）", buyOk == 2, $"ok={buyOk}");
+
+        // ---- ② 拍卖竞态：B 并发 5 次买同一件，只能成功 1 次 ----
+        var grant = await a.CallAsync<RpcAck>(Msg.ReqDebugGrantItem, new RpcAddItemReq { Tid = 5004, Num = 1 });
+        var bag = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        var item = bag?.Items?.FirstOrDefault(x => x.Tid == 5004 && x.EquipSlot == 0);
+
+        if (grant?.Code == 0 && item != null)
+        {
+            var sell = await a.CallAsync<ResAuction>(Msg.ReqAuctionSell,
+                new ReqAuctionSell { InstanceId = item.InstanceId, Price = 111 });
+
+            long auctionId = sell?.AuctionId ?? 0;
+            Check("并发测试上架成功", sell != null && sell.Code == 0 && auctionId > 0, $"code={sell?.Code}");
+
+            var racers = await Task.WhenAll(Enumerable.Range(0, 5)
+                .Select(_ => b.CallAsync<ResAuction>(Msg.ReqAuctionBuy, new ReqAuctionBuy { AuctionId = auctionId })));
+
+            int sold = racers.Count(r => r != null && r.Code == 0);
+            Check("5 并发抢同一件拍卖 → 只卖出 1 次", sold == 1, $"sold={sold}");
+        }
+        else
+        {
+            Skip("5 并发抢同一件拍卖 → 只卖出 1 次", "物品注入失败");
+        }
+
+        // ---- ③ Base 冷加载：全新账号，首次拉背包的耗时 ----
+        using var c = new TestClient("gtc" + tag, httpPort);
+        if (await c.ConnectAsync())
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var bagC = await c.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+            sw.Stop();
+
+            Check("冷加载：新账号首次拉背包成功", bagC != null && bagC.Code == 0, $"code={bagC?.Code}");
+            Console.WriteLine($"  [info] 新账号首次拉背包 {sw.ElapsedMilliseconds}ms（注：登录时已预热；真·冷加载要走登录洪水压测）");
+        }
+        else
+        {
+            Skip("冷加载：新账号首次拉背包成功", "第三个客户端连接失败");
+        }
+
+        Console.WriteLine();
+    }
+
     // ---------------------------------------------------------------- 拍卖
 
     private static async Task TestAuction(TestClient a, TestClient b)
@@ -1017,7 +1173,8 @@ internal sealed class TestClient : IDisposable
     private NetworkStream _stream;
     private CancellationTokenSource _cts;
 
-    private readonly ConcurrentDictionary<uint, TaskCompletionSource<IMessage>> _waiters = new();
+    /// <summary>响应号 → 等待队列（同一个消息号可以有多条在飞，按 FIFO 配对）。</summary>
+    private readonly ConcurrentDictionary<uint, ConcurrentQueue<TaskCompletionSource<IMessage>>> _waiters = new();
 
     /// <summary>请求号 → 响应号。CallAsync 传请求号，这里映射成实际等待的响应号。</summary>
     private static readonly Dictionary<uint, uint> RespMap = new()
@@ -1067,6 +1224,12 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqLifeEquip] = Msg.ResLifeEquip,
         [Msg.ReqArenaInfo] = Msg.ResArenaInfo,
         [Msg.ReqArenaChallenge] = Msg.ResArenaChallenge,
+        [Msg.ReqDungeonList] = Msg.ResDungeonList,
+        [Msg.ReqDungeonEnter] = Msg.ResDungeonEnter,
+        [Msg.ReqDungeonSettle] = Msg.ResDungeonSettle,
+        [Msg.ReqHomeInfo] = Msg.ResHomeInfo,
+        [Msg.ReqHomePlace] = Msg.ResHomePlace,
+        [Msg.ReqHomeVisit] = Msg.ResHomeVisit,
         [Msg.ReqDailyLogin] = Msg.ResDailyLogin,
         [Msg.ReqAuctionList] = Msg.ResAuctionList,
         [Msg.ReqAuctionSell] = Msg.ResAuctionSell,
@@ -1213,12 +1376,17 @@ internal sealed class TestClient : IDisposable
         uint respId = RespMap.TryGetValue(msgId, out var rid) ? rid : msgId;
 
         var tcs = new TaskCompletionSource<IMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _waiters[respId] = tcs;
+        _waiters.GetOrAdd(respId, _ => new ConcurrentQueue<TaskCompletionSource<IMessage>>()).Enqueue(tcs);
 
         await SendAsync(msgId, req);
 
         var done = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs));
-        if (done != tcs.Task) return null;
+        if (done != tcs.Task)
+        {
+            // 超时：把这个等待者标记完成，后续响应出队时会跳过它（否则它会偷走别人的响应）
+            tcs.TrySetCanceled();
+            return null;
+        }
 
         return await tcs.Task as T;
     }
@@ -1279,11 +1447,16 @@ internal sealed class TestClient : IDisposable
             && header.MsgId != Msg.ResMonsterState)
             Console.WriteLine($"      [recv] 0x{header.MsgId:X8} waiting={_waiters.ContainsKey(header.MsgId)}");
 
-        // 有人等这个响应号 → 交出去
-        if (_waiters.TryRemove(header.MsgId, out var tcs))
+        // 有人等这个响应号 → 交给最早的一个等待者（并发同号请求按 FIFO 配对）
+        if (_waiters.TryGetValue(header.MsgId, out var queue))
         {
-            tcs.TrySetResult(msg);
-            return;
+            while (queue.TryDequeue(out var tcs))
+            {
+                if (tcs.Task.IsCompleted) continue;   // 已超时/取消的跳过
+
+                tcs.TrySetResult(msg);
+                return;
+            }
         }
 
         // 主动推送：维护战斗所需的最小状态

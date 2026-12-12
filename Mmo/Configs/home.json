@@ -1,0 +1,17 @@
+{
+  "// 家园：Levels = 升到该级需要的经验（必须含 1 级 0 经验）": "",
+  "// Furniture = 可摆放家具，首次摆放给 Exp": "",
+  "Levels": [
+    { "Level": 1, "Exp": 0 },
+    { "Level": 2, "Exp": 100 },
+    { "Level": 3, "Exp": 400 },
+    { "Level": 4, "Exp": 1000 }
+  ],
+  "Furniture": [
+    { "Id": 1, "Name": "木桌", "Exp": 100, "Slot": 1 },
+    { "Id": 2, "Name": "木椅", "Exp": 50,  "Slot": 1 },
+    { "Id": 3, "Name": "灯笼", "Exp": 80,  "Slot": 2 },
+    { "Id": 4, "Name": "花架", "Exp": 300, "Slot": 2 },
+    { "Id": 5, "Name": "屏风", "Exp": 500, "Slot": 3 }
+  ]
+}
