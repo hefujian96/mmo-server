@@ -69,6 +69,22 @@ internal static partial class Program
         buy.Mail.Id = proceeds.Id;
         CheckEq("MySQL 固定价成交", ErrorCode.Ok, assets.Settle(buyer, buy, "sale"));
         Check("买家只扣 100，旧资产缓存不覆盖位置", repo.Load(buyer).Coin == 200 && repo.Load(buyer).MapId == 9);
+        // 进度/位置的版本守卫：先写新版本，再写"重试的旧快照"，数据库必须保留新值
+        var newer = DataChange.ForProgress(buyer, 5, 500);
+        var older = DataChange.ForProgress(buyer, 3, 300);
+        older.Version = newer.Version - 1;
+        writer.Write(new[] { newer });
+        writer.Write(new[] { older });
+        Check("旧进度不会覆盖新进度", Read($"SELECT progressVersion FROM player WHERE id={buyer}") == newer.Version &&
+            Read($"SELECT exp FROM player WHERE id={buyer}") == 500);
+
+        var newPos = DataChange.ForPosition(buyer, 9, 100, 200);
+        var oldPos = DataChange.ForPosition(buyer, 1, 1, 2);
+        oldPos.Version = newPos.Version - 1;
+        writer.Write(new[] { newPos });
+        writer.Write(new[] { oldPos });
+        Check("旧位置不会覆盖新位置", Read($"SELECT posVersion FROM player WHERE id={buyer}") == newPos.Version &&
+            Read($"SELECT posX FROM player WHERE id={buyer}") == 100 && Read($"SELECT mapId FROM player WHERE id={buyer}") == 9);
         Check("重复成交不再扣钱", assets.Settle(buyer, buy, "retry") != ErrorCode.Ok && repo.Load(buyer).Coin == 200);
         var restored = new GlobalDb(cs).LoadMails(1);
         Check("重载卖家附件", restored.Single(m => m.Id == id).Coin == 95);

@@ -41,6 +41,15 @@ public sealed class RpcLineReleaseReq : IMessage
     [ProtoMember(2)] public bool Entered { get; set; }
 }
 
+[ProtoContract]
+public sealed class RpcLineUnregisterReq : IMessage
+{
+    /// <summary>要摘除的场景键（0 = 摘除本进程全部，由 Line 按 Host/Port 匹配）。</summary>
+    [ProtoMember(1)] public long SceneKey { get; set; }
+    [ProtoMember(2)] public string Host { get; set; } = "";
+    [ProtoMember(3)] public int Port { get; set; }
+}
+
 /// <summary>分配结果：Code=0 表示成功。</summary>
 [ProtoContract]
 public sealed class RpcLineAssignResp : IMessage

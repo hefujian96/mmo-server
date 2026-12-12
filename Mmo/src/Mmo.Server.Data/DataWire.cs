@@ -82,6 +82,9 @@ public sealed class DataChangeWire
     [ProtoMember(13)] public long[] EquipInstanceIds { get; set; }
     [ProtoMember(14)] public RpcTradeSettlement Settlement { get; set; }
     [ProtoMember(15)] public long? ExpectedCoin { get; set; }
+
+    /// <summary>进度/位置的单调版本（旧版本写入会被 SQL 丢弃）。</summary>
+    [ProtoMember(16)] public long Version { get; set; }
 }
 
 [ProtoContract]
@@ -100,6 +103,7 @@ public static class DataWireConvert
             Kind = (byte)c.Kind,
             Key = c.Key,
             OwnerId = c.OwnerId,
+            Version = c.Version,
         };
 
         switch (c.Kind)
@@ -271,6 +275,7 @@ public static class DataWireConvert
                     MapId = w.MapId,
                     X = w.X,
                     Z = w.Z,
+                    Version = w.Version,
                 };
 
             case DataChangeKind.UpdateProgress:
@@ -280,6 +285,7 @@ public static class DataWireConvert
                     Key = w.Key,
                     Level = w.Level,
                     Exp = w.Exp,
+                    Version = w.Version,
                 };
 
             case DataChangeKind.UpsertEquip:

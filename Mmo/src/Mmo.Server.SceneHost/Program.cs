@@ -53,6 +53,7 @@ internal static class Program
     private static SceneDownlink _downlink;
     private static RpcServer _rpc;
     private static BaseEgress _baseEgress;
+    private static volatile bool _shuttingDown;
 
     private static Task<PickupOutcome?> BeginPickup(PickupOrder order)
     {
@@ -199,11 +200,24 @@ internal static class Program
 
         Log.Info($"[scene] 端口 {_scenePort} 运行 {_scenes.Count} 条线 capacity={_capacity} advertise={_advertiseHost}");
         Log.Info("================ 启动完成 ================");
+        // 自测钩子：MMO_SCENE_SHUTDOWN_AFTER_MS=3000 时走一次**优雅关闭**（摘线路→停 RPC→停调度→排空 egress），
+        // 用于验证停服排空；线上不设置该变量时行为不变。
+        int autoShutdownMs = EnvInt("MMO_SCENE_SHUTDOWN_AFTER_MS", 0);
+        if (autoShutdownMs > 0)
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(autoShutdownMs).ConfigureAwait(false);
+                Log.Info($"[scene] 自动关闭（自测钩子 {autoShutdownMs}ms）");
+                Shutdown();
+                Environment.Exit(0);
+            });
+        }
 
         // 向 Line 服务注册 + 续约（每 2 秒）
         _ = Task.Run(async () =>
         {
-            while (true)
+            while (!_shuttingDown)
             {
                 try
                 {
@@ -300,11 +314,48 @@ internal static class Program
 
     private static void Shutdown()
     {
+        if (_shuttingDown) return;
+        _shuttingDown = true;
         Log.Info("[scene] 正在关闭…");
+
+        // ① 先摘线路：网关立刻停止把新玩家分配到本进程（不等 15s TTL）
+        try { UnregisterLinesAsync().GetAwaiter().GetResult(); } catch (Exception ex) { Log.Warn($"[line] 摘除线路失败：{ex.Message}"); }
+
+        // ② 停止接收与帧循环：此后没有新的业务变更
         try { _rpc?.Dispose(); } catch { }
         try { _scheduler?.Dispose(); } catch { }
+
+        // ③ 排空场景 → Base 的关键回调（经验/位置/拾取），最多等 5 秒
+        try
+        {
+            int left = _baseEgress.StopAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            if (left > 0) Log.Error($"[scene] BaseEgress 未排空，剩余 {left} 条（停服丢失风险）");
+            else Log.Info("[scene] BaseEgress 已排空");
+        }
+        catch (Exception ex) { Log.Warn($"[scene] 排空 BaseEgress 失败：{ex.Message}"); }
+
+        // ④ 最后停下行（把已编码的包尽力发出去）
         try { _downlink?.Dispose(); } catch { }
+
         Log.Info("[scene] 关闭完成");
+    }
+
+    /// <summary>向 Line 摘除本进程托管的所有线路（停服时调用，失败可忽略）。</summary>
+    private static async Task UnregisterLinesAsync()
+    {
+        foreach (var e in _scenes.Values)
+        {
+            try
+            {
+                await RpcClient.For("line").CallAsync(RpcMethod.LineUnregister, new RpcLineUnregisterReq
+                {
+                    SceneKey = e.Key,
+                    Host = _advertiseHost,
+                    Port = _scenePort,
+                }, 1000, idempotent: false, opId: "").ConfigureAwait(false);
+            }
+            catch (Exception ex) { Log.Warn($"[line] 摘除 key=0x{e.Key:X} 失败：{ex.Message}"); }
+        }
     }
 
     // =================================================================

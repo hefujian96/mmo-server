@@ -122,18 +122,22 @@ VALUES (@command, @entry, @tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
                     break;
 
                 case DataChangeKind.UpdatePosition:
-                    cmd.CommandText = "UPDATE player SET mapId=@map, posX=@x, posZ=@z, updatedAt=@t WHERE id=@id";
+                    // 版本比较：旧快照（重试/回刷）不会把新位置覆盖掉
+                    cmd.CommandText = "UPDATE player SET mapId=@map, posX=@x, posZ=@z, posVersion=@v, updatedAt=@t WHERE id=@id AND posVersion<@v";
                     cmd.Parameters.AddWithValue("@map", c.MapId);
                     cmd.Parameters.AddWithValue("@x", c.X);
                     cmd.Parameters.AddWithValue("@z", c.Z);
+                    cmd.Parameters.AddWithValue("@v", c.Version);
                     cmd.Parameters.AddWithValue("@t", Now());
                     cmd.Parameters.AddWithValue("@id", c.Key);
                     break;
 
                 case DataChangeKind.UpdateProgress:
-                    cmd.CommandText = "UPDATE player SET level=@lv, exp=@exp, updatedAt=@t WHERE id=@id";
+                    // 版本比较：旧进度（重试/回刷）不会把新进度覆盖掉
+                    cmd.CommandText = "UPDATE player SET level=@lv, exp=@exp, progressVersion=@v, updatedAt=@t WHERE id=@id AND progressVersion<@v";
                     cmd.Parameters.AddWithValue("@lv", c.Level);
                     cmd.Parameters.AddWithValue("@exp", c.Exp);
+                    cmd.Parameters.AddWithValue("@v", c.Version);
                     cmd.Parameters.AddWithValue("@t", Now());
                     cmd.Parameters.AddWithValue("@id", c.Key);
                     break;

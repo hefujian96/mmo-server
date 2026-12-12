@@ -135,48 +135,37 @@ public sealed class DungeonService : IDisposable
 
         string opId = RpcCodec.MakeOpId(pid, 0, trace ?? "");
 
-        // 发奖：任一失败就**回滚 settled**，玩家可以重试（否则这次副本次数白进）
-        bool rewardOk = true;
-
-        if (d.RewardCoin > 0)
+        // 金币 + 经验走 Base 的**一次原子提交**：要么都到账，要么都没到账，
+        // 不会再出现"金币成功、经验失败 → 回滚 settled → 重试时金币又发一次"。
+        int rewardCode;
+        try
         {
-            try
-            {
-                var envCoin = await RpcClient.For("base")
-                    .CallAsync(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = d.RewardCoin, Reason = "dungeon_clear" }, opId: opId)
-                    .ConfigureAwait(false);
+            var envReward = await RpcClient.For("base")
+                .CallAsync(RpcMethod.GrantReward,
+                    new RpcGrantRewardReq { Coin = d.RewardCoin, Exp = d.RewardExp, Reason = "dungeon_clear" },
+                    opId: opId)
+                .ConfigureAwait(false);
 
-                int code = envCoin?.Payload != null ? RpcCodec.Deserialize<RpcAck>(envCoin.Payload).Code : ErrorCode.SystemErr;
-                if (code != ErrorCode.Ok) rewardOk = false;
-            }
-            catch (Exception ex) { Log.Warn($"[dungeon] 发金币失败 pid={pid}: {ex.Message}"); rewardOk = false; }
+            rewardCode = envReward?.Payload != null
+                ? RpcCodec.Deserialize<RpcAck>(envReward.Payload).Code
+                : ErrorCode.SystemErr;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[dungeon] 发奖异常 pid={pid}: {ex.Message}");
+            rewardCode = ErrorCode.SystemErr;
         }
 
-        if (rewardOk && d.RewardExp > 0)
-        {
-            try
-            {
-                var envExp = await RpcClient.For("base")
-                    .CallAsync(RpcMethod.GainExp, new RpcGainExpReq { Exp = (int)d.RewardExp }, opId: opId)
-                    .ConfigureAwait(false);
-
-                int expCode = envExp?.Payload != null ? RpcCodec.Deserialize<RpcAck>(envExp.Payload).Code : ErrorCode.SystemErr;
-                if (expCode != ErrorCode.Ok) rewardOk = false;
-            }
-            catch (Exception ex) { Log.Warn($"[dungeon] 发经验失败 pid={pid}: {ex.Message}"); rewardOk = false; }
-        }
-
-        if (!rewardOk)
+        if (rewardCode != ErrorCode.Ok)
         {
             if (!_db.TryUnsettle(pid, d.Id)) Interlocked.Increment(ref _dbFail);
             Interlocked.Increment(ref _rewardFail);
 
-            Log.Error($"[dungeon] 结算发奖失败，已回滚 settled pid={pid} dungeon={d.Id} —— 玩家可重试");
+            Log.Error($"[dungeon] 结算发奖失败 code={rewardCode}，已回滚 settled pid={pid} dungeon={d.Id} —— 玩家可重试");
             return Ok(new ResDungeonSettle { Code = ErrorCode.SystemErr, Message = "发奖失败，请重试" });
         }
 
         Interlocked.Increment(ref _settles);
-
         return Ok(new ResDungeonSettle
         {
             Code = ErrorCode.Ok,

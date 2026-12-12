@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Mmo.Core.Actor;
 using Mmo.Core.Timing;
+using Mmo.Server.Data;
 using Mmo.Server.Scene;
 using Mmo.Shared.Common;
 using Mmo.Shared.Concurrency;
@@ -135,5 +136,27 @@ internal static partial class Program
         Enter(11);
         Invoke("ResolvePickups", now + 30200);
         Check("接管后旧拾取结果只结算不发给新会话", world.DropCount == 0 && queued.Count(it => it.MsgId == Msg.ResPickup) == before);
+    }
+    private static void TestVersionedProgress()
+    {
+        long a = VersionClock.Next(), b = VersionClock.Next(), c = VersionClock.Next();
+        Check("版本时钟严格递增", b > a && c > b);
+
+        var p1 = DataChange.ForProgress(42, 10, 1000);
+        var p2 = DataChange.ForProgress(42, 11, 2000);
+        Check("进度变更带版本且递增", p1.Version > 0 && p2.Version > p1.Version);
+
+        var pos1 = DataChange.ForPosition(42, 1, 1, 2);
+        var pos2 = DataChange.ForPosition(42, 1, 3, 4);
+        Check("位置变更带版本且递增", pos1.Version > 0 && pos2.Version > pos1.Version);
+
+        // 线格式往返必须保留版本（RemoteDataWriter / DataHost 路径）
+        var wire = DataWireConvert.ToWire(p2);
+        var back = DataWireConvert.FromWire(wire);
+        Check("线格式保留进度版本", wire.Version == p2.Version && back.Version == p2.Version);
+
+        var pwire = DataWireConvert.ToWire(pos2);
+        var pback = DataWireConvert.FromWire(pwire);
+        Check("线格式保留位置版本", pwire.Version == pos2.Version && pback.Version == pos2.Version);
     }
 }

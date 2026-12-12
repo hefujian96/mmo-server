@@ -70,6 +70,22 @@ internal sealed class BaseEgress
         }
     }
 
+    /// <summary>队列里还没被取走的任务数。</summary>
+    public int Pending => _queue.Reader.Count;
+
+    /// <summary>
+    /// 停服排空：不再接新任务，等 worker 把队列跑完（最多 timeout）。
+    /// <para>返回仍未完成的任务数；0 表示已排空。</para>
+    /// </summary>
+    public async Task<int> StopAsync(TimeSpan timeout)
+    {
+        _queue.Writer.TryComplete();
+
+        var all = Task.WhenAll(_workers);
+        var done = await Task.WhenAny(all, Task.Delay(timeout)).ConfigureAwait(false);
+        return done == all ? 0 : _queue.Reader.Count;
+    }
+
     public string Stats =>
         $"posted={Interlocked.Read(ref _posted)} done={Interlocked.Read(ref _done)} " +
         $"dropped={Interlocked.Read(ref _dropped)} failed={Interlocked.Read(ref _failed)} " +

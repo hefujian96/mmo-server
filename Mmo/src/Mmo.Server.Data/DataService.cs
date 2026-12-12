@@ -39,6 +39,9 @@ public sealed class DataChange
     public AssetLogEntry Log;
     public RpcTradeSettlement Settlement;
 
+    /// <summary>单调版本（进度/位置用）：写库时 WHERE colversion < @v，旧快照不会覆盖新数据。</summary>
+    public long Version;
+
     // 轻量变更（位置/经验/装备）只带必要字段，不传整份 PlayerData
     public int MapId;
     public float X;
@@ -84,6 +87,7 @@ public sealed class DataChange
         MapId = mapId,
         X = x,
         Z = z,
+        Version = VersionClock.Next(),
     };
 
     public static DataChange ForProgress(long playerId, int level, long exp) => new()
@@ -92,6 +96,7 @@ public sealed class DataChange
         Key = playerId,
         Level = level,
         Exp = exp,
+        Version = VersionClock.Next(),
     };
 
     public static DataChange ForEquip(long playerId, IReadOnlyDictionary<EquipSlot, ItemInstance> equip)
@@ -400,5 +405,37 @@ public sealed class DataService : IDisposable
         if (Pending != 0) Console.Error.WriteLine($"[data] shutdown with {Pending} unconfirmed changes");
         _writeGate.Dispose();
         (_writer as IDisposable)?.Dispose();
+    }
+}
+/// <summary>
+/// 单调版本时钟：给"进度/位置"这类可被旧快照覆盖的数据打版本。
+/// <para>
+/// 取 <c>max(上次+1, 当前毫秒)</c>，跨进程重启也保持单调（除非系统时钟回拨）。
+/// 写库侧用 <c>WHERE progressVersion &lt; @v</c> 丢弃过期写入，因此重试/回刷不会把旧值写回去。
+/// </para>
+/// </summary>
+public static class VersionClock
+{
+    private static long _last;
+
+    public static long Next()
+    {
+        while (true)
+        {
+            long cur = Interlocked.Read(ref _last);
+            long next = Math.Max(cur + 1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (Interlocked.CompareExchange(ref _last, next, cur) == cur) return next;
+        }
+    }
+
+    /// <summary>测试用：把时钟推到至少 value。</summary>
+    public static void EnsureAbove(long value)
+    {
+        while (true)
+        {
+            long cur = Interlocked.Read(ref _last);
+            if (cur >= value) return;
+            if (Interlocked.CompareExchange(ref _last, value, cur) == cur) return;
+        }
     }
 }

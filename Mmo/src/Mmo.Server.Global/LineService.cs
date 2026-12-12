@@ -165,6 +165,23 @@ public sealed class LineService : IDisposable
                 e.Seats.Complete(req.PlayerId, env.SessionEpoch, req.Entered);
             return Ok(new RpcAck());
         });
+
+        // 场景停服：立即摘除本进程的线路，别让网关在 TTL 窗口里继续分配过来。
+        _rpc.Register(RpcMethod.LineUnregister, env =>
+        {
+            var req = RpcCodec.Deserialize<RpcLineUnregisterReq>(env.Payload);
+            int removed = 0;
+
+            foreach (var kv in _lines)
+            {
+                if (req.SceneKey != 0 && kv.Key != req.SceneKey) continue;
+                if (!string.IsNullOrEmpty(req.Host) && (kv.Value.Host != req.Host || kv.Value.Port != req.Port)) continue;
+                if (_lines.TryRemove(kv.Key, out _)) removed++;
+            }
+
+            Log.Info($"[line] 摘除线路 {removed} 条 host={req.Host} port={req.Port} key=0x{req.SceneKey:X}");
+            return Ok(new RpcAck());
+        });
     }
 
     private string DescribeSnapshot()

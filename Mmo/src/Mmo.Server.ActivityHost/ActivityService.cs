@@ -145,37 +145,35 @@ public sealed class ActivityService : IDisposable
         _rpc.Register(RpcMethod.ActivityList, _ => Ok(_cfg.ToRes()));
     }
 
-    /// <summary>发奖：Coin + 物品都走 Base（Activity 不碰资产）。返回 false 表示有一步失败。</summary>
+    /// <summary>
+    /// 发奖：金币 + 物品走 Base 的**一次原子提交**（GrantReward）。
+    /// <para>返回 false = 未确认到账，调用方必须撤销当日标记让玩家重试；不能用 PostAsync（发出即算成功）。</para>
+    /// </summary>
     private static async Task<bool> GrantAsync(long pid, long coin, int tid, int num, string reason, string trace)
     {
-        bool ok = true;
+        if (coin == 0 && (tid <= 0 || num <= 0)) return true;
+
         string opId = RpcCodec.MakeOpId(pid, 0, trace ?? "");
 
-        if (coin != 0)
+        try
         {
-            try
-            {
-                ok &= await RpcClient.For("base")
-                    .PostAsync(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = coin, Reason = reason }, opId: opId)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) { Log.Warn($"[activity] 发金币失败 pid={pid}: {ex.Message}"); ok = false; }
-        }
+            var env = await RpcClient.For("base")
+                .CallAsync(RpcMethod.GrantReward,
+                    new RpcGrantRewardReq { Coin = coin, Tid = tid, Num = num, Reason = reason }, opId: opId)
+                .ConfigureAwait(false);
 
-        if (tid > 0 && num > 0)
+            int code = env?.Payload != null ? RpcCodec.Deserialize<RpcAck>(env.Payload).Code : ErrorCode.SystemErr;
+            if (code == ErrorCode.Ok) return true;
+
+            Log.Warn($"[activity] 发奖失败 pid={pid} code={code} reason={reason}");
+            return false;
+        }
+        catch (Exception ex)
         {
-            try
-            {
-                ok &= await RpcClient.For("base")
-                    .PostAsync(RpcMethod.AddItem, new RpcAddItemReq { Tid = tid, Num = num, Reason = reason }, opId: opId)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) { Log.Warn($"[activity] 发物品失败 pid={pid}: {ex.Message}"); ok = false; }
+            Log.Warn($"[activity] 发奖异常 pid={pid}: {ex.Message}");
+            return false;
         }
-
-        return ok;
     }
-
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };
 }
 

@@ -58,6 +58,7 @@ internal static partial class Program
         TestChatSensitiveFilter();
         TestEquipStrengthen();
         TestDataDelivery();
+        TestVersionedProgress();
         TestAssetCommit();
         TestSceneIsolation();
         TestSessionTransfer().GetAwaiter().GetResult();

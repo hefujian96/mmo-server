@@ -454,4 +454,7 @@ public sealed class RpcGrantRewardReq : IMessage
     [ProtoMember(2)] public int Tid { get; set; }
     [ProtoMember(3)] public int Num { get; set; }
     [ProtoMember(4)] public string Reason { get; set; } = "";
+
+    /// <summary>经验（副本结算用：金币+物品+经验一次提交）。</summary>
+    [ProtoMember(5)] public long Exp { get; set; }
 }

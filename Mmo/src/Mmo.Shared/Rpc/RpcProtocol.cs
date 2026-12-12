@@ -297,6 +297,9 @@ public enum RpcMethod : int
     LineReport = 7003,
     /// <summary>释放分配（当前无状态，保留用于将来粘性/统计）。</summary>
     LineRelease = 7004,
+
+    /// <summary>场景停服：立即摘除本进程托管的所有线路（不等 TTL 过期）。</summary>
+    LineUnregister = 7005,
 }
 
 /// <summary>

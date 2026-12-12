@@ -40,13 +40,17 @@ internal sealed class AssetDraft
     public int Settle(long playerId, RpcTradeSettlement op, string traceId)
     {
         if (op == null || !op.ValidFor(playerId)) return ErrorCode.InvalidParam;
-        return ApplyReward(playerId, op.Coin, op.Tid, op.Num, op.Reason, traceId, op);
+        return ApplyReward(playerId, op.Coin, op.Tid, op.Num, 0, op.Reason, traceId, op);
     }
 
     public int ApplyReward(long playerId, long coin, int tid, int num, string reason, string traceId)
-        => ApplyReward(playerId, coin, tid, num, reason, traceId, null);
+        => ApplyReward(playerId, coin, tid, num, 0, reason, traceId, null);
 
-    private int ApplyReward(long playerId, long coin, int tid, int num, string reason, string traceId,
+    /// <summary>金币 + 物品 + 经验同一次提交（副本结算用：不允许金币成功、经验失败）。</summary>
+    public int ApplyReward(long playerId, long coin, int tid, int num, long exp, string reason, string traceId)
+        => ApplyReward(playerId, coin, tid, num, exp, reason, traceId, null);
+
+    private int ApplyReward(long playerId, long coin, int tid, int num, long exp, string reason, string traceId,
                             RpcTradeSettlement settlement)
     {
         if (tid < 0 || num < 0 || (tid == 0) != (num == 0)) return ErrorCode.InvalidParam;
@@ -70,6 +74,11 @@ internal sealed class AssetDraft
             p.AddCoin(coin);
             changes.Add(DataChange.ForPlayer(p, p.Coin - coin));
             changes.Add(DataChange.ForLog(AssetLogEntry.Coin(traceId, playerId, coin, reason)));
+        }
+        if (exp > 0)
+        {
+            p.Exp += exp;
+            changes.Add(DataChange.ForProgress(playerId, p.Level, p.Exp));
         }
         return changes.Count == 0 ? ErrorCode.Ok : Stage(changes.ToArray());
     }
@@ -225,7 +234,7 @@ internal sealed class AssetDraft
             case RpcMethod.GrantReward:
             {
                 var req = RpcCodec.Deserialize<RpcGrantRewardReq>(env.Payload);
-                code = ApplyReward(pid, req.Coin, req.Tid, req.Num, string.IsNullOrEmpty(req.Reason) ? "grant" : req.Reason, trace);
+                code = ApplyReward(pid, req.Coin, req.Tid, req.Num, req.Exp, string.IsNullOrEmpty(req.Reason) ? "grant" : req.Reason, trace);
                 return (code, new RpcAck { Code = code });
             }
             case RpcMethod.Equip:
