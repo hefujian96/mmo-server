@@ -33,6 +33,12 @@ public sealed class TradeService : IDisposable
 {
     private const int TaxPercent = 5;
 
+    /// <summary>竞拍默认时长（秒）。</summary>
+    private const int DefaultBidSeconds = 600;
+
+    /// <summary>每次加价幅度（当前价的百分比，至少 1 金币）。</summary>
+    private const int BidIncrementPercent = 5;
+
     private readonly Dictionary<long, Auction> _auctions = new();
     private readonly Dictionary<long, Mail> _mails = new();
 
@@ -86,7 +92,8 @@ public sealed class TradeService : IDisposable
                  $"邮件 {_mails.Count} 条（nextId={_nextMailId}）");
 
         // 过期清理：只在内存里删，DB 行保留（排障用）
-        _pruneTimer = new Timer(_ => PruneExpired(), null, 60_000, 60_000);
+        // 5 秒一次：邮件清理 + 竞拍到点结算（结算要尽量准点）
+        _pruneTimer = new Timer(_ => PruneExpired(), null, 5_000, 5_000);
     }
 
     public void Start() => _rpc.Start();
@@ -113,6 +120,7 @@ public sealed class TradeService : IDisposable
         _rpc.Register(RpcMethod.AuctionSell, env => GlobalRpc.HandleAsync<ReqAuctionSell>(env, AuctionSellAsync));
         _rpc.Register(RpcMethod.AuctionBuy, env => GlobalRpc.HandleAsync<ReqAuctionBuy>(env, AuctionBuyAsync));
         _rpc.Register(RpcMethod.AuctionCancel, env => GlobalRpc.HandleAsync<ReqAuctionCancel>(env, AuctionCancelAsync));
+        _rpc.Register(RpcMethod.AuctionBid, env => GlobalRpc.HandleAsync<ReqAuctionBid>(env, AuctionBidAsync));
 
         _rpc.Register(RpcMethod.MailList, env => GlobalRpc.HandleAsync<ReqMailList>(env, MailListAsync));
         _rpc.Register(RpcMethod.MailSend, env => GlobalRpc.HandleAsync<ReqMailSend>(env, MailSendAsync));
@@ -120,36 +128,93 @@ public sealed class TradeService : IDisposable
         _rpc.Register(RpcMethod.MailClaimAll, env => GlobalRpc.HandleAsync<ReqMailClaimAll>(env, MailClaimAllAsync));
     }
 
-    /// <summary>过期清理（内存）：过期未领的邮件、已领 7 天的邮件、过期拍卖标记下架。</summary>
-    private void PruneExpired()
+    /// <summary>
+    /// 定时任务（5 秒一次）：
+    /// ① 过期邮件清理（内存）；
+    /// ② **竞拍到点结算**：有出价 → 卖家收钱（扣税）+ 买家收物；无人出价 → 物品退回卖家。
+    /// <para>actor 内只改内存并产出快照，落库在 actor 外做。</para>
+    /// </summary>
+    private async void PruneExpired()
     {
-        _state.Post(() =>
+        try
         {
-            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            List<long> dead = null;
-
-            foreach (var kv in _mails)
+            var result = await _state.RunAsync(() =>
             {
-                var m = kv.Value;
-                bool expired = m.ExpireAt > 0 && m.ExpireAt < now;
-                bool claimedLongAgo = m.Status == 2 && m.CreatedAt > 0 && m.CreatedAt < now - 7 * 86400;
-                if (!expired && !claimedLongAgo) continue;
-                (dead ??= new List<long>()).Add(kv.Key);
-            }
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-            if (dead != null)
-                for (int i = 0; i < dead.Count; i++) _mails.Remove(dead[i]);
+                // ---- ① 邮件清理 ----
+                var deadMails = new List<long>();
 
-            foreach (var a in _auctions.Values)
-            {
-                if (a.Status == 0 && a.ExpireAt > 0 && a.ExpireAt < now) a.Status = 3;
-            }
+                foreach (var kv in _mails)
+                {
+                    var m = kv.Value;
+                    bool expired = m.ExpireAt > 0 && m.ExpireAt < now;
+                    bool claimedLongAgo = m.Status == 2 && m.CreatedAt > 0 && m.CreatedAt < now - 7 * 86400;
+                    if (!expired && !claimedLongAgo) continue;
+                    deadMails.Add(kv.Key);
+                }
 
-            if (dead != null) Log.Info($"[trade] 清理过期邮件 {dead.Count} 条（内存）");
-        });
+                for (int i = 0; i < deadMails.Count; i++) _mails.Remove(deadMails[i]);
+
+                // ---- ② 拍卖：一口价过期下架 / 竞拍到点结算 ----
+                var changed = new List<Auction>();
+                var newMails = new List<Mail>();
+
+                foreach (var a in _auctions.Values)
+                {
+                    if (a.Status != 0 || a.ExpireAt <= 0 || a.ExpireAt >= now) continue;
+
+                    if (a.Mode == 0)
+                    {
+                        a.Status = 3;              // 一口价过期下架
+                        changed.Add(a.Clone());
+                        continue;
+                    }
+
+                    if (a.CurBidder > 0)
+                    {
+                        long income = a.CurBid - a.CurBid * TaxPercent / 100;
+
+                        var toSeller = NewMail(a.SellerPid, 0, "竞拍成交",
+                            $"你的物品以 {a.CurBid} 金币成交", income, 0, 0, 0);
+                        var toBuyer = NewMail(a.CurBidder, a.SellerPid, "竞拍得标",
+                            $"你以 {a.CurBid} 金币竞得物品", 0, a.Tid, a.Num, a.InstanceId);
+
+                        _mails[toSeller.Id] = toSeller;
+                        _mails[toBuyer.Id] = toBuyer;
+                        newMails.Add(toSeller);
+                        newMails.Add(toBuyer);
+
+                        Log.Info($"[trade] 竞拍结算 auction={a.Id} winner={a.CurBidder} price={a.CurBid} tax={a.CurBid - income}");
+                    }
+                    else
+                    {
+                        var back = NewMail(a.SellerPid, 0, "竞拍流拍", "没有出价，物品已退回", 0, a.Tid, a.Num, a.InstanceId);
+                        _mails[back.Id] = back;
+                        newMails.Add(back);
+
+                        Log.Info($"[trade] 竞拍流拍 auction={a.Id}");
+                    }
+
+                    a.Status = 1;                  // 成交（有出价）或流拍（无出价）都退出在售
+                    changed.Add(a.Clone());
+                }
+
+                return (deadMails, changed, newMails);
+            }).ConfigureAwait(false);
+
+            for (int i = 0; i < result.changed.Count; i++) SaveAuctionTracked(result.changed[i]);
+            for (int i = 0; i < result.newMails.Count; i++) SaveMailTracked(result.newMails[i]);
+
+            if (result.deadMails.Count > 0)
+                Log.Info($"[trade] 清理过期邮件 {result.deadMails.Count} 条（内存）");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("[trade] 定时清理/竞拍结算失败", ex);
+        }
     }
 
-    /// <summary>actor 内改内存 → handler 线程同步落库 → 回包。</summary>
     private async Task<IMessage> RunStateAsync(Func<(IMessage resp, List<Action> io)> fn)
     {
         var (resp, io) = await _state.RunAsync(fn).ConfigureAwait(false);
@@ -224,6 +289,11 @@ public sealed class TradeService : IDisposable
                     Num = a.Num,
                     Price = a.Price,
                     ExpireAt = a.ExpireAt,
+                    Mode = a.Mode,
+                    CurBid = a.CurBid,
+                    BuyoutPrice = a.BuyoutPrice,
+                    MinNext = MinNextBid(a),
+                    BidCount = a.BidCount,
                 })
                 .ToArray();
 
@@ -234,6 +304,25 @@ public sealed class TradeService : IDisposable
     {
         if (req.Price <= 0)
             return new ResAuction { Code = ErrorCode.InvalidParam, Message = "价格非法" };
+
+        byte mode = req.Mode == 1 ? (byte)1 : (byte)0;
+
+        long buyout = 0;
+        int duration;
+
+        if (mode == 1)
+        {
+            // 竞价：price = 起拍价，buyout = 可选一口价，时长夹在 [10, 7200] 秒
+            if (req.BuyoutPrice > 0 && req.BuyoutPrice <= req.Price)
+                return new ResAuction { Code = ErrorCode.InvalidParam, Message = "一口价必须高于起拍价" };
+
+            buyout = req.BuyoutPrice;
+            duration = req.DurationSeconds <= 0 ? DefaultBidSeconds : Math.Clamp(req.DurationSeconds, 10, 7200);
+        }
+        else
+        {
+            duration = 48 * 3600;
+        }
 
         // 托管：物品从卖家背包原子扣走（在 Base 里完成）—— actor 之外
         var escrowResp = await CallBaseAsync(RpcMethod.EscrowItem, new RpcEscrowReq { InstanceId = req.InstanceId }, pid).ConfigureAwait(false);
@@ -266,7 +355,9 @@ public sealed class TradeService : IDisposable
                     Num = escrowNum <= 0 ? 1 : escrowNum,
                     Price = req.Price,
                     Status = 0,
-                    ExpireAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 48 * 3600,
+                    ExpireAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + duration,
+                    Mode = mode,
+                    BuyoutPrice = buyout,
                 };
 
                 _auctions[a.Id] = a;
@@ -318,6 +409,179 @@ public sealed class TradeService : IDisposable
             Log.Error($"[trade] 补偿失败！pid={pid} tid={tid} num={num} code={code}（{reason}）—— 需要人工补发");
         }
     }
+
+    /// <summary>下一次出价的最小值：首次 = 起拍价；之后 = 当前价 + max(1, 5%)。</summary>
+    private static long MinNextBid(Auction a)
+    {
+        long inc = Math.Max(1L, a.CurBid * BidIncrementPercent / 100);
+        return Math.Max(a.Price, a.CurBid + inc);
+    }
+
+    private sealed class BidPlan
+    {
+        public int Code;
+        public string Message = "";
+        public long Price;
+        public long PrevBidder;
+        public long PrevBid;
+    }
+
+    private sealed class BidApply
+    {
+        public bool Ok;
+        public int Code;
+        public string Message = "";
+        public Auction Snapshot;
+        public long PrevBidder;
+        public long PrevBid;
+        public bool BoughtOut;
+        public Mail[] Mails;
+        public long EndAt;
+    }
+
+    /// <summary>
+    /// 出价。金币在出价时**从买家扣除（冻结）**：
+    /// 被超越 → 退回上一位出价人；成交 → 卖家收钱（扣税）；被抢先/已结束 → 立刻退回自己。
+    /// 因此不存在"出价不付钱"或"结算时余额不足"的情况。
+    /// </summary>
+    private async Task<IMessage> AuctionBidAsync(long pid, ReqAuctionBid req)
+    {
+        // ① actor 内：只读校验
+        var plan = await _state.RunAsync(() =>
+        {
+            if (!_auctions.TryGetValue(req.AuctionId, out var a))
+                return new BidPlan { Code = ErrorCode.NotFound, Message = "拍卖不存在" };
+
+            if (a.Status != 0) return new BidPlan { Code = ErrorCode.AuctionSold, Message = "已结束" };
+            if (a.Mode != 1) return new BidPlan { Code = ErrorCode.InvalidParam, Message = "不是竞拍" };
+            if (a.SellerPid == pid) return new BidPlan { Code = ErrorCode.InvalidParam, Message = "不能拍自己的" };
+
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (a.ExpireAt <= now) return new BidPlan { Code = ErrorCode.AuctionSold, Message = "已结束" };
+
+            long min = MinNextBid(a);
+            if (req.Price < min) return new BidPlan { Code = ErrorCode.InvalidParam, Message = $"出价太低，至少 {min}" };
+
+            return new BidPlan { Code = 0, Price = req.Price, PrevBidder = a.CurBidder, PrevBid = a.CurBid };
+        }).ConfigureAwait(false);
+
+        if (plan.Code != ErrorCode.Ok)
+            return new ResAuctionBid { Code = plan.Code, AuctionId = req.AuctionId, Message = plan.Message };
+
+        // ② actor 外：冻结出价金币
+        if (!await EscrowCoinAsync(pid, plan.Price, "auction_bid").ConfigureAwait(false))
+            return new ResAuctionBid { Code = ErrorCode.NotEnoughCoin, AuctionId = req.AuctionId, Message = "金币不足" };
+
+        // ③ actor 内：应用出价（再校验一次，可能被别人抢先），产出快照/邮件/待退款人
+        var apply = await _state.RunAsync(() =>
+        {
+            if (!_auctions.TryGetValue(req.AuctionId, out var a) || a.Status != 0 || a.Mode != 1)
+                return new BidApply { Ok = false, Code = ErrorCode.AuctionSold, Message = "已结束" };
+
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (a.ExpireAt <= now)
+                return new BidApply { Ok = false, Code = ErrorCode.AuctionSold, Message = "已结束" };
+
+            if (req.Price < MinNextBid(a))
+                return new BidApply { Ok = false, Code = ErrorCode.InvalidParam, Message = "出价被抢先，请刷新" };
+
+            long prevBidder = a.CurBidder, prevBid = a.CurBid;
+
+            a.CurBid = req.Price;
+            a.CurBidder = pid;
+            a.BidCount++;
+
+            bool buyout = a.BuyoutPrice > 0 && req.Price >= a.BuyoutPrice;
+            Mail[] mails = null;
+
+            if (buyout)
+            {
+                long income = a.CurBid - a.CurBid * TaxPercent / 100;
+
+                var toSeller = NewMail(a.SellerPid, 0, "竞拍成交",
+                    $"你的物品以 {a.CurBid} 金币成交（一口价）", income, 0, 0, 0);
+                var toBuyer = NewMail(pid, a.SellerPid, "竞拍得标",
+                    $"你以 {a.CurBid} 金币竞得物品", 0, a.Tid, a.Num, a.InstanceId);
+
+                _mails[toSeller.Id] = toSeller;
+                _mails[toBuyer.Id] = toBuyer;
+                mails = new[] { toSeller, toBuyer };
+                a.Status = 1;
+            }
+
+            return new BidApply
+            {
+                Ok = true,
+                Snapshot = a.Clone(),
+                PrevBidder = prevBidder,
+                PrevBid = prevBid,
+                BoughtOut = buyout,
+                Mails = mails,
+                EndAt = a.ExpireAt,
+            };
+        }).ConfigureAwait(false);
+
+        if (!apply.Ok)
+        {
+            // 抢输/已结束：把刚冻结的金币退回自己
+            await RefundCoinAsync(pid, plan.Price, "auction_bid_refund").ConfigureAwait(false);
+            return new ResAuctionBid { Code = apply.Code, AuctionId = req.AuctionId, Message = apply.Message };
+        }
+
+        // ④ actor 外：落库 + 退上一位出价人
+        if (!_db.SaveAuction(apply.Snapshot)) Interlocked.Increment(ref _dbFail);
+
+        if (apply.Mails != null)
+            for (int i = 0; i < apply.Mails.Length; i++) SaveMailTracked(apply.Mails[i]);
+
+        if (apply.PrevBidder > 0 && apply.PrevBid > 0)
+            await RefundCoinAsync(apply.PrevBidder, apply.PrevBid, "auction_outbid").ConfigureAwait(false);
+
+        Interlocked.Increment(ref _auctionOps);
+
+        return new ResAuctionBid
+        {
+            Code = 0,
+            AuctionId = req.AuctionId,
+            CurBid = apply.Snapshot.CurBid,
+            MinNext = MinNextBid(apply.Snapshot),
+            EndAt = apply.EndAt,
+            BoughtOut = apply.BoughtOut,
+        };
+    }
+
+    /// <summary>冻结金币（扣款）。返回 false = 余额不足或服务异常。</summary>
+    private static async Task<bool> EscrowCoinAsync(long pid, long amount, string reason)
+    {
+        if (amount <= 0) return true;
+
+        var env = await CallBaseAsync(RpcMethod.AddCoin,
+            new RpcAddCoinReq { Delta = -amount, Reason = reason }, pid).ConfigureAwait(false);
+
+        return AckOk(env);
+    }
+
+    /// <summary>退回冻结金币。失败必须记 Error（等于吞了玩家的钱）。</summary>
+    private async Task RefundCoinAsync(long pid, long amount, string reason)
+    {
+        if (amount <= 0) return;
+
+        var env = await CallBaseAsync(RpcMethod.AddCoin,
+            new RpcAddCoinReq { Delta = amount, Reason = reason }, pid).ConfigureAwait(false);
+
+        if (AckOk(env))
+        {
+            Interlocked.Increment(ref _refunds);
+        }
+        else
+        {
+            Interlocked.Increment(ref _compensations);
+            Log.Error($"[trade] 退冻结金币失败 pid={pid} amount={amount}（{reason}）—— 需要人工补发");
+        }
+    }
+
+    private static bool AckOk(RpcEnvelope env)
+        => env?.Payload != null && RpcCodec.Deserialize<RpcAck>(env.Payload).Code == ErrorCode.Ok;
 
     private async Task<IMessage> AuctionBuyAsync(long pid, ReqAuctionBuy req)
     {

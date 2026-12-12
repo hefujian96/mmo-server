@@ -220,6 +220,8 @@ public static class GlobalCmd
     public const ushort ReqAuctionBuy = 104;
     public const ushort ResAuctionBuy = 105;
     public const ushort ReqAuctionCancel = 106;
+    public const ushort ReqAuctionBid = 108;
+    public const ushort ResAuctionBid = 109;
     public const ushort ResAuctionCancel = 107;
 
     // Rank
@@ -405,6 +407,8 @@ public static class Msg
     public static readonly uint ReqAuctionBuy = MsgId.Make(Module.Trade, GlobalCmd.ReqAuctionBuy);
     public static readonly uint ResAuctionBuy = MsgId.Make(Module.Trade, GlobalCmd.ResAuctionBuy);
     public static readonly uint ReqAuctionCancel = MsgId.Make(Module.Trade, GlobalCmd.ReqAuctionCancel);
+    public static readonly uint ReqAuctionBid = MsgId.Make(Module.Trade, GlobalCmd.ReqAuctionBid);
+    public static readonly uint ResAuctionBid = MsgId.Make(Module.Trade, GlobalCmd.ResAuctionBid);
     public static readonly uint ResAuctionCancel = MsgId.Make(Module.Trade, GlobalCmd.ResAuctionCancel);
 
     public static readonly uint ReqRankTop = MsgId.Make(Module.Rank, GlobalCmd.ReqRankTop);

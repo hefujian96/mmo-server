@@ -206,6 +206,8 @@ public sealed class MessageRegistry
         r.Add(Msg.ReqAuctionBuy, typeof(ReqAuctionBuy));
         r.Add(Msg.ResAuctionBuy, typeof(ResAuction));
         r.Add(Msg.ReqAuctionCancel, typeof(ReqAuctionCancel));
+        r.Add(Msg.ReqAuctionBid, typeof(ReqAuctionBid));
+        r.Add(Msg.ResAuctionBid, typeof(ResAuctionBid));
         r.Add(Msg.ResAuctionCancel, typeof(ResAuction));
 
         r.Add(Msg.ReqRankTop, typeof(ReqRankTop));

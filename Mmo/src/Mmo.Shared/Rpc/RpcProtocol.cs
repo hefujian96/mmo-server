@@ -131,6 +131,9 @@ public enum RpcMethod : int
     AuctionBuy = 403,
     AuctionCancel = 404,
 
+    /// <summary>竞价：出价（金币冻结，被超越退回）。</summary>
+    AuctionBid = 405,
+
     // ---- Trade: 邮件 ----
     MailList = 501,
     MailRead = 502,

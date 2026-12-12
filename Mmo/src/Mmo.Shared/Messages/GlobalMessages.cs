@@ -322,15 +322,69 @@ public sealed class AuctionItem
     [ProtoMember(5)] public int Num { get; set; }
     [ProtoMember(6)] public long Price { get; set; }
     [ProtoMember(7)] public long ExpireAt { get; set; }
+
+    // ---- 竞价（P2）----
+
+    /// <summary>0 一口价 / 1 竞价。</summary>
+    [ProtoMember(8)] public int Mode { get; set; }
+
+    /// <summary>当前最高价（竞价模式）。</summary>
+    [ProtoMember(9)] public long CurBid { get; set; }
+
+    /// <summary>竞价模式的一口价（0 = 没有）。</summary>
+    [ProtoMember(10)] public long BuyoutPrice { get; set; }
+
+    /// <summary>下一次出价的最小值（客户端直接拿来校验）。</summary>
+    [ProtoMember(11)] public long MinNext { get; set; }
+
+    [ProtoMember(12)] public int BidCount { get; set; }
 }
 
 [ProtoContract]
 public sealed class ReqAuctionSell : IMessage
 {
     [ProtoMember(1)] public long InstanceId { get; set; }
+
+    /// <summary>一口价模式 = 售价；竞价模式 = 起拍价。</summary>
     [ProtoMember(2)] public long Price { get; set; }
+
     [ProtoMember(3)] public int Tid { get; set; }
     [ProtoMember(4)] public int Num { get; set; }
+
+    /// <summary>0 一口价 / 1 竞价。</summary>
+    [ProtoMember(5)] public int Mode { get; set; }
+
+    /// <summary>竞价模式的一口价（0 = 没有，可被高于它的出价直接买断）。</summary>
+    [ProtoMember(6)] public long BuyoutPrice { get; set; }
+
+    /// <summary>竞价时长（秒）；0 = 服务端默认，服务端会夹在 [10, 7200]。</summary>
+    [ProtoMember(7)] public int DurationSeconds { get; set; }
+}
+
+/// <summary>出价（竞价模式）。金币会在出价时从买家扣除并冻结，被超越时自动退回。</summary>
+[ProtoContract]
+public sealed class ReqAuctionBid : IMessage
+{
+    [ProtoMember(1)] public long AuctionId { get; set; }
+    [ProtoMember(2)] public long Price { get; set; }
+}
+
+[ProtoContract]
+public sealed class ResAuctionBid : IMessage
+{
+    [ProtoMember(1)] public int Code { get; set; }
+    [ProtoMember(2)] public long AuctionId { get; set; }
+
+    /// <summary>当前最高价（本次出价成功就是自己出的价）。</summary>
+    [ProtoMember(3)] public long CurBid { get; set; }
+
+    [ProtoMember(4)] public long MinNext { get; set; }
+    [ProtoMember(5)] public long EndAt { get; set; }
+
+    /// <summary>是否被一口价直接买断成交。</summary>
+    [ProtoMember(6)] public bool BoughtOut { get; set; }
+
+    [ProtoMember(7)] public string Message { get; set; } = "";
 }
 
 [ProtoContract]

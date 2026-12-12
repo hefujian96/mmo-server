@@ -83,6 +83,7 @@ internal static class Program
         await TestHome(a, b);
         await TestConcurrency(a, b, tag, httpPort);
         await TestAuction(a, b);
+        await TestAuctionBid(a, b, tag, httpPort);
 
         Console.WriteLine("==================================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail} / 跳过 {_skip}");
@@ -1001,6 +1002,185 @@ internal static class Program
         Console.WriteLine();
     }
 
+    // ---------------------------------------------------------------- 拍卖竞价（P2）
+
+    private static async Task TestAuctionBid(TestClient a, TestClient b, string tag, int httpPort)
+    {
+        Console.WriteLine("【拍卖竞价】");
+
+        // 给 B 备足金币（出价会冻结扣款）
+        var mailB = await a.CallAsync<ResMail>(Msg.ReqMailSend,
+            new ReqMailSend { ToPid = b.PlayerId, Title = "竞价金币", Coin = 5000 });
+        Check("给 B 发竞价金币", mailB != null && mailB.Code == 0, $"code={mailB?.Code} {mailB?.Message}");
+
+        var claimB = await b.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll());
+        Check("B 领取竞价金币", claimB != null && claimB.Code == 0 && claimB.ClaimedCoin >= 5000,
+              $"code={claimB?.Code} coin={claimB?.ClaimedCoin} count={claimB?.ClaimedCount} {claimB?.Message}");
+
+        var bagB0 = await b.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        Check("B 余额已到账", bagB0 != null && bagB0.Coin >= 5000, $"coin={bagB0?.Coin}");
+
+        // ---- ① 上架一件竞价拍卖：起拍 100，一口价 500，30 秒 ----
+        var grant = await a.CallAsync<RpcAck>(Msg.ReqDebugGrantItem, new RpcAddItemReq { Tid = 5007, Num = 1 });
+        var bag = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        var item = bag?.Items?.FirstOrDefault(x => x.Tid == 5007 && x.EquipSlot == 0);
+
+        if (grant?.Code != 0 || item == null)
+        {
+            Skip("竞价：上架/出价/买断", "物品注入失败");
+            Console.WriteLine();
+            return;
+        }
+
+        var sell = await a.CallAsync<ResAuction>(Msg.ReqAuctionSell, new ReqAuctionSell
+        {
+            InstanceId = item.InstanceId,
+            Price = 100,
+            Mode = 1,
+            BuyoutPrice = 500,
+            DurationSeconds = 30,
+        });
+
+        Check("竞价上架成功", sell != null && sell.Code == 0, $"code={sell?.Code} {sell?.Message}");
+        long bidAuction = sell?.AuctionId ?? 0;
+
+        if (bidAuction == 0)
+        {
+            Console.WriteLine();
+            return;
+        }
+
+        // 拍卖列表里能看到竞价字段
+        var list = await a.CallAsync<ResAuction>(Msg.ReqAuctionList, new ReqAuctionList { Page = 1, PageSize = 50 });
+        var listed = list?.Items?.FirstOrDefault(x => x.AuctionId == bidAuction);
+        Check("列表带竞价信息", listed != null && listed.Mode == 1 && listed.CurBid == 0 && listed.MinNext == 100,
+              $"mode={listed?.Mode} cur={listed?.CurBid} min={listed?.MinNext}");
+
+        // ---- ② 出价规则 ----
+        var low = await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, new ReqAuctionBid { AuctionId = bidAuction, Price = 50 });
+        Check("低于起拍价被拒", low != null && low.Code != 0, $"code={low?.Code} {low?.Message}");
+
+        var self = await a.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, new ReqAuctionBid { AuctionId = bidAuction, Price = 100 });
+        Check("不能拍自己的", self != null && self.Code != 0, $"code={self?.Code} {self?.Message}");
+
+        var first = await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, new ReqAuctionBid { AuctionId = bidAuction, Price = 100 });
+        Check("首次出价成功", first != null && first.Code == 0, $"code={first?.Code} {first?.Message}");
+        Check("出价后当前价 = 100", first?.CurBid == 100, $"cur={first?.CurBid}");
+        Check("下次最低价 = 105", first?.MinNext == 105, $"min={first?.MinNext}");
+
+        var same = await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, new ReqAuctionBid { AuctionId = bidAuction, Price = 100 });
+        Check("低于加价幅度被拒", same != null && same.Code != 0, $"code={same?.Code} {same?.Message}");
+
+        // ---- ③ 一口价买断 ----
+        var buyout = await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, new ReqAuctionBid { AuctionId = bidAuction, Price = 500 });
+        Check("一口价买断成功", buyout != null && buyout.Code == 0 && buyout.BoughtOut,
+              $"code={buyout?.Code} boughtOut={buyout?.BoughtOut} {buyout?.Message}");
+
+        // ---- ④ 到期结算（10 秒后由 5 秒定时器结算） ----
+        var bag2 = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+        var item2 = bag2?.Items?.FirstOrDefault(x => x.Tid == 5006 && x.EquipSlot == 0);
+
+        if (item2 == null)
+        {
+            await a.CallAsync<RpcAck>(Msg.ReqDebugGrantItem, new RpcAddItemReq { Tid = 5006, Num = 1 });
+            bag2 = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+            item2 = bag2?.Items?.FirstOrDefault(x => x.Tid == 5006 && x.EquipSlot == 0);
+        }
+
+        if (item2 != null)
+        {
+            var sell2 = await a.CallAsync<ResAuction>(Msg.ReqAuctionSell, new ReqAuctionSell
+            {
+                InstanceId = item2.InstanceId,
+                Price = 200,
+                Mode = 1,
+                DurationSeconds = 10,
+            });
+
+            long auction2 = sell2?.AuctionId ?? 0;
+            Check("第二件竞价上架", sell2 != null && sell2.Code == 0, $"code={sell2?.Code}");
+
+            var bid2 = await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, new ReqAuctionBid { AuctionId = auction2, Price = 200 });
+            Check("第二件出价成功", bid2 != null && bid2.Code == 0, $"code={bid2?.Code} {bid2?.Message}");
+
+            Console.WriteLine("  [info] 等 16 秒让竞拍到期结算…");
+            await Task.Delay(16_000);
+
+            var mailsB = await b.CallAsync<ResMail>(Msg.ReqMailList, new ReqMailList());
+            Check("得标者收到『竞拍得标』邮件",
+                  mailsB?.Mails != null && mailsB.Mails.Any(m => m.Title == "竞拍得标"),
+                  string.Join(",", (mailsB?.Mails ?? Array.Empty<MailInfo>()).Select(m => m.Title).Take(6)));
+
+            var mailsA = await a.CallAsync<ResMail>(Msg.ReqMailList, new ReqMailList());
+            Check("卖家收到『竞拍成交』邮件",
+                  mailsA?.Mails != null && mailsA.Mails.Any(m => m.Title == "竞拍成交"),
+                  string.Join(",", (mailsA?.Mails ?? Array.Empty<MailInfo>()).Select(m => m.Title).Take(6)));
+        }
+
+        // ---- ⑤ 被超越时自动退回冻结金币（第三个玩家抬价） ----
+        using var c = new TestClient("gtc" + tag, httpPort);
+        if (await c.ConnectAsync())
+        {
+            await a.CallAsync<ResMail>(Msg.ReqMailSend,
+                new ReqMailSend { ToPid = c.PlayerId, Title = "竞价金币C", Coin = 5000 });
+            await c.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll());
+
+            var bag3 = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+            var item3 = bag3?.Items?.FirstOrDefault(x => x.Tid == 5009 && x.EquipSlot == 0);
+
+            if (item3 == null)
+            {
+                await a.CallAsync<RpcAck>(Msg.ReqDebugGrantItem, new RpcAddItemReq { Tid = 5009, Num = 1 });
+                bag3 = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+                item3 = bag3?.Items?.FirstOrDefault(x => x.Tid == 5009 && x.EquipSlot == 0);
+            }
+
+            if (item3 != null)
+            {
+                var sell3 = await a.CallAsync<ResAuction>(Msg.ReqAuctionSell, new ReqAuctionSell
+                {
+                    InstanceId = item3.InstanceId,
+                    Price = 300,
+                    Mode = 1,
+                    DurationSeconds = 30,
+                });
+
+                long auction3 = sell3?.AuctionId ?? 0;
+                Check("第三件竞价上架", sell3 != null && sell3.Code == 0, $"code={sell3?.Code}");
+
+                // B 先出 300（冻结），再确认余额减少
+                var bagBefore = await b.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+
+                var bidB = await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, new ReqAuctionBid { AuctionId = auction3, Price = 300 });
+                Check("B 出价 300", bidB != null && bidB.Code == 0, $"code={bidB?.Code} {bidB?.Message}");
+
+                var bagAfterBid = await b.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+                Check("出价后被冻结（余额减少 300）",
+                      bagAfterBid != null && bagBefore != null && bagAfterBid.Coin == bagBefore.Coin - 300,
+                      $"before={bagBefore?.Coin} after={bagAfterBid?.Coin}");
+
+                // C 抬到 315 → B 的 300 应该退回
+                var bidC = await c.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, new ReqAuctionBid { AuctionId = auction3, Price = 315 });
+                Check("C 抬价成功", bidC != null && bidC.Code == 0, $"code={bidC?.Code} {bidC?.Message}");
+
+                var bagRefund = await b.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
+                Check("被超越后退回冻结金币",
+                      bagRefund != null && bagAfterBid != null && bagRefund.Coin == bagAfterBid.Coin + 300,
+                      $"frozen={bagAfterBid?.Coin} refunded={bagRefund?.Coin}");
+            }
+            else
+            {
+                Skip("被超越后退回冻结金币", "物品注入失败");
+            }
+        }
+        else
+        {
+            Skip("被超越后退回冻结金币", "第三个客户端连接失败");
+        }
+
+        Console.WriteLine();
+    }
+
     // ---------------------------------------------------------------- 并发（限购 / 拍卖竞态 / 冷加载）
 
     private static async Task TestConcurrency(TestClient a, TestClient b, string tag, int httpPort)
@@ -1235,6 +1415,7 @@ internal sealed class TestClient : IDisposable
         [Msg.ReqAuctionSell] = Msg.ResAuctionSell,
         [Msg.ReqAuctionBuy] = Msg.ResAuctionBuy,
         [Msg.ReqAuctionCancel] = Msg.ResAuctionCancel,
+        [Msg.ReqAuctionBid] = Msg.ResAuctionBid,
         [Msg.ReqPullBackpack] = Msg.ResBackpack,
         [Msg.ReqDebugGrantItem] = Msg.ResDebugGrantItem,
     };

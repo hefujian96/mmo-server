@@ -79,6 +79,7 @@ public sealed partial class GatewayService
         [Msg.ReqAuctionSell]   = new() { Service = "trade", Method = RpcMethod.AuctionSell,   ResponseMsgId = Msg.ResAuctionSell,   ResponseType = typeof(ResAuction) },
         [Msg.ReqAuctionBuy]    = new() { Service = "trade", Method = RpcMethod.AuctionBuy,    ResponseMsgId = Msg.ResAuctionBuy,    ResponseType = typeof(ResAuction) },
         [Msg.ReqAuctionCancel] = new() { Service = "trade", Method = RpcMethod.AuctionCancel, ResponseMsgId = Msg.ResAuctionCancel, ResponseType = typeof(ResAuction) },
+        [Msg.ReqAuctionBid] = new() { Service = "trade", Method = RpcMethod.AuctionBid, ResponseMsgId = Msg.ResAuctionBid, ResponseType = typeof(ResAuctionBid) },
 
         // ---- 物品 ----
         [Msg.ReqPullBackpack] = new() { Service = "base", Method = RpcMethod.Backpack,    ResponseMsgId = Msg.ResBackpack,    ResponseType = typeof(ResBackpack), Idempotent = true },

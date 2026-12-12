@@ -22,6 +22,11 @@ param(
 $ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $PSScriptRoot
 
+# 机器上可能只装了更新版本的 .NET 运行时（例如只有 10.x/11.x）。
+# 让 net8.0 编译出来的程序向上滚动，否则子进程会以
+# "You must install .NET 8.0 runtime" 直接退出。
+$env:DOTNET_ROLL_FORWARD = 'LatestMajor'
+
 if ($Stop) {
     Get-Process "Mmo.Server.*" -ErrorAction SilentlyContinue | Stop-Process -Force
     Write-Host "[stack] all Mmo.Server.* stopped"

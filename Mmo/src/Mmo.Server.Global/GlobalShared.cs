@@ -95,15 +95,27 @@ public sealed class Auction
     public long InstanceId;
     public int Tid;
     public int Num;
+
+    /// <summary>一口价：售价；竞价：起拍价。</summary>
     public long Price;
+
     public byte Status;        // 0 在售 1 已售 2 下架 3 过期
-    public long ExpireAt;
+    public long ExpireAt;      // 一口价：下架时间；竞价：结束时间
+
+    // ---- 竞价（mode=1）----
+    public byte Mode;          // 0 一口价 1 竞价
+    public long BuyoutPrice;   // 一口价（0 = 没有）
+    public long CurBid;        // 当前最高价（对应金币已从出价人扣除/冻结）
+    public long CurBidder;     // 当前最高出价人（0 = 无人出价）
+    public int BidCount;
 
     /// <summary>快照（异步持久化用，避免与 actor 的后续修改竞争）。</summary>
     public Auction Clone() => new()
     {
         Id = Id, SellerPid = SellerPid, InstanceId = InstanceId, Tid = Tid,
         Num = Num, Price = Price, Status = Status, ExpireAt = ExpireAt,
+        Mode = Mode, BuyoutPrice = BuyoutPrice, CurBid = CurBid,
+        CurBidder = CurBidder, BidCount = BidCount,
     };
 }
 
@@ -716,7 +728,7 @@ ON DUPLICATE KEY UPDATE createdAt=createdAt";
         {
             using var conn = Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"SELECT id,sellerPid,instanceId,tid,num,price,status,expireAt
+            cmd.CommandText = @"SELECT id,sellerPid,instanceId,tid,num,price,status,expireAt,mode,buyoutPrice,curBid,curBidder,bidCount
 FROM auction ORDER BY id DESC LIMIT " + Math.Max(1, limit);
 
             using var r = cmd.ExecuteReader();
@@ -732,6 +744,11 @@ FROM auction ORDER BY id DESC LIMIT " + Math.Max(1, limit);
                     Price = r.GetInt64(5),
                     Status = r.GetByte(6),
                     ExpireAt = r.GetInt64(7),
+                    Mode = r.GetByte(8),
+                    BuyoutPrice = r.GetInt64(9),
+                    CurBid = r.GetInt64(10),
+                    CurBidder = r.GetInt64(11),
+                    BidCount = r.GetInt32(12),
                 });
             }
 
@@ -749,9 +766,10 @@ FROM auction ORDER BY id DESC LIMIT " + Math.Max(1, limit);
         {
             using var conn = Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"INSERT INTO auction (id,sellerPid,instanceId,tid,num,price,itemBucket,status,expireAt,createdAt)
-VALUES (@id,@s,@i,@t,@n,@p,@b,@st,@e,@c)
-ON DUPLICATE KEY UPDATE status=VALUES(status), price=VALUES(price)";
+            cmd.CommandText = @"INSERT INTO auction (id,sellerPid,instanceId,tid,num,price,itemBucket,status,expireAt,createdAt,mode,buyoutPrice,curBid,curBidder,bidCount)
+VALUES (@id,@s,@i,@t,@n,@p,@b,@st,@e,@c,@m,@bp,@cb,@cbd,@bc)
+ON DUPLICATE KEY UPDATE status=VALUES(status), price=VALUES(price),
+  curBid=VALUES(curBid), curBidder=VALUES(curBidder), bidCount=VALUES(bidCount)";
             cmd.Parameters.AddWithValue("@id", a.Id);
             cmd.Parameters.AddWithValue("@s", a.SellerPid);
             cmd.Parameters.AddWithValue("@i", a.InstanceId);
@@ -762,6 +780,11 @@ ON DUPLICATE KEY UPDATE status=VALUES(status), price=VALUES(price)";
             cmd.Parameters.AddWithValue("@st", a.Status);
             cmd.Parameters.AddWithValue("@e", a.ExpireAt);
             cmd.Parameters.AddWithValue("@c", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            cmd.Parameters.AddWithValue("@m", a.Mode);
+            cmd.Parameters.AddWithValue("@bp", a.BuyoutPrice);
+            cmd.Parameters.AddWithValue("@cb", a.CurBid);
+            cmd.Parameters.AddWithValue("@cbd", a.CurBidder);
+            cmd.Parameters.AddWithValue("@bc", a.BidCount);
             cmd.ExecuteNonQuery();
             return true;
         }
