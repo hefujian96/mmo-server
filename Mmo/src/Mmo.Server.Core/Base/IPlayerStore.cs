@@ -39,6 +39,9 @@ public interface IPlayerStore : IDisposable
     /// <summary>统计以某个前缀开头的每日记录数（例如本月签到天数用 "202612"）。</summary>
     int CountDaily(long playerId, string prefix);
 
+    /// <summary>撤销某个每日标记（发奖失败时回滚，让玩家可以重试）。</summary>
+    bool UnmarkDaily(long playerId, string dayKey);
+
     // ------------------------------------------------------------------
     //  异步查询
     //

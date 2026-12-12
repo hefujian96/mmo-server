@@ -134,7 +134,7 @@ internal static class Program
         _rpc.Register(RpcMethod.SelectPlayer, async env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
-            var r = await _base.SelectPlayerAsync(pid).ConfigureAwait(false);
+            var r = await _base.SelectPlayerAsync(pid, RpcCodec.AccOf(env.OpId)).ConfigureAwait(false);
             return Ok(new ResSelectPlayer
             {
                 Code = r.Code,

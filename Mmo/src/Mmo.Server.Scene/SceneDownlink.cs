@@ -80,9 +80,6 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>超过上限多少才触发一次裁剪（滞回）。避免"每插入一条都扫全表"。</summary>
     private const int OutboxTrimSlack = 64;
 
-    /// <summary>状态包手写编码用的临时长度数组（场景线程独占，复用）。</summary>
-    private int[] _stateSizeBuf = Array.Empty<int>();
-
     /// <summary>outbox 条目总数快照（场景线程写，日志线程读）。</summary>
     private int _statOutboxEntries;
 
@@ -110,11 +107,27 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>一级队列：场景线程写，flusher 读。</summary>
     private readonly ConcurrentQueue<GatewayPushItem> _queue = new();
 
-    /// <summary>玩家 → 待聚合的实体状态（场景线程独占）。</summary>
-    private readonly Dictionary<long, PlayerOutbox> _outbox = new();
-    private readonly List<long> _pruneBuf = new();
-    private long _lastPruneMs;
-    private int _pruneParity;
+    /// <summary>
+    /// 玩家 → 待聚合的实体状态。
+    /// <para>
+    /// **多线共享**：SceneHost 把同一个 downlink 注入所有 lane，多个 looper 会并发调 Stage*/Flush*。
+    /// 但玩家天然按场景分区（一个玩家只属于一条线），所以：
+    /// ① 容器用并发字典（只需要"字典本身"线程安全）；
+    /// ② 每个 PlayerOutbox / 裁剪缓冲 / 编码数组只被所属线的 looper 触碰。
+    /// </para>
+    /// </summary>
+    private readonly ConcurrentDictionary<long, PlayerOutbox> _outbox = new();
+
+    /// <summary>裁剪用的临时列表（每个 looper 线程各一份）。</summary>
+    [ThreadStatic] private static List<long> _pruneBufTls;
+    private static List<long> PruneBuf => _pruneBufTls ??= new List<long>(64);
+
+    /// <summary>状态包手写编码用的临时长度数组（每个 looper 线程各一份）。</summary>
+    [ThreadStatic] private static int[] _stateSizeBufTls;
+
+    /// <summary>兜底裁剪的时间戳/奇偶（每线程各一份，避免多线互相干扰）。</summary>
+    [ThreadStatic] private static long _lastPruneMsTls;
+    [ThreadStatic] private static int _pruneParityTls;
 
     private readonly byte[] _scratch = new byte[64 * 1024];
 
@@ -792,7 +805,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         }
 
         long now = Environment.TickCount64;
-        if (now - _lastPruneMs >= 5_000)
+        if (now - _lastPruneMsTls >= 5_000)
             PruneOutbox(now);
 
         foreach (var kv in _outbox)
@@ -808,10 +821,11 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             // 手写编码（protobuf-net 在这个包上约 30µs，手写 3~5µs）。
             // 状态包是下行编码的大头：1800 人时占场景帧 28%。
             // 先量长度 → 从池里租恰好大小的缓冲 → 直接编码进去（避免每包 new byte[]）。
-            int bodyLen = StatePacketWriter.Measure(states, count, serverTick, ref _stateSizeBuf);
+            ref int[] sizeBuf = ref _stateSizeBufTls;
+            int bodyLen = StatePacketWriter.Measure(states, count, serverTick, ref sizeBuf);
             var body = RentBody(BucketSize(bodyLen));
 
-            if (StatePacketWriter.Write(states, count, serverTick, ref _stateSizeBuf, body) != bodyLen)
+            if (StatePacketWriter.Write(states, count, serverTick, ref sizeBuf, body) != bodyLen)
             {
                 ReturnBody(body);
                 Interlocked.Increment(ref _encodeFailed);
@@ -848,7 +862,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>单个玩家一个窗口最多带几条战斗事件，防止极端群战把单包撑爆。</summary>
     private const int MaxCombatEventsPerFlush = 64;
 
-    private readonly Dictionary<long, List<CombatEventWire>> _combatBox = new();
+    private readonly ConcurrentDictionary<long, List<CombatEventWire>> _combatBox = new();
 
     private long _combatEvents;
     private long _combatPkts;
@@ -859,8 +873,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>暂存一条战斗事件给某个观察者。场景线程独占，不编码、不入队。</summary>
     public void StageCombat(long playerId, CombatEventWire wire)
     {
-        if (!_combatBox.TryGetValue(playerId, out var list))
-            _combatBox[playerId] = list = new List<CombatEventWire>(8);
+        var list = _combatBox.GetOrAdd(playerId, static _ => new List<CombatEventWire>(8));
 
         if (list.Count >= MaxCombatEventsPerFlush)
         {
@@ -892,8 +905,8 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>玩家离开场景：丢弃他的 outbox。</summary>
     public void ClearPlayer(long playerId)
     {
-        _outbox.Remove(playerId);
-        _combatBox.Remove(playerId);
+        _outbox.TryRemove(playerId, out _);
+        _combatBox.TryRemove(playerId, out _);
     }
 
     /// <summary>
@@ -910,7 +923,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     }
 
     /// <summary>
-    /// outbox 条目总数。**只能在场景线程调用**（会遍历 `_outbox`）。
+    /// outbox 条目总数（遍历并发字典是安全的快照语义）。
     /// 日志线程读的是 <see cref="_statOutboxEntries"/>（<see cref="FlushStates"/> 每 100ms 刷新）。
     /// </summary>
     private int OutboxEntries()
@@ -923,16 +936,17 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>单个玩家 outbox 超过上限时，优先淘汰不在 dirty 里的最旧条目。</summary>
     private void TrimOutbox(PlayerOutbox box)
     {
-        _pruneBuf.Clear();
+        var pruneBuf = PruneBuf;
+        pruneBuf.Clear();
         for (int s = 0; s < box.States.SlotCount; s++)
         {
-            if (box.States.Count - _pruneBuf.Count <= MaxOutboxStates) break;
+            if (box.States.Count - pruneBuf.Count <= MaxOutboxStates) break;
             if (!box.States.TryGetSlot(s, out long key, out var st)) continue;
-            if (st.Flags == 0) _pruneBuf.Add(key);
+            if (st.Flags == 0) pruneBuf.Add(key);
         }
 
-        for (int i = 0; i < _pruneBuf.Count; i++)
-            box.States.Remove(_pruneBuf[i]);
+        for (int i = 0; i < pruneBuf.Count; i++)
+            box.States.Remove(pruneBuf[i]);
     }
 
     /// <summary>
@@ -944,7 +958,9 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
         long cutoff = now - 10_000;
 
         // 分片：每次只扫一半玩家（全量约 10 秒覆盖一次），避免 5 秒一次的全表遍历尖峰
-        int parity = _pruneParity ^= 1;
+        int parity = _pruneParityTls ^= 1;
+
+        var pruneBuf = PruneBuf;
 
         foreach (var kv in _outbox)
         {
@@ -953,18 +969,18 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
             var box = kv.Value;
             if (box.States.Count == 0) continue;
 
-            _pruneBuf.Clear();
+            pruneBuf.Clear();
             for (int s = 0; s < box.States.SlotCount; s++)
             {
                 if (!box.States.TryGetSlot(s, out long key, out var st)) continue;
-                if (st.Flags == 0 && st.LastTouchedMs < cutoff) _pruneBuf.Add(key);
+                if (st.Flags == 0 && st.LastTouchedMs < cutoff) pruneBuf.Add(key);
             }
 
-            for (int i = 0; i < _pruneBuf.Count; i++)
-                box.States.Remove(_pruneBuf[i]);
+            for (int i = 0; i < pruneBuf.Count; i++)
+                box.States.Remove(pruneBuf[i]);
         }
 
-        _lastPruneMs = now;
+        _lastPruneMsTls = now;
     }
 
     /// <summary>清除回推路由（玩家离开/超时）。</summary>
@@ -972,8 +988,7 @@ public sealed class SceneDownlink : IClientDownlink, IDisposable
 
     private EntityState MarkDirty(long playerId, long worldId)
     {
-        if (!_outbox.TryGetValue(playerId, out var box))
-            _outbox[playerId] = box = new PlayerOutbox();
+        var box = _outbox.GetOrAdd(playerId, static _ => new PlayerOutbox());
 
         if (!box.States.TryGetValue(worldId, out var st))
         {

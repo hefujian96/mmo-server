@@ -43,10 +43,10 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
         };
     }
 
-    public async Task<SelectResult> SelectPlayerAsync(long playerId)
+    public async Task<SelectResult> SelectPlayerAsync(long playerId, long accountId = 0)
     {
         var resp = await Client.CallAsync(RpcMethod.SelectPlayer, new ReqSelectPlayer { PlayerId = playerId },
-            TimeoutMs, idempotent: true, opId: Op(playerId, 0, null)).ConfigureAwait(false);
+            TimeoutMs, idempotent: true, opId: Op(playerId, accountId, null)).ConfigureAwait(false);
 
         var r = RpcCodec.Deserialize<ResSelectPlayer>(resp.Payload);
         return new SelectResult

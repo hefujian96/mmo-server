@@ -104,11 +104,16 @@ public sealed class BaseService : IBaseService
         };
     }
 
-    public async Task<SelectResult> SelectPlayerAsync(long playerId)
+    public async Task<SelectResult> SelectPlayerAsync(long playerId, long accountId = 0)
     {
         var p = await LoadPlayerAsync(playerId).ConfigureAwait(false);
         if (p == null)
             return new SelectResult { Code = ErrorCode.PlayerNotFound };
+
+        // 归属校验：角色必须属于发起请求的账号（accountId=0 表示内部调用，跳过）。
+        // 没有这一步，任何账号拿到 token 都能用别人的 playerId 选角。
+        if (accountId != 0 && p.AccountId != accountId)
+            return new SelectResult { Code = ErrorCode.NoPermission };
 
         return new SelectResult
         {

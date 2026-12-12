@@ -89,8 +89,15 @@ public sealed class ActivityService : IDisposable
             const long coin = 200;
             const int tid = 5009, num = 1;
 
+            // 发奖失败 → 撤销今天的签到标记，返回错误让玩家重试。
+            // 否则就是"标记成功但没拿到奖励"，玩家当天再也签不了。
             if (!await GrantAsync(pid, coin, tid, num, "sign_in", trace).ConfigureAwait(false))
+            {
                 Interlocked.Increment(ref _rewardFail);
+                if (!_store.UnmarkDaily(pid, dayKey)) Interlocked.Increment(ref _dbFail);
+
+                return Ok(new ResSignIn { Code = ErrorCode.SystemErr, Message = "奖励发放失败，请重试" });
+            }
 
             Interlocked.Increment(ref _signIns);
 
@@ -121,8 +128,14 @@ public sealed class ActivityService : IDisposable
             if (mark == 0) return Ok(new ResDailyLogin { Code = ErrorCode.Ok, Granted = false, Message = "今天已领过" });
 
             const long coin = 100;
+
             if (!await GrantAsync(pid, coin, 0, 0, "daily_login", trace).ConfigureAwait(false))
+            {
                 Interlocked.Increment(ref _rewardFail);
+                if (!_store.UnmarkDaily(pid, dayKey)) Interlocked.Increment(ref _dbFail);
+
+                return Ok(new ResDailyLogin { Code = ErrorCode.SystemErr, Message = "奖励发放失败，请重试" });
+            }
 
             Interlocked.Increment(ref _dailyLogins);
 

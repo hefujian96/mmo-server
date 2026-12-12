@@ -65,7 +65,7 @@ public interface IAuthService
 public interface IBaseService
 {
     Task<PlayerListResult> GetPlayerListAsync(long accountId);
-    Task<SelectResult> SelectPlayerAsync(long playerId);
+    Task<SelectResult> SelectPlayerAsync(long playerId, long accountId = 0);
     Task<SpatialSnapshot> GetSpatialAsync(long playerId, int preferredMapId);
     void MarkOffline(long playerId);
 }

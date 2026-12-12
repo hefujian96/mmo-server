@@ -317,7 +317,7 @@ public sealed partial class GatewayService : IClientDownlink
 
         try
         {
-            var r = await _base.SelectPlayerAsync(req.PlayerId).ConfigureAwait(false);
+            var r = await _base.SelectPlayerAsync(req.PlayerId, session.AccountId).ConfigureAwait(false);
             if (r.Code != ErrorCode.Ok)
             {
                 Send(session, Msg.ResSelectPlayer, new ResSelectPlayer { Code = r.Code });

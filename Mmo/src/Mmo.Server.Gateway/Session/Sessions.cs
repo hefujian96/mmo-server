@@ -240,8 +240,16 @@ public sealed class SessionManager
         if (session == null) return;
 
         _byConn.TryRemove(session.Conn.Id, out _);
-        if (session.AccountId != 0) _byAccount.TryRemove(session.AccountId, out _);
-        if (session.PlayerId != 0) _byPlayer.TryRemove(session.PlayerId, out _);
+
+        // **条件删除**：顶号时映射已经指向新会话，直接 TryRemove(key) 会把新会话也删掉。
+        // 这里只在"当前值确实是这个会话"时才移除。
+        if (session.AccountId != 0)
+            ((ICollection<KeyValuePair<long, Session>>)_byAccount)
+                .Remove(new KeyValuePair<long, Session>(session.AccountId, session));
+
+        if (session.PlayerId != 0)
+            ((ICollection<KeyValuePair<long, Session>>)_byPlayer)
+                .Remove(new KeyValuePair<long, Session>(session.PlayerId, session));
 
         session.State = SessionState.Connected;
         session.SceneId = -1;

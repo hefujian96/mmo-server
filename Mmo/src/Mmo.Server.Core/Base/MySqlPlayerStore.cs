@@ -287,6 +287,28 @@ VALUES (@a, '', 1, 1, 0, 100, 100, 50, 50, 0, 1, 0, 0, @t)";
         }
     }
 
+    /// <summary>撤销每日标记（发奖失败回滚用）。</summary>
+    public bool UnmarkDaily(long playerId, string dayKey)
+    {
+        try
+        {
+            using var conn = new MySqlConnection(_cs);
+            conn.Open();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM player_daily WHERE pid=@p AND dayKey=@d";
+            cmd.Parameters.AddWithValue("@p", playerId);
+            cmd.Parameters.AddWithValue("@d", dayKey ?? "");
+            cmd.ExecuteNonQuery();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[store] UnmarkDaily 失败 pid={playerId} key={dayKey}", ex);
+            return false;
+        }
+    }
+
     // ---------------------------------------------------------------- 统计
 
     public int PlayerCount => Count("player");

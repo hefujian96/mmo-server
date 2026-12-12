@@ -78,6 +78,7 @@ internal static class Program
         await TestTeam(a, b);
         await TestShop(a);
         await TestLife(a);
+        await TestSecurity(a, b);
         await TestArena(a, b);
         await TestDungeon(a);
         await TestHome(a, b);
@@ -1002,6 +1003,28 @@ internal static class Program
         Console.WriteLine();
     }
 
+    // ---------------------------------------------------------------- 安全：越权校验
+
+    private static async Task TestSecurity(TestClient a, TestClient b)
+    {
+        Console.WriteLine("【安全】");
+
+        // A 用自己账号会话去选 B 的角色：Base 必须按 accountId 拒绝（否则任意账号可拉别人角色）
+        var stolen = await a.CallAsync<ResSelectPlayer>(Msg.ReqSelectPlayer,
+            new ReqSelectPlayer { PlayerId = b.PlayerId });
+
+        Check("不能选别人的角色", stolen != null && stolen.Code == ErrorCode.NoPermission,
+              $"code={stolen?.Code}");
+
+        // 自己的角色仍然能选（回归：归属校验不能误伤）
+        var own = await a.CallAsync<ResSelectPlayer>(Msg.ReqSelectPlayer,
+            new ReqSelectPlayer { PlayerId = a.PlayerId });
+
+        Check("自己的角色可以正常选", own != null && own.Code == ErrorCode.Ok, $"code={own?.Code}");
+
+        Console.WriteLine();
+    }
+
     // ---------------------------------------------------------------- 拍卖竞价（P2）
 
     private static async Task TestAuctionBid(TestClient a, TestClient b, string tag, int httpPort)
@@ -1360,6 +1383,7 @@ internal sealed class TestClient : IDisposable
     private static readonly Dictionary<uint, uint> RespMap = new()
     {
         [Msg.ReqPlayerList] = Msg.ResPlayerList,
+        [Msg.ReqSelectPlayer] = Msg.ResSelectPlayer,
         [Msg.ReqGuildCreate] = Msg.ResGuildCreate,
         [Msg.ReqGuildJoin] = Msg.ResGuildJoin,
         [Msg.ReqGuildLeave] = Msg.ResGuildLeave,
