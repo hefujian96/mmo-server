@@ -42,6 +42,9 @@ internal static class Program
     private static long _recvFrames, _sendFrames, _errors;
 
     /// <summary>至少看到过一只怪的客户端数（验证"两边都能看见怪"）。</summary>
+    /// <summary>已发出的业务混合请求数。</summary>
+    private static long _mixSent;
+
     private static long _monsterClients;
 
     /// <summary>收到的怪物状态包总数（场景 5Hz 推送，最直接的"推送到达"证据）。</summary>
@@ -61,6 +64,9 @@ internal static class Program
     /// </para>
     /// </summary>
     private static readonly int ChatEverySec = EnvInt("MMO_STRESS_CHAT", 0);
+
+    /// <summary>业务混合：每 N 秒打一个只读业务接口（商城/邮件/竞技场/排行/活动/副本/家园/养成）。</summary>
+    private static readonly int MixEverySec = EnvInt("MMO_STRESS_MIX", 0);
 
     /// <summary>true = 账号名带时间戳（每轮全新账号；默认 false = 同前缀复用，便于多轮对比）。</summary>
     private static readonly bool FreshAccounts = EnvInt("MMO_STRESS_FRESH", 0) == 1;
@@ -265,7 +271,7 @@ internal static class Program
                           $"combatBatches={Interlocked.Read(ref _combatBatches)} " +
                           $"combatEvents={Interlocked.Read(ref _combatEvents)} " +
                           $"damageDealt={Interlocked.Read(ref _damageDealt)} " +
-                          $"chatSent={chatSent} chatAck={chatAcks} chatPush={chatPush}");
+                          $"chatSent={chatSent} chatAck={chatAcks} chatPush={chatPush} mix={Interlocked.Read(ref _mixSent)}");
     }
 
     // =================================================================
@@ -511,6 +517,7 @@ internal static class Program
 
                 // 5) 行为循环
                 if (ChatEverySec > 0) _ = Task.Run(ChatLoopAsync);
+                if (MixEverySec > 0) _ = Task.Run(MixLoopAsync);
 
                 if (_fighter) await FighterLoopAsync().ConfigureAwait(false);
                 else await BehaviorLoopAsync().ConfigureAwait(false);
@@ -528,6 +535,48 @@ internal static class Program
         /// 聊天压测循环：每 <see cref="ChatEverySec"/> 秒发一条世界消息（±20% 抖动错开同拍）。
         /// <para>只发世界频道：它是唯一"每条消息要发给全服在线"的频道，是网关 fan-out 的最坏情况。</para>
         /// </summary>
+        /// <summary>
+        /// 业务混合：每 <see cref="MixEverySec"/> 秒发一个**只读**业务请求（轮转），
+        /// 用来测 gateway → 各玩法服务 的 RPC 跳数与 Base/Data 读放大。响应不解析、只计数。
+        /// </summary>
+        private async Task MixLoopAsync()
+        {
+            int everyMs = Math.Max(200, MixEverySec * 1000);
+
+            try { await Task.Delay(_rng.Next(0, Math.Min(3000, everyMs)), _cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+
+            while (!_cts.IsCancellationRequested)
+            {
+                try
+                {
+                    uint id;
+                    IMessage req;
+
+                    switch (_mixIndex++ % 8)
+                    {
+                        case 0: id = Msg.ReqShopList; req = new ReqShopList(); break;
+                        case 1: id = Msg.ReqMailList; req = new ReqMailList(); break;
+                        case 2: id = Msg.ReqArenaInfo; req = new ReqArenaInfo(); break;
+                        case 3: id = Msg.ReqRankTop; req = new ReqRankTop { Type = 1, Count = 10 }; break;
+                        case 4: id = Msg.ReqActivityList; req = new ReqActivityList(); break;
+                        case 5: id = Msg.ReqDungeonList; req = new ReqDungeonList(); break;
+                        case 6: id = Msg.ReqHomeInfo; req = new ReqHomeInfo(); break;
+                        default: id = Msg.ReqLifeInfo; req = new ReqLifeInfo(); break;
+                    }
+
+                    await SendAsync(id, req).ConfigureAwait(false);
+                    Interlocked.Increment(ref _mixSent);
+                }
+                catch (OperationCanceledException) { return; }
+                catch { }
+
+                try { await Task.Delay(everyMs, _cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+
+        private int _mixIndex;
         private async Task ChatLoopAsync()
         {
             int everyMs = Math.Max(100, ChatEverySec * 1000);
