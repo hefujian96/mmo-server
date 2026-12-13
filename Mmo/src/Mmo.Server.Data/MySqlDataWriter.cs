@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Text;
 using MySqlConnector;
 using Mmo.Game.Items;
 using Mmo.Shared.Messages;
@@ -140,15 +142,12 @@ VALUES (@command, @entry, @tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
                     break;
 
                 case DataChangeKind.UpdatePosition:
-                    // 版本比较：旧快照（重试/回刷）不会把新位置覆盖掉
-                    cmd.CommandText = "UPDATE player SET mapId=@map, posX=@x, posZ=@z, posVersion=@v, updatedAt=@t WHERE id=@id AND posVersion<@v";
-                    cmd.Parameters.AddWithValue("@map", c.MapId);
-                    cmd.Parameters.AddWithValue("@x", c.X);
-                    cmd.Parameters.AddWithValue("@z", c.Z);
-                    cmd.Parameters.AddWithValue("@v", c.Version);
-                    cmd.Parameters.AddWithValue("@t", Now());
-                    cmd.Parameters.AddWithValue("@id", c.Key);
-                    break;
+                {
+                    int count = WritePositions(cmd, batch, i);
+                    n += count;
+                    i += count - 1;
+                    continue;
+                }
 
                 case DataChangeKind.UpdateProgress:
                     // 版本比较：旧进度（重试/回刷）不会把新进度覆盖掉
@@ -193,6 +192,39 @@ VALUES (@command, @entry, @tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
         }
 
         return n;
+    }
+
+    // 合并相邻位置更新的网络往返。仍按原顺序逐条检查版本，重复玩家、等版本、
+    // 后续非位置变更及回滚的语义不变。每个命令最多 64 条，事务边界由外层控制。
+    private const int MaxPositionStatements = 64;
+    private static readonly ConcurrentDictionary<int, string> PositionSql = new();
+
+    private static int WritePositions(MySqlCommand cmd, IReadOnlyList<DataChange> batch, int start)
+    {
+        int count = 1;
+        while (count < MaxPositionStatements && start + count < batch.Count &&
+               batch[start + count].Kind == DataChangeKind.UpdatePosition) count++;
+
+        cmd.CommandText = PositionSql.GetOrAdd(count, static size =>
+        {
+            var sql = new StringBuilder();
+            for (int j = 0; j < size; j++)
+                sql.Append($"UPDATE player SET mapId=@m{j},posX=@x{j},posZ=@z{j},posVersion=@v{j},updatedAt=@t WHERE id=@p{j} AND posVersion<@v{j};");
+            return sql.ToString();
+        });
+        cmd.Parameters.AddWithValue("@t", Now());
+        for (int j = 0; j < count; j++)
+        {
+            var change = batch[start + j];
+            cmd.Parameters.AddWithValue($"@m{j}", change.MapId);
+            cmd.Parameters.AddWithValue($"@x{j}", change.X);
+            cmd.Parameters.AddWithValue($"@z{j}", change.Z);
+            cmd.Parameters.AddWithValue($"@v{j}", change.Version);
+            cmd.Parameters.AddWithValue($"@p{j}", change.Key);
+        }
+        cmd.ExecuteNonQuery();
+        // 过期快照是已处理的空操作，不能用 affected rows 判断批次是否完整。
+        return count;
     }
 
     private static void Settle(MySqlCommand cmd, long pid, RpcTradeSettlement op)

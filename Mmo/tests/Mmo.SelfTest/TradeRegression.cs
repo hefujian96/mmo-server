@@ -91,6 +91,25 @@ internal static partial class Program
         writer.Write(new[] { oldPos });
         Check("旧位置不会覆盖新位置", Read($"SELECT posVersion FROM player WHERE id={buyer}") == newPos.Version &&
             Read($"SELECT posX FROM player WHERE id={buyer}") == 100 && Read($"SELECT mapId FROM player WHERE id={buyer}") == 9);
+        var positions = Enumerable.Range(1, 66).Select(i =>
+            DataChange.ForPosition(i % 2 == 0 ? buyer : seller, 9, i, -i)).ToArray();
+        // 第一段第 64 条与第二段第 66 条同版本，先写入的坐标必须保留。
+        positions[65].Version = positions[63].Version;
+        var moves = positions.Concat(new[] { oldPos, older, newPos, oldPos }).ToArray();
+        CheckEq("位置批写跨段且遇进度变更仍完整确认", moves.Length, writer.Write(moves));
+        Check("批内同版本、旧快照和混合变更不覆盖新位置",
+            Read($"SELECT COUNT(*) FROM player WHERE (id={buyer} AND posX=64 AND posZ=-64 AND exp=500) " +
+                 $"OR (id={seller} AND posX=65 AND posZ=-65)") == 2);
+        bool rolledBack = false;
+        try
+        {
+            writer.Write(new[] { DataChange.ForPosition(buyer, 5, 111, 222),
+                DataChange.ForPosition(seller, 5, 333, 444), DataChange.ForPlayer(player, -1) });
+        }
+        catch (InvalidOperationException e) when (e.Message.Contains("Balance conflict")) { rolledBack = true; }
+        Check("同事务后续写失败时整批位置回滚", rolledBack &&
+            Read($"SELECT COUNT(*) FROM player WHERE (id={buyer} AND posX=64 AND posVersion={positions[63].Version}) " +
+                 $"OR (id={seller} AND posX=65 AND posVersion={positions[64].Version})") == 2);
         Check("重复成交不再扣钱", assets.Settle(buyer, buy, "retry") != ErrorCode.Ok && repo.Load(buyer).Coin == 200);
         var restored = new GlobalDb(cs).LoadMails(1);
         Check("重载卖家附件", restored.Single(m => m.Id == id).Coin == 95);
