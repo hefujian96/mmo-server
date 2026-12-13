@@ -25,7 +25,7 @@ internal static partial class Program
         Check("损坏附件禁止当空信领取", invalid);
         CheckEq("固定价成交扣税", 95L, RpcTradeSettlement.SellerIncome(100));
 
-        // 仅显式提供测试连接串时执行。使用独立空库，预先应用 schema、m3 至 m18。
+        // 仅显式提供测试连接串时执行。使用独立空库，预先应用 schema、m3 至 m20。
         string cs = Environment.GetEnvironmentVariable("MMO_SELFTEST_MYSQL");
         if (string.IsNullOrWhiteSpace(cs)) return;
         var settings = new MySqlConnectionStringBuilder(cs);
@@ -43,6 +43,12 @@ internal static partial class Program
         long id = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long buyer = id, seller = id + 1;
+        var clocks = Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+            new ItemIdGen.Sequence(19, new ItemIdClock(cs, 19).Reserve)))).GetAwaiter().GetResult();
+        var ids = clocks.SelectMany(seq => Enumerable.Range(0, 17000).Select(_ => seq.Next())).ToHashSet();
+        var restartedIds = new ItemIdGen.Sequence(19, new ItemIdClock(cs, 19).Reserve);
+        Check("同机器号并发实例、耗尽换段和快速重启物品 ID 不重复", ids.Count == 68000 &&
+            !ids.Contains(restartedIds.Next()) && ids.All(n => ItemIdGen.Parse(n).machine == 19));
         using var writer = new MySqlDataWriter(cs);
         var cfg = ItemConfig.Empty;
         var repo = new PlayerDataRepository(cs, cfg);
@@ -112,7 +118,8 @@ internal static partial class Program
         Check("退件冲突时下架回滚", !db.TransitionAuction(other, 0, proceeds) &&
             Read($"SELECT status FROM auction WHERE id={other.Id}") == 0);
         Check("过期下架和退件同时确认", db.TransitionAuction(other, 0, back) &&
-            db.LoadMails().Single(m => m.Id == back.Id).InstanceId == other.InstanceId);
+            db.LoadMails().Single(m => m.Id == back.Id).InstanceId == other.InstanceId &&
+            Read($"SELECT sellerMailId FROM auction WHERE id={other.Id} AND buyerMailId IS NULL") == back.Id);
 
         var race = auction.Clone();
         race.Id = id + 10;
@@ -171,6 +178,9 @@ internal static partial class Program
             Payload = RpcCodec.Serialize(bid)
         };
         var initial = new BidSettlement { AuctionId = lot, Price = 100 };
+        var orders = new BidOrders(cs);
+        orders.ReserveAsync("a", a, initial).GetAwaiter().GetResult();
+        orders.ReserveAsync("b", b, initial).GetAwaiter().GetResult();
         var outcomes = Task.WhenAll(assets.ExecuteAsync(Bid(a, "a", initial)), assets.ExecuteAsync(Bid(b, "b", initial)))
             .GetAwaiter().GetResult();
         Check("两个并发出价只成功冻结一次", outcomes.All(o => o.Code == 0) &&
@@ -195,12 +205,27 @@ internal static partial class Program
             Read($"SELECT bidCount FROM auction WHERE id={lot}") == 1 && repo.Load(high).Coin == 1000 &&
             Read($"SELECT COUNT(*) FROM reward_order WHERE commandId='{sale.RefundId}'") == 0);
         sale.SellerMail.Id = lot;
-        var buyout = Bid(high, "buyout", sale);
+        Check("缺少 Trade 原单时整笔买断回滚", assets.ExecuteAsync(Bid(high, "missing-intent", sale))
+            .GetAwaiter().GetResult().Code != 0 && repo.Load(high).Coin == 1000 &&
+            Read($"SELECT COUNT(*) FROM mail WHERE id IN ({lot},{lot+1})") == 0);
+        orders.ReserveAsync("buyout", high, sale).GetAwaiter().GetResult();
+        orders.ReserveAsync("buyout", high, sale).GetAwaiter().GetResult();
+        bool conflict = false;
+        try { orders.ReserveAsync("buyout", high, initial).GetAwaiter().GetResult(); }
+        catch (InvalidOperationException) { conflict = true; }
+        var open = new BidOrders(cs).LoadPending().Single(x => x.Bid.AuctionId == lot);
+        Check("重复预留只保留原始意图，重启找回买断邮件号", conflict && open.Id == "buyout" &&
+            open.Pid == high && open.Bid.BuyerMail.Id == lot + 1 && open.Bid.SellerMail.Id == lot);
+        var buyout = Bid(high, open.Id, open.Bid);
         assets.ExecuteAsync(buyout).GetAwaiter().GetResult();
         var result = assets.ExecuteAsync(buyout).GetAwaiter().GetResult();
         Check("买断重放不重复扣款且仅生成两封邮件", result.Code == 0 && repo.Load(high).Coin == 500 &&
             Read($"SELECT COUNT(*) FROM mail WHERE id IN ({lot},{lot+1})") == 2 &&
-            Read($"SELECT buyerPid FROM auction WHERE id={lot}") == high);
+            Read($"SELECT buyerPid FROM auction WHERE id={lot} AND sellerMailId={lot} AND buyerMailId={lot+1}") == high);
+        Check("竞价原单状态与收据一致，重启不重新领取已结算单",
+            !orders.LoadPending().Any(x => x.Bid.AuctionId == lot) &&
+            Read($"SELECT COUNT(*) FROM bid_order WHERE auctionId={lot} AND status=1") == 2 &&
+            Read($"SELECT COUNT(*) FROM bid_order WHERE auctionId={lot} AND status=2") == 1);
         using var due = conn.CreateCommand();
         due.CommandText = $"UPDATE reward_order SET retryAt=0 WHERE commandId='{sale.RefundId}'";
         due.ExecuteNonQuery();
@@ -304,5 +329,110 @@ internal static partial class Program
         Check("业务单据冲突时命令、版本与资产一起回滚", (await second.ExecuteAsync(broken)).Code != 0
             && await repo.FindCommandAsync(pid, "broken") == null && repo.Load(pid).AssetVersion == version
             && repo.Load(pid).Coin == 90);
+
+        // 故意让托管的最后一条流水触发唯一键冲突。这时拍品已插入，物品也已删除，必须整笔回滚。
+        var listing = new RpcEscrowReq { InstanceId = stack.Id, AuctionId = pid + 900, Price = 90,
+            ExpireAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 600 };
+        var order = new TradeOrder(pid, "trd-sell", "sell", new byte[32], listing);
+        var orders = new TradeOrders(cs);
+        await orders.ReserveAsync(order);
+        await orders.ReserveAsync(order);
+        var sell = Command(order.Id, order.Method, order.Request);
+        using var fixture = new MySqlConnection(cs);
+        await fixture.OpenAsync();
+        using var conflictLog = fixture.CreateCommand();
+        conflictLog.CommandText = @"INSERT INTO item_log(playerId,op,deltaCoin,createdAt,commandId,entryNo)
+VALUES(@pid,1,0,UNIX_TIMESTAMP(),'trd-sell',1)";
+        conflictLog.Parameters.AddWithValue("@pid", pid);
+        await conflictLog.ExecuteNonQueryAsync();
+        long row = conflictLog.LastInsertedId;
+        try
+        {
+            var failed = await second.ExecuteAsync(sell);
+            Check("上架末步写流水冲突，拍品、背包、版本、命令原子回滚", failed.Code != 0 &&
+                read($"SELECT COUNT(*) FROM auction WHERE id={listing.AuctionId}") == 0 &&
+                repo.Load(pid).Bag.CountOf(5004) == 4 && repo.Load(pid).AssetVersion == version &&
+                await repo.FindCommandAsync(pid, order.Id) == null);
+        }
+        finally
+        {
+            conflictLog.CommandText = "DELETE FROM item_log WHERE id=@row AND playerId=@pid AND commandId='trd-sell'";
+            conflictLog.Parameters.AddWithValue("@row", row);
+            if (await conflictLog.ExecuteNonQueryAsync() != 1) throw new InvalidOperationException("Fixture cleanup failed");
+        }
+        var restored = new TradeOrders(cs).LoadPending().Single(o => o.Pid == pid && o.Id == order.Id);
+        using var afterRestart = new AssetService(repo, lostData, cfg);
+        var submitted = await afterRestart.ExecuteAsync(Command(restored.Id, restored.Method, restored.Request));
+        var repeatedSale = await second.ExecuteAsync(sell);
+        Check("恢复原单且提交回包丢失，重放上架只扣一次", submitted.Code == 0 && repeatedSale.Code == 0 &&
+            RpcCodec.Deserialize<RpcEscrowResp>(submitted.Payload).Num == 4 &&
+            submitted.Payload.SequenceEqual(repeatedSale.Payload) && repo.Load(pid).Bag.CountOf(5004) == 0 &&
+            read($"SELECT COUNT(*) FROM auction WHERE id={listing.AuctionId} AND sellerPid={pid} AND num=4") == 1 &&
+            (await orders.FindAsync(pid, order.Id))?.ResultCode == 0);
+        var mail = new Mail { Id = pid + 990, FromPid = pid, ToPid = pid, Title = "重放", Coin = 9,
+            Content = "", CreatedAt = listing.ExpireAt - 600, ExpireAt = listing.ExpireAt };
+        var send = new TradeOrder(pid, "trd-send", "send", new byte[32],
+            new RpcTradeSettlement { Mail = mail.ToWrite(), Coin = -mail.Coin });
+        await orders.ReserveAsync(send);
+        var savedSend = new TradeOrders(cs).LoadPending().Single(o => o.Pid == pid && o.Id == send.Id);
+        var sent = await second.ExecuteAsync(Command(savedSend.Id, savedSend.Method, savedSend.Request));
+        Check("发件使用恢复的邮件号与原扣款金额", sent.Code == 0 && repo.Load(pid).Coin == 81 &&
+            read($"SELECT COUNT(*) FROM mail WHERE id={mail.Id} AND fromPid={pid}") == 1 &&
+            (await orders.FindAsync(pid, send.Id))?.ResultCode == 0);
+
+        long customer = pid + 940;
+        writer.Write(new[] { DataChange.ForPlayer(new PlayerData { PlayerId = customer, AccountId = customer,
+            Name = "t" + customer, Coin = 100 }) });
+        var income = new Mail { Id = mail.Id + 1, ToPid = pid, Title = "成交", Coin = 86,
+            CreatedAt = mail.CreatedAt, ExpireAt = mail.ExpireAt };
+        var goods = new Mail { Id = mail.Id + 2, FromPid = pid, ToPid = customer, Title = "购得",
+            ItemTid = 5004, ItemNum = 4, InstanceId = stack.Id, CreatedAt = mail.CreatedAt, ExpireAt = mail.ExpireAt };
+        var buy = new TradeOrder(customer, "trd-buy", "buy", new byte[32], new RpcTradeSettlement
+            { AuctionId = listing.AuctionId, Coin = -90, Mail = income.ToWrite(), BuyerMail = goods.ToWrite() });
+        Check("空正文交易邮件存储前后保持同一请求摘要", RpcCodec.Serialize(buy.Request)
+            .SequenceEqual(RpcCodec.Serialize(RpcCodec.Deserialize<RpcTradeSettlement>(RpcCodec.Serialize(buy.Request)))));
+        await orders.ReserveAsync(buy);
+        var savedBuy = new TradeOrders(cs).LoadPending().Single(o => o.Pid == customer && o.Id == buy.Id);
+        var purchase = new RpcEnvelope { Method = (int)savedBuy.Method, CommandId = savedBuy.Id,
+            OpId = RpcCodec.MakeOpId(customer, 0, Trace.Next()), Payload = RpcCodec.Serialize(savedBuy.Request) };
+        var paid = await afterRestart.ExecuteAsync(purchase);
+        var duplicate = await second.ExecuteAsync(purchase);
+        Check("恢复固定价原单并跨 Base 重放只产生一组邮件", paid.Code == 0 && duplicate.Code == 0 &&
+            RpcCodec.Deserialize<RpcAck>(paid.Payload).Code == 0 && repo.Load(customer).Coin == 10 &&
+            read($"SELECT COUNT(*) FROM mail WHERE id IN ({income.Id},{goods.Id})") == 2 &&
+            read($"SELECT buyerPid FROM auction WHERE id={listing.AuctionId} AND sellerMailId={income.Id} AND buyerMailId={goods.Id}") == customer &&
+            (await orders.FindAsync(customer, buy.Id))?.ResultCode == 0);
+
+        // 批次先完成第一封，模拟服务退出后再按原快照完成其他附件。
+        var batch = await orders.ReserveClaimAsync(pid, "partial", 0, new[] { income, mail });
+        RpcEnvelope Claim(TradeOrder entry) => Command(entry.Id, entry.Method, entry.Request);
+        var one = await second.ExecuteAsync(Claim(batch.Entries[0]));
+        var recovered = await new TradeOrders(cs).FindClaimAsync(pid, "partial");
+        Check("批次中断后保持首次领取清单和每封结果", one.Code == 0 && recovered.Entries.Length == 2 &&
+            recovered.Entries[0].ResultCode == 0 && recovered.Entries[1].ResultCode == null &&
+            recovered.Entries[0].Id == batch.Entries[0].Id && recovered.Entries[1].Id == batch.Entries[1].Id);
+        using var resume = new AssetService(repo, lostData, cfg);
+        var two = await resume.ExecuteAsync(Claim(recovered.Entries[1]));
+        var replayOne = await resume.ExecuteAsync(Claim(recovered.Entries[0]));
+        Check("批次恢复和重复领取只入账一次", two.Code == 0 && replayOne.Code == 0 && repo.Load(pid).Coin == 176 &&
+            (await orders.FindClaimAsync(pid, "partial")).Entries.All(o => o.ResultCode == 0));
+        var overlapping = await orders.ReserveClaimAsync(pid, "overlap", mail.Id, new[] { mail });
+        var denied = await resume.ExecuteAsync(Claim(overlapping.Entries[0]));
+        Check("不同批次抢领同一封信落拒绝收据", denied.Code == 0 &&
+            RpcCodec.Deserialize<RpcAck>(denied.Payload).Code == ErrorCode.MailAlreadyClaimed &&
+            (await orders.FindClaimAsync(pid, "overlap")).Entries[0].ResultCode == ErrorCode.MailAlreadyClaimed &&
+            repo.Load(pid).Coin == 176);
+        var itemClaim = await orders.ReserveClaimAsync(customer, "goods", goods.Id, new[] { goods });
+        var entry = itemClaim.Entries.Single();
+        var delivery = await resume.ExecuteAsync(new RpcEnvelope { Method = (int)entry.Method, CommandId = entry.Id,
+            OpId = RpcCodec.MakeOpId(customer, 0, Trace.Next()), Payload = RpcCodec.Serialize(entry.Request) });
+        Check("领件物品与原附件数量一致", delivery.Code == 0 && repo.Load(customer).Bag.CountOf(5004) == 4);
+        var full = Enumerable.Range(1, 51).Select(i => new Mail { Id = i, ToPid = customer }).ToArray();
+        bool rejectedSize = false;
+        try { await orders.ReserveClaimAsync(customer, "large", 0, full); }
+        catch (ArgumentException) { rejectedSize = true; }
+        Check("51 封越界在持久化前拒绝", rejectedSize && await orders.FindClaimAsync(customer, "large") == null);
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MMO_GT_SQL")))
+            await TestReceiptArchiveAsync(cs, pid, repo, pickup, confirmed.Payload, conflict, insufficient);
     }
 }

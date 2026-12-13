@@ -38,8 +38,8 @@ internal static class Program
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
 
-        if (args.Length == 1 && args[0] is "--isolation-probe" or "--bid-probe")
-            return await IsolationProbe.RunAsync(args[0] == "--bid-probe");
+        if (args.Length == 1 && args[0] is "--isolation-probe" or "--bid-probe" or "--recovery-probe" or "--dual-probe" or "--asset-probe")
+            return await IsolationProbe.RunAsync(args[0]);
         int httpPort = args.Length > 0 ? int.Parse(args[0]) : 8080;
         _chatPort = args.Length > 1 ? int.Parse(args[1]) : 7206;
         string tag = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
@@ -660,6 +660,11 @@ internal static class Program
         });
         Check("A 给 B 发邮件", send != null && send.Code == 0, $"code={send?.Code}");
         long mailId = send?.MailId ?? 0;
+        var retry = new ReqMailSend { OrderId = send?.OrderId, ToPid = b.PlayerId, Title = title, Content = "这是端到端测试" };
+        var replay = await a.CallAsync<ResMail>(Msg.ReqMailSend, retry);
+        Check("发件原号重放返回同一邮件", replay?.Code == 0 && replay.MailId == mailId && !string.IsNullOrEmpty(retry.OrderId));
+        retry.Coin = 1;
+        Check("同号修改附件被拒", (await a.CallAsync<ResMail>(Msg.ReqMailSend, retry))?.Code == 409);
 
         var list = await b.CallAsync<ResMail>(Msg.ReqMailList, new ReqMailList());
         Check("B 的邮件列表里有这封",
@@ -669,6 +674,12 @@ internal static class Program
         var claim = await b.CallAsync<ResMail>(Msg.ReqMailClaim, new ReqMailClaim { MailId = mailId });
         Check("B 领取成功", claim != null && claim.Code == 0, $"code={claim?.Code}");
 
+        var sameClaim = await b.CallAsync<ResMail>(Msg.ReqMailClaim, new ReqMailClaim { MailId = mailId, OrderId = claim?.OrderId });
+        Check("单封领取同号回放成功", sameClaim?.Code == 0 && sameClaim.MailId == mailId && !string.IsNullOrEmpty(claim?.OrderId));
+        var changedClaim = await b.CallAsync<ResMail>(Msg.ReqMailClaim, new ReqMailClaim { MailId = mailId + 1, OrderId = claim?.OrderId });
+        Check("单封领取同号换信拒绝", changedClaim?.Code == 409);
+        var mixed = await b.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll { OrderId = claim?.OrderId });
+        Check("单封领取号不能作为批量号", mixed?.Code == 409);
         var again = await b.CallAsync<ResMail>(Msg.ReqMailClaim, new ReqMailClaim { MailId = mailId });
         Check("重复领取被拒（幂等）", again != null && again.Code == ErrorCode.MailAlreadyClaimed, $"code={again?.Code}");
 
@@ -684,6 +695,16 @@ internal static class Program
         Check("一键领取封数 >= 2", all != null && all.ClaimedCount >= 2, $"count={all?.ClaimedCount}");
         Check("一键领取金额 >= 10", all != null && all.ClaimedCoin >= 10, $"coin={all?.ClaimedCoin}");
 
+        var emptyBatch = new ReqMailClaimAll { OrderId = "empty-" + mailId };
+        var empty = await b.CallAsync<ResMail>(Msg.ReqMailClaimAll, emptyBatch);
+        var later = await a.CallAsync<ResMail>(Msg.ReqMailSend, new ReqMailSend { ToPid = b.PlayerId, Title = "批次之后", Coin = 1 });
+        var replayAll = await b.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll { OrderId = all?.OrderId });
+        Check("批量重放返回原封数和金额", replayAll?.Code == 0 && all?.ClaimedCount == replayAll.ClaimedCount &&
+            all.ClaimedCoin == replayAll.ClaimedCoin && !string.IsNullOrEmpty(all.OrderId));
+        var replayEmpty = await b.CallAsync<ResMail>(Msg.ReqMailClaimAll, emptyBatch);
+        Check("重放空批次不领取新邮件", empty?.ClaimedCount == 0 && replayEmpty?.Code == 0 && replayEmpty.ClaimedCount == 0);
+        var fresh = await b.CallAsync<ResMail>(Msg.ReqMailClaim, new ReqMailClaim { MailId = later?.MailId ?? 0, OrderId = "fresh-" + mailId });
+        Check("批次后到达的邮件仍可单独领取", fresh?.Code == 0 && fresh.Coin == 1);
         var listAfter = await b.CallAsync<ResMail>(Msg.ReqMailList, new ReqMailList());
         Check("领完后没有未领邮件",
               listAfter?.Mails == null || listAfter.Mails.All(m => m.Status == 2),
@@ -1136,6 +1157,15 @@ internal static class Program
         Check("一口价买断成功", buyout != null && buyout.Code == 0 && buyout.BoughtOut,
               $"code={buyout?.Code} boughtOut={buyout?.BoughtOut} {buyout?.Message}");
 
+        var originalBid = new ReqAuctionBid { AuctionId = bidAuction, Price = 100, OrderId = first?.OrderId };
+        var replayFirst = await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, originalBid);
+        Check("买断后仍可回放首次出价快照", replayFirst?.Code == 0 && replayFirst.CurBid == 100 &&
+            replayFirst.MinNext == 105 && replayFirst.EndAt == first?.EndAt && !replayFirst.BoughtOut);
+        originalBid.Price = 500;
+        Check("原报价号改价拒绝", (await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, originalBid))?.Code == 409);
+        originalBid.OrderId = buyout?.OrderId;
+        var replayBuyout = await b.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, originalBid);
+        Check("买断原号返回成功且不再发邮件", replayBuyout?.Code == 0 && replayBuyout.BoughtOut);
         // ---- ④ 到期结算（10 秒后由 5 秒定时器结算） ----
         var bag2 = await a.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
         var item2 = bag2?.Items?.FirstOrDefault(x => x.Tid == 5006 && x.EquipSlot == 0);
@@ -1368,7 +1398,17 @@ internal static class Program
               $"count={list?.Items?.Length}");
 
         var buyerBefore = await b.CallAsync<ResBackpack>(Msg.ReqPullBackpack, new ReqPullBackpack());
-        var buy = await b.CallAsync<ResAuction>(Msg.ReqAuctionBuy, new ReqAuctionBuy { AuctionId = auctionId });
+        var purchase = new ReqAuctionBuy { AuctionId = auctionId, OrderId = "buy-" + auctionId };
+        var buy = await b.CallAsync<ResAuction>(Msg.ReqAuctionBuy, purchase);
+        var repeated = await b.CallAsync<ResAuction>(Msg.ReqAuctionBuy, purchase);
+        Check("固定价原单重放返回成交结果", repeated?.Code == 0 && repeated.AuctionId == auctionId && repeated.OrderId == purchase.OrderId);
+        purchase.AuctionId++;
+        Check("同号改买其他拍品被拒", (await b.CallAsync<ResAuction>(Msg.ReqAuctionBuy, purchase))?.Code == 409);
+        var listingReplay = new ReqAuctionSell { OrderId = sell?.OrderId, InstanceId = instId, Price = 100 };
+        var listed = await a.CallAsync<ResAuction>(Msg.ReqAuctionSell, listingReplay);
+        Check("成交后重放上架仍返回原拍品", listed?.Code == 0 && listed.AuctionId == auctionId);
+        listingReplay.Price++;
+        Check("同号修改上架价格被拒", (await a.CallAsync<ResAuction>(Msg.ReqAuctionSell, listingReplay))?.Code == 409);
         Check("B 购买成功", buy != null && buy.Code == 0, $"code={buy?.Code}");
 
         var buy2 = await b.CallAsync<ResAuction>(Msg.ReqAuctionBuy, new ReqAuctionBuy { AuctionId = auctionId });

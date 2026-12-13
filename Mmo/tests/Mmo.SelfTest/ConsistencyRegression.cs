@@ -52,9 +52,14 @@ internal static partial class Program
         var window = new Mmo.Core.Diagnostics.FrameWindow();
         for (int i = 1; i <= 100; i++)
             window.Observe(TimeSpan.FromMilliseconds(i <= 95 ? 50 : 51), i, 1024);
-        string line = window.ReadAndReset();
+        string line = window.ReadAndReset(out bool slow);
+        Check("慢帧比例达到百分之五报告过载", slow);
         Check("帧分位区分 50ms 边界且窗口不累计", line.Contains("frames=100 p95ms=50 p99ms=51 over50=5") &&
             line.Contains("inboxMax=100 bytesPerFrame=1024") && window.ReadAndReset() == "frames=0");
+        window.Observe(TimeSpan.Zero, SceneActor.InboxCapacity * 3 / 4, 0);
+        window.ReadAndReset(out bool queued);
+        window.ReadAndReset(out bool cleared);
+        Check("积压达到四分之三告警，空窗口清除", queued && !cleared);
         var stats = new PerfStats.Series();
         Parallel.For(0, 100, i =>
         {

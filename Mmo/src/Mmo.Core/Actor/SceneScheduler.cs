@@ -22,6 +22,7 @@ public sealed class SceneScheduler : IDisposable
         public long NextFrameMs;
         public volatile bool Running = true;
         public volatile bool Started;
+        public bool Dedicated;
     }
 
     private readonly Looper[] _loopers;
@@ -69,16 +70,22 @@ public sealed class SceneScheduler : IDisposable
     }
 
     /// <summary>挂载场景：放到当前场景数最少的 looper。调度器已启动时按需拉起该 looper。</summary>
-    public void Attach(SceneActor scene)
+    public void Attach(SceneActor scene) => Attach(scene, false);
+
+    /// <summary>先挂载独占线路。公共线路永远不会被挂到已独占的线程。</summary>
+    public void Attach(SceneActor scene, bool dedicated)
     {
         Looper target;
         lock (_loopers)
         {
-            target = _loopers.OrderBy(l => l.Scenes.Count).First();
+            target = _loopers.Where(l => !l.Dedicated && (!dedicated || l.Scenes.Count == 0))
+                .MinBy(l => l.Scenes.Count);
+            if (target == null) throw new InvalidOperationException("No scene looper available for requested isolation");
+            target.Dedicated = dedicated;
             lock (target.Scenes) target.Scenes.Add(scene);
         }
 
-        Diagnostics.Log.Info($"[sched] scene {scene.Id}({scene.Name}) → {target.Thread.Name}");
+        Diagnostics.Log.Info($"[sched] scene {scene.Id}({scene.Name}) → {target.Thread.Name} dedicated={dedicated}");
 
         if (_started) StartLooper(target);
     }

@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using System.Security.Cryptography;
 using Mmo.Shared.Protocol;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Rpc;
@@ -97,8 +98,10 @@ VALUES (@pid,@id,@method,@hash,@code,@payload,@version,UNIX_TIMESTAMP())";
                 await RewardOrders.CompleteAsync(conn, tx, r);
             if ((RpcMethod)r.Method == RpcMethod.RedeemTicket && r.Code == 0)
                 await RedeemTicketAsync(conn, tx, batch);
-            if ((RpcMethod)r.Method == RpcMethod.CommitBid && r.Code == 0)
-                await CommitBidAsync(conn, tx, batch);
+            if (r.CommandId.StartsWith("trd-", StringComparison.Ordinal) || r.CommandId.StartsWith("mc-", StringComparison.Ordinal))
+                await CompleteTradeAsync(conn, tx, batch);
+            if ((RpcMethod)r.Method == RpcMethod.CommitBid)
+                await CompleteBidAsync(conn, tx, batch);
             if ((RpcMethod)r.Method == RpcMethod.ShopPurchase && r.Code == 0)
                 await CommitPurchaseAsync(conn, tx, batch);
             var changes = r.Code == 0 ? Array.ConvertAll(batch.Changes, DataWireConvert.FromWire) : Array.Empty<DataChange>();
@@ -135,17 +138,24 @@ WHERE playerId=@pid AND commandId=@id";
     private static async Task<AssetReceipt> ReadAsync(MySqlConnection conn, long pid, string id)
     {
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"SELECT method,requestHash,resultCode,resultPayload,assetVersion
-FROM asset_command WHERE playerId=@pid AND commandId=@id";
+        // 用同一个语句快照读取正文和摘要，防止在线还原与查单交错。未归档的订单不读取冷表。
+        cmd.CommandText = @"SELECT method,requestHash,resultCode,
+IF(a.archiveHash IS NULL,a.resultPayload,(SELECT h.resultPayload FROM asset_payload_archive h
+    WHERE h.playerId=a.playerId AND h.commandId=a.commandId)),assetVersion,archiveHash
+FROM asset_command a WHERE a.playerId=@pid AND a.commandId=@id";
         cmd.Parameters.AddWithValue("@pid", pid);
         cmd.Parameters.AddWithValue("@id", id);
         using var reader = await cmd.ExecuteReaderAsync();
         if (!await reader.ReadAsync()) return null;
+        if (reader.IsDBNull(3)) throw new InvalidOperationException("Missing archived asset receipt");
+        var payload = (byte[])reader[3];
+        if (!reader.IsDBNull(5) && !SHA256.HashData(payload).AsSpan().SequenceEqual((byte[])reader[5]))
+            throw new InvalidOperationException("Archived asset receipt checksum mismatch");
         return new AssetReceipt
         {
             PlayerId = pid, CommandId = id, Method = reader.GetInt32(0),
             RequestHash = (byte[])reader[1], Code = reader.GetInt32(2),
-            Result = (byte[])reader[3], Version = reader.GetInt64(4), Replay = true
+            Result = payload, Version = reader.GetInt64(4), Replay = true
         };
     }
 }

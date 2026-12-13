@@ -99,11 +99,7 @@ public sealed class ShopService : IDisposable
         var op = RpcCodec.MakeOpId(pid, 0, trace);
         var client = RpcClient.For("base");
         string id = "shop-" + orderId;
-        long deadline = Environment.TickCount64 + 2800;
-        var response = await client.SubmitAsync(RpcMethod.ShopPurchase, quote, op, id, false, 2000);
-        if (response.Code >= 500 && deadline > Environment.TickCount64)
-            response = await client.SubmitAsync(RpcMethod.ShopPurchase, quote, op, id, true,
-                (int)(deadline - Environment.TickCount64));
+        var response = await client.SubmitWithRetryAsync(RpcMethod.ShopPurchase, quote, op, id);
         if (response.Code != 0)
         {
             Interlocked.Increment(ref _dbFail);

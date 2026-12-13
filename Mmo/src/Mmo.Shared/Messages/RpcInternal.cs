@@ -113,6 +113,11 @@ public sealed class RpcEscrowReq : IMessage
 {
     [ProtoMember(1)] public long InstanceId { get; set; }
     [ProtoMember(2)] public int Num { get; set; }
+    [ProtoMember(3)] public long AuctionId { get; set; }
+    [ProtoMember(4)] public long Price { get; set; }
+    [ProtoMember(5)] public long ExpireAt { get; set; }
+    [ProtoMember(6)] public byte Mode { get; set; }
+    [ProtoMember(7)] public long BuyoutPrice { get; set; }
 }
 
 [ProtoContract]

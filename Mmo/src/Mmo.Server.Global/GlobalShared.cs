@@ -138,7 +138,8 @@ public sealed class Mail
     /// <summary>快照（异步持久化用）。</summary>
     public TradeMailWrite ToWrite() => new()
     {
-        Id = Id, ToPid = ToPid, FromPid = FromPid, Title = Title, Content = Content,
+        // TradeMailWrite 反序列化缺省值为空串，首次持久化与恢复时必须得到相同的字节摘要。
+        Id = Id, ToPid = ToPid, FromPid = FromPid, Title = Title ?? "", Content = Content ?? "",
         CreatedAt = CreatedAt, ExpireAt = ExpireAt,
         Attachment = new MailAttachment(Coin, ItemTid, ItemNum, InstanceId).Encode()
     };
@@ -847,6 +848,7 @@ OR id >= (SELECT COALESCE(MAX(id),0) FROM mail) - @window ORDER BY id DESC";
     /// <summary>拍品状态和关联邮件在一个事务内提交。版本冲突时不生成邮件。</summary>
     public bool TransitionAuction(Auction next, int previousBidCount, params Mail[] mails)
     {
+        if (next.Status is not (1 or 2 or 3) || mails?.Length != (next.Status == 1 ? 2 : 1)) return false;
         try
         {
             using var conn = Open();
@@ -854,12 +856,15 @@ OR id >= (SELECT COALESCE(MAX(id),0) FROM mail) - @window ORDER BY id DESC";
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = @"UPDATE auction SET status=@status,curBid=@bid,curBidder=@bidder,bidCount=@count,
+deliveryTracked=1,sellerMailId=@sellerMail,buyerMailId=@buyerMail,
 buyerPid=@buyer WHERE id=@id AND sellerPid=@seller AND instanceId=@item AND mode=@mode
 AND status=0 AND bidCount=@previous";
             cmd.Parameters.AddWithValue("@id", next.Id);
             cmd.Parameters.AddWithValue("@seller", next.SellerPid);
             cmd.Parameters.AddWithValue("@item", next.InstanceId);
             cmd.Parameters.AddWithValue("@mode", next.Mode);
+            cmd.Parameters.AddWithValue("@sellerMail", mails[0].Id);
+            cmd.Parameters.AddWithValue("@buyerMail", next.Status == 1 ? mails[1].Id : (long?)null);
             cmd.Parameters.AddWithValue("@status", next.Status);
             cmd.Parameters.AddWithValue("@bid", next.CurBid);
             cmd.Parameters.AddWithValue("@bidder", next.CurBidder);

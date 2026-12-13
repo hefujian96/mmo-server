@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using System.Linq;
 using System.Threading.Tasks;
 using Mmo.Core.Diagnostics;
@@ -14,12 +17,11 @@ namespace Mmo.Server.Global;
 /// Trade 服务：**拍卖行 + 邮件**。
 ///
 /// <para>
-/// 线程模型：**单线程 actor（内存状态）+ handler 线程同步落库 + actor 外调 Base**。
+/// 内存状态由单线程 actor 管理。RPC 处理线程在 actor 外读写原单并调用 Base。
 /// </para>
 /// <list type="bullet">
 /// <item>拍卖表/邮件表只在 actor 线程读写 → 不需要锁，"先到先得"顺序天然确定；</item>
-/// <item>DB 写由 handler 线程在 actor **之外**同步执行，**回包前一定落库**——
-///       拍卖/邮件涉及资产，不能用异步写回（崩溃会丢记录、甚至物品凭空消失）；</item>
+/// <item>上架、固定价成交、发件和竞价先保存原单，Data 将资产与业务结果在同一事务内提交。</item>
 /// <item>调 Base 的 RPC（托管/发奖）一律在 actor 之外，避免 3s 超时卡住全服状态。</item>
 /// </list>
 ///
@@ -28,7 +30,7 @@ namespace Mmo.Server.Global;
 /// 给买家寄物品；下架把物品寄回卖家。Trade 自己不碰资产——发钱发物都是调 Base。
 /// </para>
 /// </summary>
-public sealed class TradeService : IDisposable
+public sealed partial class TradeService : IDisposable
 {
 
     /// <summary>竞拍默认时长（秒）。</summary>
@@ -37,6 +39,7 @@ public sealed class TradeService : IDisposable
     private readonly Dictionary<long, Auction> _auctions = new();
     private readonly HashSet<long> _settling = new();
     private readonly Queue<PendingBid> _bidRetries = new();
+    private readonly ConcurrentDictionary<string, BidSettlement> _unreservedBids = new();
     private int _checkingBids;
     private long _pendingBids;
     private readonly Dictionary<long, Mail> _mails = new();
@@ -48,6 +51,7 @@ public sealed class TradeService : IDisposable
     private readonly SingleThreadActor _state = new("trade-state");
 
     private readonly GlobalDb _db;
+    private readonly BidOrders _bidOrders;
     private readonly RpcServer _rpc;
 
     /// <summary>落库失败次数（数值型资产操作失败必须可见）。</summary>
@@ -56,8 +60,7 @@ public sealed class TradeService : IDisposable
     private long _auctionOps;
     private long _mailOps;
 
-    /// <summary>补偿次数（托管/领奖失败后回滚成功的次数）与退款次数。</summary>
-    private long _compensations;
+    /// <summary>竞价退款次数。</summary>
     private long _refunds;
 
     private readonly Timer _pruneTimer;
@@ -65,6 +68,10 @@ public sealed class TradeService : IDisposable
     public TradeService(string connectionString, int port)
     {
         _db = new GlobalDb(connectionString);
+        _bidOrders = new BidOrders(connectionString);
+        var pendingBids = _bidOrders.LoadPending();
+        _tradeOrders = new TradeOrders(connectionString);
+        var pendingTrades = _tradeOrders.LoadPending();
         _rpc = new RpcServer("trade", port);
         Register();
 
@@ -84,6 +91,25 @@ public sealed class TradeService : IDisposable
             if (m.Id > maxMailId) maxMailId = m.Id;
         }
 
+        foreach (var (id, pid, bid, attempts) in pendingBids)
+        {
+            if (!_auctions.TryGetValue(bid.AuctionId, out var current) || !_settling.Add(bid.AuctionId))
+                throw new InvalidOperationException($"Inconsistent outstanding bid auction={bid.AuctionId} cmd={id}");
+            var restored = RestoreBid(current, pid, bid);
+            if (restored.Mails != null)
+                foreach (var mail in restored.Mails) maxMailId = Math.Max(maxMailId, mail.Id);
+            _bidRetries.Enqueue(new PendingBid(id, RpcCodec.MakeOpId(pid, 0, Trace.Next()), bid, restored, attempts));
+            _pendingBids++;
+        }
+        foreach (var order in pendingTrades)
+        {
+            if (order.Kind == "buy" && !_settling.Add(order.AuctionId))
+                throw new InvalidOperationException($"Conflicting trade order {order.Id}");
+            maxAuctionId = Math.Max(maxAuctionId, order.AuctionId);
+            maxMailId = Math.Max(maxMailId, Math.Max(order.MailId, order.BuyerMailId));
+            _tradeRetries[(order.Pid, order.Id)] = new TradeRetry(order, true);
+        }
+        Log.Info($"[trade] restoredBids={_pendingBids} restoredTrades={pendingTrades.Count}");
         _nextAuctionId = maxAuctionId + 1;
         _nextMailId = maxMailId + 1;
 
@@ -107,7 +133,7 @@ public sealed class TradeService : IDisposable
     public string Stats =>
         $"stateQ={_state.Depth} auctions={_auctions.Count} mails={_mails.Count} " +
         $"auctionOps={Interlocked.Read(ref _auctionOps)} mailOps={Interlocked.Read(ref _mailOps)} " +
-        $"pendingBids={Interlocked.Read(ref _pendingBids)} dbFail={Interlocked.Read(ref _dbFail)} comp={Interlocked.Read(ref _compensations)} refunds={Interlocked.Read(ref _refunds)}";
+        $"pendingBids={Interlocked.Read(ref _pendingBids)} dbFail={Interlocked.Read(ref _dbFail)} pendingTrades={_tradeRetries.Count} refunds={Interlocked.Read(ref _refunds)}";
 
     // =================================================================
     //  注册
@@ -136,6 +162,7 @@ public sealed class TradeService : IDisposable
     private async void PruneExpired()
     {
         _ = ReconcileBidsAsync();
+        _ = ReconcileTradesAsync();
         try
         {
             var result = await _state.RunAsync(() =>
@@ -214,30 +241,6 @@ public sealed class TradeService : IDisposable
     }
 
     // =================================================================
-    //  调 Base（Trade 不碰资产）—— 只在 actor 外调用
-    // =================================================================
-
-    /// <summary>
-    /// 调 Base。**必须 await**：之前在车道线程上 <c>.GetAwaiter().GetResult()</c>，
-    /// 拍卖高峰时会把 RPC 车道的线程全堵住（一次 Base 抖动 = 一批玩家请求排队）。
-    /// </summary>
-    private static async Task<RpcEnvelope> CallBaseAsync(RpcMethod method, IMessage req, long pid)
-    {
-        try
-        {
-            return await RpcClient.For("base")
-                .CallAsync(method, req, 3000, idempotent: false,
-                           opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()))
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"[trade] 调 Base {method} 失败", ex);
-            return new RpcEnvelope { Code = ErrorCode.SystemErr };
-        }
-    }
-
-    // =================================================================
     //  拍卖
     // =================================================================
 
@@ -273,116 +276,6 @@ public sealed class TradeService : IDisposable
             return new ResAuction { Code = 0, Items = list };
         });
 
-    private async Task<IMessage> AuctionSellAsync(long pid, ReqAuctionSell req)
-    {
-        if (req.Price <= 0)
-            return new ResAuction { Code = ErrorCode.InvalidParam, Message = "价格非法" };
-
-        byte mode = req.Mode == 1 ? (byte)1 : (byte)0;
-
-        long buyout = 0;
-        int duration;
-
-        if (mode == 1)
-        {
-            // 竞价：price = 起拍价，buyout = 可选一口价，时长夹在 [10, 7200] 秒
-            if (req.BuyoutPrice > 0 && req.BuyoutPrice <= req.Price)
-                return new ResAuction { Code = ErrorCode.InvalidParam, Message = "一口价必须高于起拍价" };
-
-            buyout = req.BuyoutPrice;
-            duration = req.DurationSeconds <= 0 ? DefaultBidSeconds : Math.Clamp(req.DurationSeconds, 10, 7200);
-        }
-        else
-        {
-            duration = 48 * 3600;
-        }
-
-        // 托管：物品从卖家背包原子扣走（在 Base 里完成）—— actor 之外
-        var escrowResp = await CallBaseAsync(RpcMethod.EscrowItem, new RpcEscrowReq { InstanceId = req.InstanceId }, pid).ConfigureAwait(false);
-        var escrow = RpcCodec.Deserialize<RpcEscrowResp>(escrowResp.Payload);
-
-        if (escrowResp.Code != 0 || escrow.Code != 0)
-        {
-            int code = escrow.Code != 0 ? escrow.Code : escrowResp.Code;
-            Log.Warn($"[trade] 托管失败 pid={pid} inst={req.InstanceId} code={code}");
-            return new ResAuction { Code = code, Message = "上架失败" };
-        }
-
-        int escrowTid = escrow.Tid;
-        int escrowNum = escrow.Num;
-
-        // 托管已经成功（物品已从背包扣走）。从这里开始**任何失败都必须把物品退回去**，
-        // 否则玩家平白丢一件东西（托管成功 + 写拍卖失败 = 物品凭空消失）。
-        Auction auction;
-
-        try
-        {
-            auction = await _state.RunAsync(() =>
-            {
-                var a = new Auction
-                {
-                    Id = _nextAuctionId++,
-                    SellerPid = pid,
-                    InstanceId = req.InstanceId,
-                    Tid = escrowTid,
-                    Num = escrowNum <= 0 ? 1 : escrowNum,
-                    Price = req.Price,
-                    Status = 0,
-                    ExpireAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + duration,
-                    Mode = mode,
-                    BuyoutPrice = buyout,
-                };
-
-                // 落库确认后才允许购买或撤销。
-
-                return a.Clone();
-            }).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"[trade] 上架进 actor 失败 pid={pid} inst={req.InstanceId}", ex);
-            await RefundEscrowAsync(pid, escrowTid, escrowNum, "拍卖上架失败").ConfigureAwait(false);
-            return new ResAuction { Code = ErrorCode.SystemErr, Message = "上架失败，物品已退回" };
-        }
-
-        // 落库（actor 外）。失败 → 撤销内存里的拍卖 + 退回物品。
-        if (!_db.SaveAuction(auction))
-        {
-            Interlocked.Increment(ref _dbFail);
-            Interlocked.Increment(ref _compensations);
-
-            await RefundEscrowAsync(pid, escrowTid, escrowNum, "拍卖落库失败").ConfigureAwait(false);
-
-            return new ResAuction { Code = ErrorCode.SystemErr, Message = "上架失败，物品已退回" };
-        }
-
-        await _state.RunAsync(() => _auctions[auction.Id] = auction).ConfigureAwait(false);
-        Interlocked.Increment(ref _auctionOps);
-        return new ResAuction { Code = 0, AuctionId = auction.Id };
-    }
-
-    /// <summary>
-    /// 把托管出去的物品退回（补偿）。退不回去就是真的丢东西了：必须记 Error 并计数。
-    /// </summary>
-    private async Task RefundEscrowAsync(long pid, int tid, int num, string reason)
-    {
-        var resp = await CallBaseAsync(RpcMethod.AddItem,
-            new RpcAddItemReq { Tid = tid, Num = num <= 0 ? 1 : num, Reason = "auction_refund" }, pid)
-            .ConfigureAwait(false);
-
-        int code = resp?.Code == 0 && resp.Payload != null ? RpcCodec.Deserialize<RpcAck>(resp.Payload).Code : ErrorCode.SystemErr;
-
-        if (code == ErrorCode.Ok)
-        {
-            Interlocked.Increment(ref _refunds);
-            Log.Warn($"[trade] 补偿退回物品 pid={pid} tid={tid} num={num}（{reason}）");
-        }
-        else
-        {
-            Log.Error($"[trade] 补偿失败！pid={pid} tid={tid} num={num} code={code}（{reason}）—— 需要人工补发");
-        }
-    }
-
     /// <summary>下一次出价的最小值：首次 = 起拍价；之后 = 当前价 + max(1, 5%)。</summary>
     private static long MinNextBid(Auction a) => BidSettlement.Minimum(a.Price, a.CurBid);
 
@@ -394,13 +287,37 @@ public sealed class TradeService : IDisposable
         public Auction Snapshot;
         public long PrevBidder;
         public long PrevBid;
-        public bool BoughtOut;
         public Mail[] Mails;
-        public long EndAt;
     }
 
-    // 单个拍品仅有一版待判定。Trade 重启时以已提交的 auction、mail 和 reward_order 为准。
-    private sealed record PendingBid(string Id, string Op, BidSettlement Bid, BidApply Apply, int Attempts = 0, long Due = 0);
+    private sealed record PendingBid(string Id, string Op, BidSettlement Bid, BidApply Apply,
+        int Attempts = 0, long Due = 0, bool Reserved = true);
+
+    private static Mail RestoreMail(TradeMailWrite mail)
+    {
+        var item = MailAttachment.Decode(mail.Attachment);
+        return new Mail
+        {
+            Id = mail.Id, ToPid = mail.ToPid, FromPid = mail.FromPid, Title = mail.Title,
+            Content = mail.Content, Coin = item.Coin, ItemTid = item.Tid, ItemNum = item.Num,
+            InstanceId = item.InstanceId, CreatedAt = mail.CreatedAt, ExpireAt = mail.ExpireAt
+        };
+    }
+
+    private static BidApply RestoreBid(Auction current, long pid, BidSettlement bid)
+    {
+        var next = current.Clone();
+        next.CurBidder = pid;
+        next.CurBid = bid.Price;
+        next.BidCount = checked(bid.PreviousCount + 1);
+        Mail[] mails = null;
+        if (bid.SellerMail != null)
+        {
+            next.Status = 1;
+            mails = new[] { RestoreMail(bid.SellerMail), RestoreMail(bid.BuyerMail) };
+        }
+        return new BidApply { Snapshot = next, Mails = mails };
+    }
 
     private Task FinishBidAsync(BidApply apply, int code) => _state.RunAsync(() =>
     {
@@ -408,7 +325,7 @@ public sealed class TradeService : IDisposable
         if (code == ErrorCode.Ok)
         {
             _auctions[auction] = apply.Snapshot;
-            if (apply.Mails != null) foreach (var mail in apply.Mails) _mails[mail.Id] = mail;
+            if (apply.Mails != null) foreach (var mail in apply.Mails) _mails.TryAdd(mail.Id, mail);
         }
         _settling.Remove(auction);
     });
@@ -440,6 +357,12 @@ public sealed class TradeService : IDisposable
     {
         try
         {
+            if (!pending.Reserved)
+            {
+                await _bidOrders.ReserveAsync(pending.Id, RpcCodec.PidOf(pending.Op), pending.Bid);
+                pending = pending with { Reserved = true };
+                _unreservedBids.TryRemove(pending.Id, out _);
+            }
             var response = await RpcClient.For("base").SubmitAsync(RpcMethod.CommitBid, pending.Bid,
                 pending.Op, pending.Id, true, 2000);
             if (response.Code == 0 && response.Payload?.Length > 0)
@@ -453,6 +376,8 @@ public sealed class TradeService : IDisposable
         }
         catch (Exception ex) { Log.Error($"[trade] 竞价查单异常 cmd={pending.Id}", ex); }
 
+        try { if (pending.Reserved) await _bidOrders.RecordRetryAsync(pending.Id); }
+        catch (Exception ex) { Log.Warn($"[trade] 记录重试失败 cmd={pending.Id} {ex.Message}"); }
         int attempts = pending.Attempts + 1;
         if (attempts >= 5) Log.Error($"[trade] 长期待确认 auction={pending.Bid.AuctionId} cmd={pending.Id}");
         long delay = Math.Min(300_000, 5000 << Math.Min(6, attempts));
@@ -467,6 +392,37 @@ public sealed class TradeService : IDisposable
     /// </summary>
     private async Task<IMessage> AuctionBidAsync(long pid, ReqAuctionBid req)
     {
+        bool supplied = !string.IsNullOrEmpty(req.OrderId);
+        string orderId = supplied ? req.OrderId : Guid.NewGuid().ToString("N");
+        if (orderId.Length > 60 || !AssetMethods.ValidId(orderId))
+            return new ResAuctionBid { Code = ErrorCode.InvalidParam, AuctionId = req.AuctionId };
+        // bid_order 的主键全局唯一，客户端给的号只在玩家内唯一。
+        string id = "bid-" + Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"{pid}:{orderId}")))[..60];
+        var key = (pid, id);
+        ResAuctionBid Pending(int code = 503) => new() { Code = code, AuctionId = req.AuctionId, OrderId = orderId,
+            Message = code == 409 ? "订单参数冲突" : "出价结果待核对" };
+        if (!_processing.TryAdd(key, 0)) return Pending();
+        try
+        {
+            if (_unreservedBids.TryGetValue(id, out var pending))
+                return Pending(pending.AuctionId == req.AuctionId && pending.Price == req.Price ? 503 : 409);
+            var reply = supplied ? await _bidOrders.FindAsync(pid, id, req) : null;
+            reply ??= await PlaceBidAsync(pid, id, req);
+            reply.OrderId = orderId;
+            return reply;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[trade] 竞价查单失败 pid={pid} cmd={id}", ex);
+            return Pending();
+        }
+        finally { _processing.TryRemove(key, out _); }
+    }
+
+    private async Task<ResAuctionBid> PlaceBidAsync(long pid, string id, ReqAuctionBid req)
+    {
+        if (Interlocked.Read(ref _pendingBids) >= PendingTradeLimit)
+            return new ResAuctionBid { Code = ErrorCode.RateLimited, AuctionId = req.AuctionId };
         // 只在 actor 内预留拍品和邮件号，扣款与拍品条件更新由同一个事务裁决。
         var apply = await _state.RunAsync(() =>
         {
@@ -510,9 +466,7 @@ public sealed class TradeService : IDisposable
                 Snapshot = a.Clone(),
                 PrevBidder = prevBidder,
                 PrevBid = prevBid,
-                BoughtOut = buyout,
                 Mails = mails,
-                EndAt = a.ExpireAt,
             };
         }).ConfigureAwait(false);
 
@@ -523,26 +477,35 @@ public sealed class TradeService : IDisposable
         {
             AuctionId = req.AuctionId, PreviousCount = apply.Snapshot.BidCount - 1,
             PreviousBidder = apply.PrevBidder, PreviousBid = apply.PrevBid, Price = req.Price,
-            SellerMail = apply.Mails?[0].ToWrite(), BuyerMail = apply.Mails?[1].ToWrite()
+            SellerMail = apply.Mails?[0].ToWrite(), BuyerMail = apply.Mails?[1].ToWrite(), EndAt = apply.Snapshot.ExpireAt
         };
-        string id = "bid-" + Guid.NewGuid().ToString("N");
         var client = RpcClient.For("base");
         var op = RpcCodec.MakeOpId(pid, 0, Trace.Next());
-        var response = await client.SubmitAsync(RpcMethod.CommitBid, bid, op, id, false, 1800);
-        if (response.Code >= 500)
-            response = await client.SubmitAsync(RpcMethod.CommitBid, bid, op, id, true, 800);
-        if (response.Code != 0 || response.Payload?.Length is null or 0)
+        bool reserved = false;
+        int code;
+        try
         {
-            await _state.RunAsync(() => _bidRetries.Enqueue(new PendingBid(id, op, bid, apply)));
+            await _bidOrders.ReserveAsync(id, pid, bid);
+            reserved = true;
+            var response = await client.SubmitAsync(RpcMethod.CommitBid, bid, op, id, false, 1800);
+            if (response.Code >= 500)
+                response = await client.SubmitAsync(RpcMethod.CommitBid, bid, op, id, true, 800);
+            if (response.Code != 0 || response.Payload?.Length is null or 0)
+                throw new InvalidOperationException($"Unconfirmed bid RPC {response.Code}");
+            code = RpcCodec.Deserialize<RpcAck>(response.Payload).Code;
+        }
+        catch (Exception ex)
+        {
+            if (!reserved) _unreservedBids[id] = bid;
+            await _state.RunAsync(() => _bidRetries.Enqueue(new PendingBid(id, op, bid, apply, Reserved: reserved)));
             Interlocked.Increment(ref _pendingBids);
-            Log.Error($"[trade] 竞价待确认，保留拍品锁 auction={req.AuctionId} pid={pid} cmd={id}");
-            return new ResAuctionBid { Code = ErrorCode.SystemErr, AuctionId = req.AuctionId, Message = "出价结果待核对" };
+            Log.Error($"[trade] 竞价待确认 auction={req.AuctionId} pid={pid} cmd={id} reserved={reserved} {ex.Message}");
+            return new ResAuctionBid { Code = 503, AuctionId = req.AuctionId, Message = "出价结果待核对" };
         }
 
-        int code = RpcCodec.Deserialize<RpcAck>(response.Payload).Code;
         await FinishBidAsync(apply, code);
         if (code != ErrorCode.Ok)
-            return new ResAuctionBid { Code = code, AuctionId = req.AuctionId, Message = "竞价未成功" };
+            return BidOrders.Result(bid, code);
 
         // 退款意图已随新出价持久化。这里尝试立即到账，超时或崩溃由恢复任务接续。
         if (bid.PreviousBidder > 0 && bid.PreviousBid > 0)
@@ -556,66 +519,7 @@ public sealed class TradeService : IDisposable
 
         Interlocked.Increment(ref _auctionOps);
 
-        return new ResAuctionBid
-        {
-            Code = 0,
-            AuctionId = req.AuctionId,
-            CurBid = apply.Snapshot.CurBid,
-            MinNext = MinNextBid(apply.Snapshot),
-            EndAt = apply.EndAt,
-            BoughtOut = apply.BoughtOut,
-        };
-    }
-
-    private static async Task<int> SettleAsync(long pid, RpcTradeSettlement op)
-    {
-        var env = await CallBaseAsync(RpcMethod.TradeSettlement, op, pid).ConfigureAwait(false);
-        return env?.Code == 0 && env.Payload?.Length > 0
-            ? RpcCodec.Deserialize<RpcAck>(env.Payload).Code : ErrorCode.SystemErr;
-    }
-
-    private async Task<IMessage> AuctionBuyAsync(long pid, ReqAuctionBuy req)
-    {
-        // actor 内预留拍品和邮件号。事务提交之前，双方都不能看到邮件。
-        Mail seller = null, buyer = null;
-        var op = await _state.RunAsync(() =>
-        {
-            if (!_auctions.TryGetValue(req.AuctionId, out var a)) return (ErrorCode.NotFound, 0L);
-            if (pid == a.SellerPid || a.Mode != 0 || a.Price <= 0) return (ErrorCode.InvalidParam, 0L);
-            if (a.Status != 0 || a.ExpireAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() || !_settling.Add(a.Id))
-                return (ErrorCode.AuctionSold, 0L);
-
-            seller = NewMail(a.SellerPid, 0, "拍卖成交", "你的物品已售出",
-                RpcTradeSettlement.SellerIncome(a.Price), 0, 0, 0);
-            buyer = NewMail(pid, a.SellerPid, "拍卖购得", $"你买下了 {a.Price} 金币的物品",
-                0, a.Tid, a.Num, a.InstanceId);
-            return (ErrorCode.Ok, a.Price);
-        }).ConfigureAwait(false);
-        if (op.Item1 != ErrorCode.Ok) return new ResAuction { Code = op.Item1 };
-
-        int code = await SettleAsync(pid, new RpcTradeSettlement
-        {
-            AuctionId = req.AuctionId, Coin = -op.Item2, Mail = seller.ToWrite(), BuyerMail = buyer.ToWrite()
-        }).ConfigureAwait(false);
-
-        await _state.RunAsync(() =>
-        {
-            // 未知结果禁止回到可取消状态，避免超时后把已售物品退给卖家。
-            if (code == ErrorCode.SystemErr)
-            {
-                Interlocked.Increment(ref _dbFail);
-                Log.Error($"[trade] 成交未确认，锁定拍品待核对 auction={req.AuctionId} buyer={pid}");
-                return false;
-            }
-            _settling.Remove(req.AuctionId);
-            if (code != ErrorCode.Ok) return false;
-            _auctions[req.AuctionId].Status = 1;
-            _mails[seller.Id] = seller;
-            _mails[buyer.Id] = buyer;
-            Interlocked.Increment(ref _auctionOps);
-            return true;
-        }).ConfigureAwait(false);
-        return new ResAuction { Code = code, AuctionId = req.AuctionId };
+        return BidOrders.Result(bid, code);
     }
 
     private async Task<IMessage> AuctionCancelAsync(long pid, ReqAuctionCancel req)
@@ -668,80 +572,6 @@ public sealed class TradeService : IDisposable
 
             return new ResMail { Code = 0, Mails = list };
         });
-
-    private async Task<IMessage> MailSendAsync(long pid, ReqMailSend req)
-    {
-        if (req.ToPid <= 0 || req.Coin < 0 || req.Title?.Length > 64 || req.Content?.Length > 1024)
-            return new ResMail { Code = ErrorCode.InvalidParam };
-
-        var mail = await _state.RunAsync(() => NewMail(req.ToPid, pid,
-            string.IsNullOrWhiteSpace(req.Title) ? "无标题" : req.Title,
-            req.Content ?? "", req.Coin, 0, 0, 0)).ConfigureAwait(false);
-
-        // 玩家寄出的金币必须从发件人余额扣除，自寄也不能凭空增加资产。
-        int code = await SettleAsync(pid, new RpcTradeSettlement
-        {
-            Coin = -req.Coin, Mail = mail.ToWrite()
-        }).ConfigureAwait(false);
-        if (code != ErrorCode.Ok) return new ResMail { Code = code };
-        await _state.RunAsync(() => _mails[mail.Id] = mail).ConfigureAwait(false);
-        return new ResMail { Code = 0, MailId = mail.Id };
-    }
-
-    private async Task<IMessage> MailClaimAsync(long pid, ReqMailClaim req)
-    {
-        var plan = await _state.RunAsync(() =>
-        {
-            if (!_mails.TryGetValue(req.MailId, out var m)) return (ErrorCode.NotFound, (Mail)null);
-            if (m.ToPid != pid) return (ErrorCode.NoPermission, (Mail)null);
-            if (m.Status == 2) return (ErrorCode.MailAlreadyClaimed, (Mail)null);
-            if (m.ExpireAt > 0 && m.ExpireAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
-                return (ErrorCode.NotFound, (Mail)null);
-            return (ErrorCode.Ok, m.Clone());
-        }).ConfigureAwait(false);
-
-        if (plan.Item1 != ErrorCode.Ok) return new ResMail { Code = plan.Item1 };
-        var mail = plan.Item2;
-        int code = await SettleAsync(pid, new RpcTradeSettlement
-        {
-            ClaimId = mail.Id, Coin = mail.Coin, Tid = mail.ItemTid, Num = mail.ItemNum, InstanceId = mail.InstanceId
-        }).ConfigureAwait(false);
-        if (code != ErrorCode.Ok) return new ResMail { Code = code };
-
-        await _state.RunAsync(() =>
-        {
-            if (_mails.TryGetValue(mail.Id, out var current)) current.Status = 2;
-            return true;
-        }).ConfigureAwait(false);
-        Interlocked.Increment(ref _mailOps);
-        return new ResMail { Code = 0, MailId = mail.Id, Coin = mail.Coin, ItemTid = mail.ItemTid, ItemNum = mail.ItemNum };
-    }
-
-    private async Task<IMessage> MailClaimAllAsync(long pid, ReqMailClaimAll _)
-    {
-        var ids = await _state.RunAsync(() =>
-        {
-            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            return _mails.Values.Where(m => m.ToPid == pid && m.Status != 2 && (m.ExpireAt == 0 || m.ExpireAt > now))
-                .OrderByDescending(m => m.Id).Take(50).Select(m => m.Id).ToArray();
-        }).ConfigureAwait(false);
-
-        int claimed = 0;
-        long coin = 0;
-        foreach (long id in ids)
-        {
-            var result = (ResMail)await MailClaimAsync(pid, new ReqMailClaim { MailId = id }).ConfigureAwait(false);
-            if (result.Code != ErrorCode.Ok) continue;
-            claimed++;
-            coin += result.Coin;
-        }
-        return new ResMail
-        {
-            Code = claimed == 0 && ids.Length > 0 ? ErrorCode.SystemErr : ErrorCode.Ok,
-            ClaimedCount = claimed, ClaimedCoin = coin,
-            Message = claimed == ids.Length ? "" : $"未领取 {ids.Length - claimed} 封"
-        };
-    }
 
     /// <summary>内部发信（拍卖成交/下架/系统补偿都走它）。只在 actor 线程执行。</summary>
     private Mail NewMail(long toPid, long fromPid, string title, string content,

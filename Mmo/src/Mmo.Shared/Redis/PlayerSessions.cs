@@ -26,9 +26,17 @@ public sealed class PlayerSessions
         _prefix = prefix;
     }
 
-    // 用 GET 取精确的十进制字符串，避免 Lua double 截断 64 位版本。
+    // 按十进制字符串比较，不经 Lua double。保留 Redis 自增序列及现有玩家版本的上界。
+    // 时间下界降低 Redis 丢失所有键后重用旧版本的风险。时钟回拨和同时丢失全部持久数据仍需运维隔离。
     private const string Claim = @"
 local old = redis.call('HGET', KEYS[1], 'epoch')
+local current = redis.call('GET', KEYS[2])
+local function greater(a, b)
+    return a and (not b or #a > #b or (#a == #b and a > b))
+end
+local floor = ARGV[4]
+if greater(old, floor) then floor = old end
+if greater(floor, current) then redis.call('SET', KEYS[2], floor) end
 redis.call('INCR', KEYS[2])
 local epoch = redis.call('GET', KEYS[2])
 redis.call('HSET', KEYS[1], 'epoch', epoch)
@@ -40,7 +48,7 @@ return epoch";
     {
         if (pid <= 0) throw new ArgumentOutOfRangeException(nameof(pid));
         return (long)await _db.ScriptEvaluateAsync(Claim, new[] { Owner(pid), Sequence },
-            new RedisValue[] { LeaseSeconds, Replaced.ToString(), pid }).ConfigureAwait(false);
+            new RedisValue[] { LeaseSeconds, Replaced.ToString(), pid, DateTime.UtcNow.Ticks }).ConfigureAwait(false);
     }
 
     public async Task<bool> IsCurrentAsync(long pid, long epoch)

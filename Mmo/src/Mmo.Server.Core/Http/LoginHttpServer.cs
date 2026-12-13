@@ -13,7 +13,7 @@ using Mmo.Server.Core.Base;
 namespace Mmo.Server.Core.Http;
 
 /// <summary>
-/// 极简 HTTP/1.1 登录服（只支持 3 个端点，Connection: close）。
+/// 极简 HTTP/1.1 登录服（Connection: close）。
 /// <para>
 /// 为什么不用 ASP.NET Core：只要两三个接口，手写 100 行更轻；
 /// 也不用 HttpListener（需要 urlacl 权限）。
@@ -24,6 +24,7 @@ public sealed class LoginHttpServer
     private readonly IPlayerStore _store;
     private readonly TokenService _tokens;
     private readonly int _port;
+    private readonly Func<bool> _ready;
 
     /// <summary>
     /// 每次 /enter 时调用，返回当前该分配的网关地址。
@@ -35,12 +36,13 @@ public sealed class LoginHttpServer
     private CancellationTokenSource _cts;
 
     public LoginHttpServer(IPlayerStore store, TokenService tokens,
-                           int port, Func<(string host, int port)> pickGateway)
+                           int port, Func<(string host, int port)> pickGateway, Func<bool> ready = null)
     {
         _store = store;
         _tokens = tokens;
         _port = port;
         _pickGateway = pickGateway;
+        _ready = ready;
     }
 
     public int Port => _port;
@@ -101,6 +103,12 @@ public sealed class LoginHttpServer
                 var (method, path, body) = await ReadRequestAsync(stream, ct).ConfigureAwait(false);
                 if (method == null) return;
 
+                if (method == "GET" && path is "/live" or "/ready")
+                {
+                    bool ok = path == "/live" || _ready?.Invoke() == true;
+                    await WriteResponseAsync(stream, Json(new { ok }), ct, ok).ConfigureAwait(false);
+                    return;
+                }
                 string response = await RouteAsync(method, path, body).ConfigureAwait(false);
                 await WriteResponseAsync(stream, response, ct).ConfigureAwait(false);
             }
@@ -253,11 +261,12 @@ public sealed class LoginHttpServer
         return -1;
     }
 
-    private static async Task WriteResponseAsync(NetworkStream stream, string json, CancellationToken ct)
+    private static async Task WriteResponseAsync(NetworkStream stream, string json, CancellationToken ct, bool available = true)
     {
         var body = Encoding.UTF8.GetBytes(json);
         var head = Encoding.ASCII.GetBytes(
-            "HTTP/1.1 200 OK\r\n" +
+            (available ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.1 503 Service Unavailable\r\n") +
+            "Cache-Control: no-store\r\n" +
             "Content-Type: application/json; charset=utf-8\r\n" +
             $"Content-Length: {body.Length}\r\n" +
             "Connection: close\r\n\r\n");

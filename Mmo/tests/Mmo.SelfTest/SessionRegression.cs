@@ -117,6 +117,14 @@ internal static partial class Program
             Check("并发接管仅最高版本有效", claims.Distinct().Count() == claims.Length &&
                 (await Task.WhenAll(claims.Select(e => store.IsCurrentAsync(pid, e)))).Count(ok => ok) == 1 &&
                 await store.IsCurrentAsync(pid, claims.Max()));
+            await db.KeyDeleteAsync(prefix + "epoch");
+            long reseeded = await store.ClaimAsync(pid);
+            Check("丢失自增键后仍超过现有玩家版本", reseeded > claims.Max());
+            await db.KeyDeleteAsync(new RedisKey[] { prefix + "owner:" + pid, prefix + "epoch" });
+            await Task.Delay(25);
+            long restarted = await store.ClaimAsync(pid);
+            Check("空 Redis 恢复后新会话不复用首次版本", restarted > reseeded &&
+                !await store.IsCurrentAsync(pid, one) && await store.IsCurrentAsync(pid, restarted));
         }
         finally
         {

@@ -23,9 +23,11 @@ internal static partial class Program
     private static int _pass;
     private static int _fail;
 
-    private static int Main()
+    private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args.Length == 2 && args[0] == "--mysql-profile")
+            return DatabaseProfile.RunAsync(args[1]).GetAwaiter().GetResult();
         Console.WriteLine("================ M1 SelfTest ================");
 
         TestFrameHeader();
@@ -67,6 +69,7 @@ internal static partial class Program
 
         Console.WriteLine("============================================");
         Console.WriteLine($"  通过 {_pass} / 失败 {_fail}");
+        Console.WriteLine($"SELFTEST pass={_pass} fail={_fail}");
         return _fail == 0 ? 0 : 1;
     }
 
@@ -780,6 +783,10 @@ internal static partial class Program
 
         Check("1 万个物品 id 不重复", true);
         Check("物品 id 单调递增", monotonic);
+        var sequence = new ItemIdGen.Sequence(3);
+        var parallelIds = new long[65537];
+        System.Threading.Tasks.Parallel.For(0, parallelIds.Length, i => parallelIds[i] = sequence.Next());
+        Check("并发跨越四个物品序号段不回绕", new HashSet<long>(parallelIds).Count == parallelIds.Length);
 
         long sample = ItemIdGen.Next();
         var (sec, machine, seq) = ItemIdGen.Parse(sample);
@@ -849,17 +856,41 @@ internal static partial class Program
         sched.Start();
         CheckEq("一个场景只启动一个 looper", 1, sched.ActiveLooperCount);
         sched.Dispose();
+
+        using var started = new System.Threading.ManualResetEventSlim(false);
+        using var release = new System.Threading.ManualResetEventSlim(false);
+        using var isolated = new SceneScheduler(2, 20);
+        int first = 0, second = 0;
+        isolated.Attach(new DummyScene(10, () =>
+        {
+            started.Set();
+            release.Wait(TimeSpan.FromSeconds(4));
+        }), dedicated: true);
+        isolated.Attach(new DummyScene(11, () => System.Threading.Interlocked.Increment(ref first)));
+        isolated.Attach(new DummyScene(12, () => System.Threading.Interlocked.Increment(ref second)));
+        isolated.Start();
+        try
+        {
+            bool entered = started.Wait(TimeSpan.FromSeconds(1));
+            int a = first, b = second;
+            Check("热点线阻塞期间两条普通线均继续推进", entered && System.Threading.SpinWait.SpinUntil(() =>
+                System.Threading.Volatile.Read(ref first) >= a + 2 &&
+                System.Threading.Volatile.Read(ref second) >= b + 2, 1800));
+        }
+        finally { release.Set(); }
     }
 
     private sealed class DummyScene : SceneActor
     {
-        public DummyScene(int id)
+        private readonly Action _tick;
+        public DummyScene(int id, Action tick = null)
         {
+            _tick = tick;
             Id = id;
             Name = "dummy";
         }
 
-        public override void Tick(long nowMs) { }
+        public override void Tick(long nowMs) => _tick?.Invoke();
         protected override void Handle(in SceneMessage msg) { }
     }
 

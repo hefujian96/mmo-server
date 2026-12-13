@@ -45,8 +45,11 @@ public sealed partial class AssetService : IAssetService, IDisposable
 
     private SemaphoreSlim LoadGate(long playerId) => _loadGates[(uint)playerId % _loadGates.Length];
 
-    public AssetService(PlayerDataRepository repo, DataService data, ItemConfig items)
+    private readonly bool _checkVersions;
+
+    public AssetService(PlayerDataRepository repo, DataService data, ItemConfig items, bool checkVersions = false)
     {
+        _checkVersions = checkVersions;
         _repo = repo;
         _data = data;
         _items = items;
@@ -105,7 +108,13 @@ public sealed partial class AssetService : IAssetService, IDisposable
     public async Task<PlayerData> GetAsync(long playerId)
     {
         _lastAccess[playerId] = Environment.TickCount64;
-        if (_cache.TryGetValue(playerId, out var cached)) return cached;
+        if (_cache.TryGetValue(playerId, out var cached))
+        {
+            // 多 Base 部署按库中已提交版本复核本地缓存。并发写入仍由 Data 的条件更新裁决。
+            if (!_checkVersions || await _repo.ReadAssetVersionAsync(playerId).ConfigureAwait(false) == cached.AssetVersion)
+                return cached;
+            _cache.TryRemove(new KeyValuePair<long, PlayerData>(playerId, cached));
+        }
 
         var gate = LoadGate(playerId);
         await gate.WaitAsync().ConfigureAwait(false);

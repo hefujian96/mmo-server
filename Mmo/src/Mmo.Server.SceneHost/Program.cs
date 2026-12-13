@@ -140,6 +140,13 @@ internal static class Program
 
         // 解析本进程托管的线：MMO_SCENE_LINES=1:0,1:1,2:0
         var lines = ParseLines(Env("MMO_SCENE_LINES", "1:0"));
+        var dedicated = Env("MMO_SCENE_DEDICATED_LINES", "")
+            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        var hosted = lines.Select(line => $"{line.mapId}:{line.lineId}").ToHashSet();
+        if (!dedicated.IsSubsetOf(hosted)) throw new InvalidOperationException("Dedicated line is not hosted by this scene");
+        int loopers = EnvInt("MMO_LOOPER", 2);
+        int required = dedicated.Count + (dedicated.Count < hosted.Count ? 1 : 0);
+        if (required > loopers) throw new InvalidOperationException($"MMO_LOOPER must be at least {required}");
         int idx = 0;
         foreach (var (mapId, lineId) in lines)
         {
@@ -185,9 +192,9 @@ internal static class Program
             idx++;
         }
 
-        int loopers = EnvInt("MMO_LOOPER", 2);
-        _scheduler = new SceneScheduler(Math.Max(1, loopers), MmoConst.TickRate);
-        foreach (var e in _scenes.Values) _scheduler.Attach(e.Scene);
+        _scheduler = new SceneScheduler(loopers, MmoConst.TickRate);
+        bool Exclusive(SceneEntry entry) => dedicated.Contains($"{entry.MapId}:{entry.LineId}");
+        foreach (var e in _scenes.Values.OrderByDescending(Exclusive)) _scheduler.Attach(e.Scene, Exclusive(e));
         _scheduler.Start();
         Log.Info($"[sched] {_scheduler.Describe()} active={_scheduler.ActiveLooperCount}/{_scheduler.LooperCount} lines={_scenes.Count}");
 
@@ -258,7 +265,12 @@ internal static class Program
                     foreach (var line in _downlink.ProfileLines(total)) Log.Info(line);
 
                     foreach (var e in _scenes.Values)
-                        Log.Info($"[frame] map={e.MapId} line={e.LineId} {e.Scene.Performance.ReadAndReset()} {e.Scene.FrameProfile()}");
+                    {
+                        string window = e.Scene.Performance.ReadAndReset(out bool overloaded);
+                        string frame = $"[frame] map={e.MapId} line={e.LineId} {window} {e.Scene.FrameProfile()}";
+                        if (overloaded) Log.Warn(frame);
+                        else Log.Info(frame);
+                    }
 
                     Log.Info($"[rpc] {_rpc.Stats}");
                     Log.Info($"[egress] {_baseEgress.Stats}");

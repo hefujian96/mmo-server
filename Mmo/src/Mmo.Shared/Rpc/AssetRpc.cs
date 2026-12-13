@@ -9,6 +9,19 @@ namespace Mmo.Shared.Rpc;
 /// <summary>按原命令查询或提交。只有确实没有收据时才允许用同一个键重新投递。</summary>
 public static class AssetRpc
 {
+    /// <summary>同一业务意图最多一次查证重投。第一次 RPC 与查单共享总预算。</summary>
+    public static async Task<RpcEnvelope> SubmitWithRetryAsync(this RpcClient client, RpcMethod method,
+        IMessage request, string opId, string commandId, int totalMs = 2800)
+    {
+        if (totalMs <= 0) return new RpcEnvelope { Code = 504, Error = "Asset deadline exceeded" };
+        long deadline = Environment.TickCount64 + totalMs;
+        var result = await client.SubmitAsync(method, request, opId, commandId, false, Math.Min(totalMs, 2000));
+        int remaining = (int)(deadline - Environment.TickCount64);
+        return result.Code >= 500 && remaining > 0
+            ? await client.SubmitAsync(method, request, opId, commandId, true, remaining)
+            : result;
+    }
+
     public static async Task<RpcEnvelope> SubmitAsync(this RpcClient client, RpcMethod method, IMessage request,
         string opId, string commandId, bool reconcile, int timeoutMs = 3000)
     {

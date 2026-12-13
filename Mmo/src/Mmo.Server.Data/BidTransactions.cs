@@ -10,12 +10,31 @@ namespace Mmo.Server.Data;
 
 public sealed partial class MySqlDataWriter
 {
+    private static async Task CompleteBidAsync(MySqlConnection conn, MySqlTransaction tx, AssetBatchWire batch)
+    {
+        var r = batch.Receipt;
+        var bid = batch.Bid;
+        if (bid == null || !SHA256.HashData(RpcCodec.Serialize(bid)).AsSpan().SequenceEqual(r.RequestHash))
+            throw new InvalidOperationException("Missing or changed bid");
+        if (r.Code == 0) await CommitBidAsync(conn, tx, batch);
+
+        // 只有匹配 Trade 原始意图的结算才能生效，包括余额不足的明确拒绝。
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"UPDATE bid_order SET status=@status,finishedAt=UNIX_TIMESTAMP()
+WHERE commandId=@id AND pid=@pid AND auctionId=@lot AND status=0 AND UNHEX(SHA2(payload,256))=@hash";
+        cmd.Parameters.AddWithValue("@id", r.CommandId);
+        cmd.Parameters.AddWithValue("@pid", r.PlayerId);
+        cmd.Parameters.AddWithValue("@lot", bid.AuctionId);
+        cmd.Parameters.AddWithValue("@hash", r.RequestHash);
+        cmd.Parameters.AddWithValue("@status", r.Code == 0 ? 1 : 2);
+        if (await cmd.ExecuteNonQueryAsync() != 1) throw new InvalidOperationException("Bid intent mismatch");
+    }
+
     private static async Task CommitBidAsync(MySqlConnection conn, MySqlTransaction tx, AssetBatchWire batch)
     {
         var r = batch.Receipt;
         var b = batch.Bid;
-        if (b == null || !SHA256.HashData(RpcCodec.Serialize(b)).AsSpan().SequenceEqual(r.RequestHash))
-            throw new InvalidOperationException("Missing or changed bid");
 
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -52,7 +71,9 @@ AND bidCount=@count AND curBid=@prev AND curBidder=@bidder FOR UPDATE";
         }
 
         cmd.CommandText = @"UPDATE auction SET status=@sold,curBid=@price,curBidder=@pid,bidCount=bidCount+1,
-buyerPid=IF(@sold=1,@pid,0) WHERE id=@id";
+buyerPid=IF(@sold=1,@pid,0),deliveryTracked=1,sellerMailId=@sellerMail,buyerMailId=@buyerMail WHERE id=@id";
+        cmd.Parameters.AddWithValue("@sellerMail", b.SellerMail?.Id);
+        cmd.Parameters.AddWithValue("@buyerMail", b.BuyerMail?.Id);
         cmd.Parameters.AddWithValue("@sold", sold ? 1 : 0);
         cmd.Parameters.AddWithValue("@price", b.Price);
         if (await cmd.ExecuteNonQueryAsync() != 1) throw new InvalidOperationException("Auction update failed");

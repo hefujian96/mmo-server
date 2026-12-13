@@ -16,6 +16,8 @@ public sealed class BidSettlement : IMessage
     [ProtoMember(6)] public TradeMailWrite SellerMail { get; set; }
     [ProtoMember(7)] public TradeMailWrite BuyerMail { get; set; }
 
+    [ProtoMember(8)] public long EndAt { get; set; }
+
     public string RefundId => $"rw-outbid-{AuctionId}-{PreviousCount}";
     public RpcGrantRewardReq Refund => new() { Coin = PreviousBid, Reason = "auction_outbid" };
     public static long Minimum(long start, long current)

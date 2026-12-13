@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -33,7 +34,7 @@ internal static class Program
     private static readonly ConcurrentBag<long> LoginLatencyMs = new();
     private static readonly ConcurrentBag<long> EnterLatencyMs = new();
 
-    private static long _connOk, _connFail, _loginFail;
+    private static long _connOk, _connFail, _loginFail, _entered, _lost;
 
     // 幂等进图自测：进图成功后故意再发一次 ReqEnterScene，断言 WorldId 不变
     private static readonly bool DupEnter = Environment.GetEnvironmentVariable("MMO_STRESS_DUP_ENTER") == "1";
@@ -124,7 +125,8 @@ internal static class Program
             while (!cts.IsCancellationRequested && sw.Elapsed.TotalSeconds < seconds + 5)
             {
                 await Task.Delay(5000).ConfigureAwait(false);
-                long online = Interlocked.Read(ref _connOk) - Interlocked.Read(ref _connFail);
+                if (cts.IsCancellationRequested) break;
+                long online = Math.Max(0, Interlocked.Read(ref _entered) - Interlocked.Read(ref _lost));
                 Console.WriteLine($"  [{sw.Elapsed.TotalSeconds,5:F0}s] 在线={online,6}  收={Interlocked.Read(ref _recvFrames),9}  " +
                                   $"发={Interlocked.Read(ref _sendFrames),7}  错误={Interlocked.Read(ref _errors),5}");
             }
@@ -136,12 +138,10 @@ internal static class Program
         {
             if (cts.IsCancellationRequested) break;
 
-            clients.Add(new StressClient(i, httpPort, prefix, gwHost, gwPort));
+            clients.Add(new StressClient(i, httpPort, prefix, gwHost, gwPort, cts.Token));
 
             if ((i + 1) % rampPerSec == 0)
             {
-                var now = Interlocked.Read(ref _connOk);
-                Interlocked.Increment(ref _connOk);
                 await Task.Delay(1000).ConfigureAwait(false);
             }
         }
@@ -159,7 +159,7 @@ internal static class Program
         try { await reporter.ConfigureAwait(false); } catch { }
 
         PrintReport(count, seconds);
-        return _errors == 0 ? 0 : 0;   // 压测有错误也返回 0，报告里看
+        return _errors == 0 && _lost == 0 && _entered == count && _loginFail == 0 && _connFail == 0 ? 0 : 1;
     }
 
     /// <summary>裸连接测试：只建 TCP 连接并保持，不发协议包。</summary>
@@ -262,6 +262,7 @@ internal static class Program
         // 机器可读摘要（纯 ASCII）：受限终端/脚本里可以直接 grep 这一行
         Console.WriteLine($"SUMMARY conn={ok} connFail={Interlocked.Read(ref _connFail)} " +
                           $"loginFail={Interlocked.Read(ref _loginFail)} err={Interlocked.Read(ref _errors)} " +
+                          $"entered={Interlocked.Read(ref _entered)} lost={Interlocked.Read(ref _lost)} " +
                           $"loginP99={Pct(login, 0.99):F0} enterP99={Pct(enter, 0.99):F0} " +
                           $"recv={recv} send={send} " +
                           $"monsterClients={Interlocked.Read(ref _monsterClients)} " +
@@ -284,7 +285,8 @@ internal static class Program
 
         private readonly int _index;
         private readonly int _httpPort;
-        private readonly CancellationTokenSource _cts = new(TimeSpan.FromMinutes(5));
+        private readonly CancellationTokenSource _cts;
+        private readonly SemaphoreSlim _sendGate = new(1, 1);
 
         /// <summary>强制连接指定网关（双网关验证用）；为空则用 /enter 返回的地址。</summary>
         private readonly string _gwHost;
@@ -381,8 +383,10 @@ internal static class Program
 
         private readonly string _prefix;
 
-        public StressClient(int index, int httpPort, string prefix, string gwHost, int gwPort)
+        public StressClient(int index, int httpPort, string prefix, string gwHost, int gwPort, CancellationToken run)
         {
+            // 由本次压测统一结束，避免长稳期间客户端在第 5 分钟全部静默退出。
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(run);
             _index = index;
             _httpPort = httpPort;
             _prefix = prefix;
@@ -481,7 +485,8 @@ internal static class Program
 
                 var enterMsg = await _enterTcs.Task.ConfigureAwait(false);
                 EnterLatencyMs.Add(sw.ElapsedMilliseconds);
-                if (enterMsg.Code != 0) Interlocked.Increment(ref _errors);
+                if (enterMsg.Code != 0) { Interlocked.Increment(ref _errors); return; }
+                Interlocked.Increment(ref _entered);
 
                 await Task.Delay(100, _cts.Token).ConfigureAwait(false);
 
@@ -782,23 +787,32 @@ internal static class Program
 
         private async Task SendAsync(uint msgId, IMessage msg)
         {
-            if (_stream == null) return;
-
-            var buf = new byte[FrameHeader.MaxFrameLength];
-            int n = Codec.Encode(msgId, 0, Channel.Reliable, msg, buf);
-            if (n <= 0) return;
-
+            if (_stream == null || _cts.IsCancellationRequested) return;
             try
             {
-                await _stream.WriteAsync(buf.AsMemory(0, n), _cts.Token).ConfigureAwait(false);
-                Interlocked.Increment(ref _sendFrames);
+                // 聊天、战斗和混合请求共用一条 TCP 连接，同一时刻只允许一次写入。
+                await _sendGate.WaitAsync(_cts.Token).ConfigureAwait(false);
+                var buf = ArrayPool<byte>.Shared.Rent(FrameHeader.MaxFrameLength);
+                try
+                {
+                    int n = Codec.Encode(msgId, 0, Channel.Reliable, msg, buf);
+                    if (n <= 0) { Interlocked.Increment(ref _errors); return; }
+                    await _stream.WriteAsync(buf.AsMemory(0, n), _cts.Token).ConfigureAwait(false);
+                    Interlocked.Increment(ref _sendFrames);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buf);
+                    _sendGate.Release();
+                }
             }
+            catch (Exception) when (_cts.IsCancellationRequested) { }
             catch { Interlocked.Increment(ref _errors); }
         }
 
         private async Task ReceiveLoopAsync()
         {
-            var buf = new byte[16 * 1024];
+            var buf = new byte[FrameHeader.MaxFrameLength];
             int len = 0;
 
             try
@@ -830,7 +844,16 @@ internal static class Program
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is OperationCanceledException || _cts.IsCancellationRequested) { }
+            catch (Exception) { Interlocked.Increment(ref _errors); }
+            finally
+            {
+                if (!_cts.IsCancellationRequested)
+                {
+                    Interlocked.Increment(ref _lost);
+                    Dispose();
+                }
+            }
         }
 
         /// <summary>

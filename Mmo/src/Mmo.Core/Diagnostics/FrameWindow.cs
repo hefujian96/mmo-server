@@ -34,10 +34,14 @@ public sealed class FrameWindow
         return ">500";
     }
 
-    public string ReadAndReset()
+    public string ReadAndReset() => ReadAndReset(out _);
+
+    public string ReadAndReset(out bool overloaded)
     {
         lock (_bins)
         {
+            overloaded = (_count > 0 && _slow * 20L >= _count) ||
+                _maxInbox >= Mmo.Core.Actor.SceneActor.InboxCapacity * 3 / 4;
             if (_count == 0) return "frames=0";
             string line = $"frames={_count} p95ms={Percentile(95)} p99ms={Percentile(99)} " +
                 $"over50={_slow} slowPct={100.0 * _slow / _count:F2} inboxMax={_maxInbox} bytesPerFrame={_allocated / _count}";

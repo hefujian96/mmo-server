@@ -165,25 +165,38 @@ AND settled=@n-1 AND used>=@n";
         cmd.Transaction = tx;
         cmd.CommandText = @"SELECT pid,commandId,payload,attempts FROM reward_order WHERE status=0 AND retryAt<=UNIX_TIMESTAMP()
 ORDER BY retryAt LIMIT 16 FOR UPDATE SKIP LOCKED";
-        var orders = new List<RewardOrder>();
+        var claimed = new List<(long Pid, string Id, byte[] Payload, int Attempts)>();
         using (var reader = await cmd.ExecuteReaderAsync())
         {
             while (await reader.ReadAsync())
-            {
-                var order = Read(reader);
-                if (reader.GetInt32(3) >= 5) Log.Error($"[reward] 长期待确认 pid={order.PlayerId} cmd={order.CommandId}");
-                orders.Add(order);
-            }
+                claimed.Add((reader.GetInt64(0), reader.GetString(1), (byte[])reader[2], reader.GetInt32(3)));
         }
         cmd.CommandText = @"UPDATE reward_order SET retryAt=UNIX_TIMESTAMP()+LEAST(300,15*(1 << LEAST(5,attempts))),
 attempts=attempts+1 WHERE commandId=@id";
         var parameter = cmd.Parameters.Add("@id", MySqlDbType.VarChar);
-        foreach (var order in orders)
+        foreach (var order in claimed)
         {
-            parameter.Value = order.CommandId;
+            parameter.Value = order.Id;
             await cmd.ExecuteNonQueryAsync();
         }
         await tx.CommitAsync();
+
+        // 先提交本批领取窗口。单张坏单只延迟自身，不能让排在它后面的所有单据回滚。
+        var orders = new List<RewardOrder>(claimed.Count);
+        foreach (var row in claimed)
+        {
+            if (row.Attempts >= 5) Log.Error($"[reward] 长期待确认 pid={row.Pid} cmd={row.Id}");
+            try
+            {
+                if (row.Payload.Length == 0) throw new FormatException("Empty reward payload");
+                var request = RpcCodec.Deserialize<RpcGrantRewardReq>(row.Payload);
+                orders.Add(new RewardOrder(row.Pid, row.Id, request, true));
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"[reward] 原单无法解析 pid={row.Pid} cmd={row.Id} attempts={row.Attempts + 1}", ex);
+            }
+        }
         return orders;
     }
 }

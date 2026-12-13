@@ -131,22 +131,30 @@ FROM player WHERE id=@id LIMIT 1";
         }
     }
 
-    /// <summary>
-    /// 异步读一个玩家的完整数据。
-    /// <para>
-    /// 存在的意义：Base 的冷加载不能占用 RPC 车道线程。同步 <see cref="Load"/> 在
-    /// 每玩家锁里查库，玩家一多就把车道线程全堵在 MySQL 上（登录洪水时最明显）。
-    /// </para>
-    /// </summary>
+    /// <summary>多 Base 部署用已提交版本判定缓存是否需要重新加载。</summary>
+    public async Task<long?> ReadAssetVersionAsync(long playerId)
+    {
+        await using var conn = Open();
+        await conn.OpenAsync().ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT assetVersion FROM player WHERE id=@pid";
+        cmd.Parameters.AddWithValue("@pid", playerId);
+        object value = await cmd.ExecuteScalarAsync().ConfigureAwait(false);
+        return value == null ? null : Convert.ToInt64(value);
+    }
+
+    // 玩家行、背包和装备必须属于同一份已提交的快照。
     public async Task<PlayerData> LoadAsync(long playerId)
     {
         await using var conn = Open();
         await conn.OpenAsync().ConfigureAwait(false);
 
+        await using var tx = await conn.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead).ConfigureAwait(false);
         PlayerData p = null;
 
         await using (var cmd = conn.CreateCommand())
         {
+            cmd.Transaction = tx;
             cmd.CommandText = @"
 SELECT id, accountId, name, job, level, exp, hp, maxHp, mp, maxMp, ucoin, mapId, posX, posZ, assetVersion
 FROM player WHERE id=@id LIMIT 1";
@@ -175,17 +183,19 @@ FROM player WHERE id=@id LIMIT 1";
             };
         }
 
-        await LoadItemsAsync(conn, p).ConfigureAwait(false);
+        await LoadItemsAsync(conn, tx, p).ConfigureAwait(false);
+        await tx.CommitAsync().ConfigureAwait(false);
         p.ApplyEquipStats(_items);
         return p;
     }
 
-    private async Task LoadItemsAsync(MySqlConnection conn, PlayerData p)
+    private async Task LoadItemsAsync(MySqlConnection conn, MySqlTransaction tx, PlayerData p)
     {
         var loaded = new List<ItemInstance>();
 
         await using (var cmd = conn.CreateCommand())
         {
+            cmd.Transaction = tx;
             cmd.CommandText = "SELECT id, tid, num, strengthen, bound, affixes FROM item_instance WHERE ownerId=@o";
             cmd.Parameters.AddWithValue("@o", p.PlayerId);
 
@@ -209,6 +219,7 @@ FROM player WHERE id=@id LIMIT 1";
         try
         {
             await using var eq = conn.CreateCommand();
+            eq.Transaction = tx;
             eq.CommandText = "SELECT slot, instanceId FROM player_equip WHERE playerId=@p";
             eq.Parameters.AddWithValue("@p", p.PlayerId);
 
@@ -225,7 +236,7 @@ FROM player WHERE id=@id LIMIT 1";
                 p.Equip[(EquipSlot)slot] = item;
             }
         }
-        catch (MySqlException)
+        catch (MySqlException ex) when (ex.Number == 1146)
         {
             // 表还没建（首次升级）——忽略
         }

@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using Mmo.Game.Items;
+using Mmo.Server.BattleHost;
 using Mmo.Server.Core.Base;
 using Mmo.Server.Data;
 using Mmo.Shared.Common;
@@ -145,5 +146,31 @@ internal static partial class Program
         Check("没有足够券不会生成权益", await Unlock(assets, "life-c", 102) == 0 &&
             await Unlock(assets, "life-d", 103) == ErrorCode.NotEnoughItem &&
             read($"SELECT COUNT(*) FROM player_life WHERE pid={pid}") == 2 && repo.Load(pid).Bag.CountOf(6001) == 0);
+        // 竞技场胜负和奖励意图一起提交。模拟战斗进程在调用 Base 之前中断。
+        long balance = repo.Load(pid).Coin;
+        using var battle = new BattleDb(cs);
+        var first = battle.ApplyResult(pid, 10, true, 77, out var prize);
+        var loss = battle.ApplyResult(pid, -2, false, 77, out var none);
+        var second = battle.ApplyResult(pid, 10, true, 77, out var another);
+        Check("胜场积分与两张独立奖励单一起落库，负场不发奖", first.ok && second.ok && loss.ok && none == null &&
+            prize.CommandId != another.CommandId && second.wins == 2 && second.losses == 1 && second.score == 18 &&
+            read($"SELECT COUNT(*) FROM reward_order WHERE pid={pid} AND claimKey LIKE 'arena:%' AND status=0") == 2);
+
+        Sql($"UPDATE reward_order SET retryAt=0 WHERE commandId IN ('{prize.CommandId}','{another.CommandId}')");
+        Sql($"UPDATE reward_order SET payload=X'80' WHERE commandId='{prize.CommandId}'");
+        var claimed = await new RewardOrders(cs).ClaimDueAsync();
+        var winnerOrder = claimed.Single(o => o.CommandId == another.CommandId);
+        Check("坏单不阻塞同批正常奖励且自身执行退避", claimed.All(o => o.CommandId != prize.CommandId) &&
+            read($"SELECT attempts FROM reward_order WHERE commandId='{prize.CommandId}'") == 1);
+        await Send(winnerOrder);
+        await Send(winnerOrder);
+        Check("胜场回执丢失重复提交只增加一次金币", repo.Load(pid).Coin == balance + 77 &&
+            read($"SELECT COUNT(*) FROM item_log WHERE playerId={pid} AND commandId='{another.CommandId}'") == 1);
+        string origin = Convert.ToHexString(RpcCodec.Serialize(prize.Request));
+        Sql($"UPDATE reward_order SET payload=UNHEX('{origin}'),retryAt=0 WHERE commandId='{prize.CommandId}'");
+        var rescued = (await store.ClaimDueAsync()).Single(o => o.CommandId == prize.CommandId);
+        await Send(rescued);
+        Check("原始单据恢复后两次胜场各入账一次", repo.Load(pid).Coin == balance + 154 &&
+            read($"SELECT COUNT(*) FROM reward_order WHERE pid={pid} AND claimKey LIKE 'arena:%' AND status=1") == 2);
     }
 }

@@ -212,9 +212,11 @@ AND (expireAt=0 OR expireAt>UNIX_TIMESTAMP()) AND attachment <=> @attachment";
         if (op.AuctionId > 0)
         {
             var item = MailAttachment.Decode(op.BuyerMail.Attachment);
-            cmd.CommandText = @"UPDATE auction SET status=1,buyerPid=@pid
+            cmd.CommandText = @"UPDATE auction SET status=1,buyerPid=@pid,deliveryTracked=1,sellerMailId=@sellerMail,buyerMailId=@buyerMail
 WHERE id=@id AND mode=0 AND status=0 AND expireAt>UNIX_TIMESTAMP() AND sellerPid=@seller
   AND price=@price AND instanceId=@instance AND tid=@tid AND num=@num";
+            cmd.Parameters.AddWithValue("@sellerMail", op.Mail.Id);
+            cmd.Parameters.AddWithValue("@buyerMail", op.BuyerMail.Id);
             cmd.Parameters.AddWithValue("@id", op.AuctionId);
             cmd.Parameters.AddWithValue("@pid", pid);
             cmd.Parameters.AddWithValue("@seller", op.Mail.ToPid);

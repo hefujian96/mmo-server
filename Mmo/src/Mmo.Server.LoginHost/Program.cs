@@ -78,7 +78,8 @@ internal static class Program
         // 服务发现：启动自检，Redis 必须可用
         RedisBus.RequireAvailable("login");
 
-        _http = new LoginHttpServer(store, tokens, port, PickGateway);
+        using var readiness = new LoginReadiness(cs);
+        _http = new LoginHttpServer(store, tokens, port, PickGateway, readiness.IsReady);
         _http.Start();
 
         Log.Info($"[login] HTTP 端口 {port}");

@@ -106,11 +106,7 @@ public sealed class LifeService : IDisposable
         var ticket = new RpcRedeemTicket { Kind = req.Kind, ItemId = req.ItemId, TicketTid = entry.TicketTid };
         var op = RpcCodec.MakeOpId(pid, 0, trace);
         var client = RpcClient.For("base");
-        long deadline = Environment.TickCount64 + 2800;
-        var result = await client.SubmitAsync(RpcMethod.RedeemTicket, ticket, op, id, false, 2000);
-        int remaining = (int)(deadline - Environment.TickCount64);
-        if (result.Code >= 500 && remaining > 0)
-            result = await client.SubmitAsync(RpcMethod.RedeemTicket, ticket, op, id, true, remaining);
+        var result = await client.SubmitWithRetryAsync(RpcMethod.RedeemTicket, ticket, op, id);
         if (result.Code != 0)
         {
             Interlocked.Increment(ref _dbFail);

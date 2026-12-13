@@ -29,7 +29,7 @@ public sealed class ItemInstance
 /// <summary>
 /// 物品 id 生成器：<c>[41 位秒][8 位机器][14 位序列]</c>。
 /// <para>
-/// 不用数据库自增的原因：打怪掉落、拍卖上架时东西还没落库，需要立刻拿到全局唯一 id。
+/// Base 按逻辑秒批量预留编号，未使用的编号允许跳过。高位用于排查分配批次，不作为物品创建时间。
 /// </para>
 /// </summary>
 public static class ItemIdGen
@@ -43,23 +43,56 @@ public static class ItemIdGen
     /// <remarks>机器 8 位（256 台），序列 14 位（单机每秒 16384 个）。</remarks>
     private const long Epoch = 1_735_689_600;
 
-    private static int _machineId;
-    private static int _seq;
+    private static Sequence _sequence = new(0);
+    public static int MachineId => _sequence.Machine;
+    public static void Configure(int machineId, Func<long, long> reserve = null)
+        => Volatile.Write(ref _sequence, new Sequence(machineId, reserve));
+    public static long Next() => Volatile.Read(ref _sequence).Next();
 
-    public static int MachineId => _machineId;
-
-    public static void Configure(int machineId)
+    public sealed class Sequence
     {
-        _machineId = machineId & (int)MachineMask;
-    }
+        private sealed class Block
+        {
+            public readonly long Second;
+            public int Offset = -1;
+            public Block(long second) => Second = second;
+        }
 
-    public static long Next()
-    {
-        long sec = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - Epoch;
-        int seq = (int)(Interlocked.Increment(ref _seq) & SeqMask);
-        return (sec << (MachineBits + SeqBits))
-             | ((long)(_machineId & (int)MachineMask) << SeqBits)
-             | (long)seq;
+        public int Machine { get; }
+        private readonly Func<long, long> _reserve;
+        private readonly object _gate = new();
+        private Block _current;
+
+        public Sequence(int machine, Func<long, long> reserve = null)
+        {
+            if (machine < 0 || machine > MachineMask) throw new ArgumentOutOfRangeException(nameof(machine));
+            Machine = machine;
+            _reserve = reserve;
+            _current = Allocate(0);
+        }
+
+        private Block Allocate(long floor)
+        {
+            long min = Math.Max(floor, DateTimeOffset.UtcNow.ToUnixTimeSeconds() - Epoch);
+            long second = _reserve?.Invoke(min) ?? min;
+            if (second < min || second >= (1L << 41)) throw new InvalidOperationException("Invalid item ID block");
+            return new Block(second);
+        }
+
+        public long Next()
+        {
+            while (true)
+            {
+                var block = Volatile.Read(ref _current);
+                int seq = Interlocked.Increment(ref block.Offset);
+                if ((uint)seq <= SeqMask)
+                    return (block.Second << (MachineBits + SeqBits)) | ((long)Machine << SeqBits) | (uint)seq;
+
+                // 每个线程只消费自己取得的号段。旧段用完时只允许一个线程换段。
+                lock (_gate)
+                    if (_current == block) Volatile.Write(ref _current, Allocate(block.Second + 1));
+            }
+        }
     }
 
     /// <summary>把 id 拆回 (秒, 机器, 序列)，用于排查。</summary>

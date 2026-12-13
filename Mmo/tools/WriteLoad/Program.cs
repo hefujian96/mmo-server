@@ -134,6 +134,8 @@ internal static class Program
                           $"ops={total} opsPerSec={perSec:F1} successPerSec={successPerSec:F1} " +
                           $"elapsedSec={measured:F3} samples={lats.Length} p50={p50:F0} p99={p99:F0}");
 
+        foreach (var group in clients.SelectMany(c => c.Codes).GroupBy(p => p.Key).OrderBy(g => g.Key))
+            Console.WriteLine($"RESPONSE mode={mode} code={group.Key} count={group.Sum(p => p.Value)}");
         foreach (var c in clients) c.Dispose();
         return ok > 0 ? 0 : 1;
     }
@@ -174,6 +176,7 @@ internal static class Program
 
             sw.Stop();
             lats.Enqueue(sw.Elapsed.TotalMilliseconds);
+            c.RecordCode(resp?.Code);
 
             if (resp == null || resp.Code is ErrorCode.Timeout or ErrorCode.SystemErr or 502 or 504) other++;
             else if (resp.Code is ErrorCode.RateLimited or 503)
@@ -226,6 +229,7 @@ internal static class Program
 
             sw.Stop();
             lats.Enqueue(sw.Elapsed.TotalMilliseconds);
+            c.RecordCode(resp?.Code);
 
             if (resp == null || resp.Code is ErrorCode.Timeout or ErrorCode.SystemErr or 502 or 504) other++;
             else if (resp.Code is ErrorCode.RateLimited or 503)
@@ -288,6 +292,14 @@ internal static class Program
 
     private sealed class WlClient : IDisposable
     {
+        // 每个机器人只有一个压测循环。邮件清理和预热不计入主请求。
+        public readonly Dictionary<string, long> Codes = new();
+        public void RecordCode(int? code)
+        {
+            var key = code?.ToString() ?? "no_reply";
+            Codes[key] = Codes.GetValueOrDefault(key) + 1;
+        }
+
         public long RateLimited { get; private set; }
 
         public async Task BackoffAsync()

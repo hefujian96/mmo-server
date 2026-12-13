@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using Mmo.Core.Diagnostics;
@@ -45,8 +46,6 @@ internal static class Program
         int port = args.Length > 0 ? int.Parse(args[0]) : 7201;
         string cs = EnvConfig.MySql();
 
-        ItemIdGen.Configure(1);
-
         // Base 仍有 10 个同步 RPC 处理器，高并发下需要池线程兜底。
         ThreadPool.GetMinThreads(out int bw, out int bio);
         ThreadPool.SetMinThreads(Math.Max(bw, 200), Math.Max(bio, 200));
@@ -57,6 +56,10 @@ internal static class Program
         try
         {
             _store = StoreFactory.Create(cs);
+            string configured = Environment.GetEnvironmentVariable("MMO_BASE_NODE_ID") ?? "1";
+            if (!byte.TryParse(configured, out byte machine)) throw new ArgumentException("MMO_BASE_NODE_ID must be 0..255");
+            ItemIdGen.Configure(machine, new ItemIdClock(cs, machine).Reserve);
+            Log.Info($"[base] itemNode={machine}");
         }
         catch (Exception ex)
         {
@@ -76,7 +79,8 @@ internal static class Program
         ItemConfig.Current = itemCfg;
 
         var repo = new PlayerDataRepository(cs, itemCfg);
-        _assets = new AssetService(repo, _data, itemCfg);
+        _assets = new AssetService(repo, _data, itemCfg,
+            checkVersions: Environment.GetEnvironmentVariable("MMO_BASE_MULTI") == "1");
 
         _rpc = new RpcServer("base", port);
         Register();
@@ -135,11 +139,20 @@ internal static class Program
             {
                 try
                 {
-                    foreach (var order in await orders.ClaimDueAsync())
+                    var batch = await orders.ClaimDueAsync();
+                    var options = new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = 4 };
+                    await Parallel.ForEachAsync(batch.GroupBy(o => o.PlayerId), options, async (player, token) =>
                     {
-                        ct.ThrowIfCancellationRequested();
-                        await order.DeliverAsync(Trace.Next());
-                    }
+                        foreach (var order in player)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            try { await order.DeliverAsync(Trace.Next()); }
+                            catch (Exception ex) when (!token.IsCancellationRequested)
+                            {
+                                Log.Error($"[base] 奖励恢复失败 pid={order.PlayerId} cmd={order.CommandId}", ex);
+                            }
+                        }
+                    });
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {

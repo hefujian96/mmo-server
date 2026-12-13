@@ -359,6 +359,7 @@ public sealed class ReqAuctionSell : IMessage
 
     /// <summary>竞价时长（秒）；0 = 服务端默认，服务端会夹在 [10, 7200]。</summary>
     [ProtoMember(7)] public int DurationSeconds { get; set; }
+    [ProtoMember(8)] public string OrderId { get; set; }
 }
 
 /// <summary>出价（竞价模式）。金币会在出价时从买家扣除并冻结，被超越时自动退回。</summary>
@@ -367,6 +368,7 @@ public sealed class ReqAuctionBid : IMessage
 {
     [ProtoMember(1)] public long AuctionId { get; set; }
     [ProtoMember(2)] public long Price { get; set; }
+    [ProtoMember(3)] public string OrderId { get; set; }
 }
 
 [ProtoContract]
@@ -385,12 +387,14 @@ public sealed class ResAuctionBid : IMessage
     [ProtoMember(6)] public bool BoughtOut { get; set; }
 
     [ProtoMember(7)] public string Message { get; set; } = "";
+    [ProtoMember(8)] public string OrderId { get; set; }
 }
 
 [ProtoContract]
 public sealed class ReqAuctionBuy : IMessage
 {
     [ProtoMember(1)] public long AuctionId { get; set; }
+    [ProtoMember(2)] public string OrderId { get; set; }
 }
 
 [ProtoContract]
@@ -406,6 +410,7 @@ public sealed class ResAuction : IMessage
     [ProtoMember(2)] public AuctionItem[] Items { get; set; }
     [ProtoMember(3)] public long AuctionId { get; set; }
     [ProtoMember(4)] public string Message { get; set; }
+    [ProtoMember(5)] public string OrderId { get; set; }
 }
 
 // ---------------- 邮件 ----------------
@@ -436,18 +441,21 @@ public sealed class ReqMailSend : IMessage
     [ProtoMember(2)] public string Title { get; set; }
     [ProtoMember(3)] public string Content { get; set; }
     [ProtoMember(4)] public long Coin { get; set; }
+    [ProtoMember(5)] public string OrderId { get; set; }
 }
 
 [ProtoContract]
 public sealed class ReqMailClaim : IMessage
 {
     [ProtoMember(1)] public long MailId { get; set; }
+    [ProtoMember(2)] public string OrderId { get; set; }
 }
 
 /// <summary>一键领取所有可领邮件（最多 50 封/次）。</summary>
 [ProtoContract]
 public sealed class ReqMailClaimAll : IMessage
 {
+    [ProtoMember(1)] public string OrderId { get; set; }
 }
 
 [ProtoContract]
@@ -465,6 +473,7 @@ public sealed class ResMail : IMessage{
 
     /// <summary>一键领取：共发多少金币。</summary>
     [ProtoMember(9)] public long ClaimedCoin { get; set; }
+    [ProtoMember(10)] public string OrderId { get; set; }
 }
 
 // ---------------- 聊天 ----------------
