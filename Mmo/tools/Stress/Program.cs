@@ -26,7 +26,7 @@ namespace Mmo.Tools.Stress;
 /// 每 5 秒打印一次实时曲线，结束后输出 p50/p99 与吞吐。
 /// </para>
 /// </summary>
-internal static class Program
+internal static partial class Program
 {
     private static readonly MessageRegistry Registry = MessageRegistry.CreateDefault();
     private static readonly ProtobufNetCodec Codec = new(Registry);
@@ -82,6 +82,8 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+
+        if (args.Length > 0 && args[0] == "--online") return await RunOnlineAsync(args);
 
         // 裸连接模式：只建 TCP，不发任何协议包。用来隔离"连不上"是网关还是登录服的问题。
         if (args.Length > 0 && args[0] == "raw")
@@ -279,7 +281,7 @@ internal static class Program
     //  单个压测客户端
     // =================================================================
 
-    private sealed class StressClient : IDisposable
+    private sealed partial class StressClient : IDisposable
     {
         private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
 
@@ -432,7 +434,8 @@ internal static class Program
                 using var doc = JsonDocument.Parse(await loginResp.Content.ReadAsStringAsync().ConfigureAwait(false));
                 string token = doc.RootElement.GetProperty("token").GetString();
 
-                LoginLatencyMs.Add(sw.ElapsedMilliseconds);
+                var loginMs = sw.ElapsedMilliseconds;
+                LoginLatencyMs.Add(loginMs);
 
                 var enterResp = await Http.PostAsync($"http://127.0.0.1:{_httpPort}/enter",
                     new StringContent(JsonSerializer.Serialize(new { token }), Encoding.UTF8, "application/json"),
@@ -467,13 +470,16 @@ internal static class Program
                 var list = await _listTcs.Task.ConfigureAwait(false);
                 if (list.Players == null || list.Players.Length == 0) { Interlocked.Increment(ref _loginFail); return; }
 
-                await SendAsync(Msg.ReqSelectPlayer, new ReqSelectPlayer { PlayerId = list.Players[0].PlayerId })
-                    .ConfigureAwait(false);
-
+                _playerId = list.Players[0].PlayerId;
                 _selectTcs = new TaskCompletionSource<ResSelectPlayer>(TaskCreationOptions.RunContinuationsAsynchronously);
+                await SendAsync(Msg.ReqSelectPlayer, new ReqSelectPlayer { PlayerId = _playerId }).ConfigureAwait(false);
                 var selectDone = await Task.WhenAny(_selectTcs.Task, Task.Delay(5000, _cts.Token)).ConfigureAwait(false);
                 if (selectDone != _selectTcs.Task) { Interlocked.Increment(ref _loginFail); return; }
-                await _selectTcs.Task.ConfigureAwait(false);
+                if ((await _selectTcs.Task.ConfigureAwait(false)).Code != 0)
+                {
+                    Interlocked.Increment(ref _loginFail);
+                    return;
+                }
 
                 // 4) 进图：真实测量 = 发出 ReqEnterScene → 收到 ResEnterScene
                 _enterTcs = new TaskCompletionSource<ResEnterScene>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -485,7 +491,15 @@ internal static class Program
 
                 var enterMsg = await _enterTcs.Task.ConfigureAwait(false);
                 EnterLatencyMs.Add(sw.ElapsedMilliseconds);
-                if (enterMsg.Code != 0) { Interlocked.Increment(ref _errors); return; }
+                if (enterMsg.Code != 0 || enterMsg.WorldId <= 0)
+                {
+                    Interlocked.Increment(ref _errors);
+                    Console.Error.WriteLine($"[enter] index={_index} code={enterMsg.Code}");
+                    return;
+                }
+                _loginMs = loginMs;
+                _enterMs = sw.ElapsedMilliseconds;
+                _sceneId = enterMsg.SceneId;
                 Interlocked.Increment(ref _entered);
 
                 await Task.Delay(100, _cts.Token).ConfigureAwait(false);
@@ -521,13 +535,14 @@ internal static class Program
                 }
 
                 // 5) 行为循环
-                if (ChatEverySec > 0) _ = Task.Run(ChatLoopAsync);
-                if (MixEverySec > 0) _ = Task.Run(MixLoopAsync);
+                if (ChatEverySec > 0 && (!_onlineRun || _index % 50 == 0)) _ = Task.Run(ChatLoopAsync);
+                if (_onlineRun) _ = Task.Run(BusinessLoopAsync);
+                else if (MixEverySec > 0) _ = Task.Run(MixLoopAsync);
 
                 if (_fighter) await FighterLoopAsync().ConfigureAwait(false);
                 else await BehaviorLoopAsync().ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 Interlocked.Increment(ref _connFail);
@@ -799,6 +814,11 @@ internal static class Program
                     if (n <= 0) { Interlocked.Increment(ref _errors); return; }
                     await _stream.WriteAsync(buf.AsMemory(0, n), _cts.Token).ConfigureAwait(false);
                     Interlocked.Increment(ref _sendFrames);
+                    if (_onlineRun)
+                    {
+                        if (msgId == Msg.ReqMoveTo) Interlocked.Increment(ref _moves);
+                        if (msgId == Msg.ReqAttack || msgId == Msg.ReqCast) Interlocked.Increment(ref _attacks);
+                    }
                 }
                 finally
                 {
@@ -865,6 +885,7 @@ internal static class Program
             if (msgId == Msg.ResEnterScene || msgId == Msg.ResPlayerList || msgId == Msg.ResSelectPlayer)
                 return true;
 
+            if (_onlineRun && (msgId == _expected || msgId == Msg.ResPickup || msgId == Msg.ResChatSend)) return true;
             if (!_fighter) return false;
 
             if (msgId == Msg.ResEntityStates) return _decodeStates;
@@ -898,6 +919,14 @@ internal static class Program
             IMessage msg;
             try { msg = Codec.Decode(in header, payload); }
             catch { return; }
+
+            if (_onlineRun)
+            {
+                if (header.MsgId == _expected) _response?.TrySetResult(msg);
+                if (msg is ResPickup pickup) { if (pickup.Code == 0) Interlocked.Increment(ref _picked); else Interlocked.Increment(ref _pickupRejected); }
+                if (msg is ResChatSend chat && chat.Code != 0) Interlocked.Increment(ref _chatRejected);
+                if (msg is ResEntityEnter entity && entity.Entity?.Kind == 3) TryPickup(entity.Entity);
+            }
 
             switch (msg)
             {
@@ -972,6 +1001,7 @@ internal static class Program
 
                     foreach (var e in m3.Entities ?? Array.Empty<EntityView>())
                     {
+                        if (_onlineRun && e.Kind == 3) TryPickup(e);
                         if (e.Kind != 2) continue;
                         _monsters[e.WorldId] = new MonsterSpot { X = e.X, Z = e.Z, SeenMs = nowAoi };
                         anyMonster = true;
