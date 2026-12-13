@@ -335,7 +335,7 @@ public sealed class RpcServer : IDisposable
     public const int MaxFrame = 256 * 1024;
 
     private readonly string _service;
-    private readonly int _port;
+    private int _port;
     private readonly MessageRegistry _registry = MessageRegistry.CreateDefault();
     private readonly ProtobufNetCodec _codec;
 
@@ -424,13 +424,16 @@ public sealed class RpcServer : IDisposable
     public void Register(RpcMethod method, Func<RpcEnvelope, Task<RpcEnvelope>> handler)
         => _asyncHandlers[(int)method] = handler;
 
-    public void Start()
+    public void Start() => Start(IPAddress.Any);
+
+    public void Start(IPAddress bindAddress)
     {
         _cts = new CancellationTokenSource();
 
         _listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         _listener.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        _listener.Bind(new IPEndPoint(IPAddress.Any, _port));
+        _listener.Bind(new IPEndPoint(bindAddress, _port));
+        _port = ((IPEndPoint)_listener.LocalEndPoint).Port;
         _listener.Listen(128);
 
         ServiceRegistry.Register(_service, "127.0.0.1", _port);

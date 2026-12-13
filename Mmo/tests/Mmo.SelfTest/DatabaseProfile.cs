@@ -16,19 +16,44 @@ internal static class DatabaseProfile
     private const int Samples = 128;
     private const int Warmup = 16;
 
+    internal static async Task<MySqlConnection> OpenIsolatedAsync()
+    {
+        var db = new MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("MMO_SELFTEST_MYSQL"));
+        if (db.Server != "127.0.0.1" || db.Port != 14876 || db.Database != "mmo_regression" || !PerfStats.Enabled)
+            throw new InvalidOperationException("Expected an isolated profile worker");
+        var observer = new MySqlConnection(db.ConnectionString);
+        try
+        {
+            await observer.OpenAsync();
+            using var cmd = observer.CreateCommand();
+            cmd.CommandText = "SELECT @@datadir";
+            string path = (string)await cmd.ExecuteScalarAsync();
+            if (!string.Equals(path.TrimEnd('\\', '/'), Environment.GetEnvironmentVariable("MMO_GT_TMPDIR"),
+                StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Unexpected database directory");
+            return observer;
+        }
+        catch { observer.Dispose(); throw; }
+    }
+
+    internal static async Task<(long Waits, long Milliseconds)> ReadCounters(MySqlCommand cmd)
+    {
+        cmd.CommandText = @"SELECT
+MAX(IF(VARIABLE_NAME='Innodb_row_lock_waits',VARIABLE_VALUE,NULL)),
+MAX(IF(VARIABLE_NAME='Innodb_row_lock_time',VARIABLE_VALUE,NULL))
+FROM performance_schema.global_status WHERE VARIABLE_NAME IN ('Innodb_row_lock_waits','Innodb_row_lock_time')";
+        using var row = await cmd.ExecuteReaderAsync();
+        if (!await row.ReadAsync() || row.IsDBNull(0) || row.IsDBNull(1))
+            throw new InvalidOperationException("Missing MySQL lock counters");
+        return (Convert.ToInt64(row[0]), Convert.ToInt64(row[1]));
+    }
+
     public static async Task<int> RunAsync(string mode)
     {
         int scenario = Array.IndexOf(new[] { "batch", "asset", "batch-blocked", "asset-blocked" }, mode);
-        var db = new MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("MMO_SELFTEST_MYSQL"));
-        if (scenario < 0 || db.Server != "127.0.0.1" || db.Port != 14876 || db.Database != "mmo_regression" || !PerfStats.Enabled)
-            throw new InvalidOperationException("Expected an isolated profile worker");
-        using var observer = new MySqlConnection(db.ConnectionString);
-        await observer.OpenAsync();
+        if (scenario < 0) throw new ArgumentException("Unknown database profile");
+        using var observer = await OpenIsolatedAsync();
         using var cmd = observer.CreateCommand();
-        cmd.CommandText = "SELECT @@datadir";
-        string path = (string)await cmd.ExecuteScalarAsync();
-        if (!string.Equals(path.TrimEnd('\\', '/'), Environment.GetEnvironmentVariable("MMO_GT_TMPDIR"),
-            StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Unexpected database directory");
+        var db = new MySqlConnectionStringBuilder(observer.ConnectionString);
 
         bool asset = scenario % 2 != 0, blocked = scenario >= 2;
         long pid = 92100000 + scenario;
@@ -59,20 +84,8 @@ VALUES(@pid,@pid,CONCAT('profile',@pid),1,1,0,100,100,100,100,0,1,0,0,UNIX_TIMES
                 throw new InvalidOperationException("Asset update failed");
         }
 
-        async Task<(long Waits, long Milliseconds)> ReadCounters()
-        {
-            cmd.CommandText = @"SELECT
-MAX(IF(VARIABLE_NAME='Innodb_row_lock_waits',VARIABLE_VALUE,NULL)),
-MAX(IF(VARIABLE_NAME='Innodb_row_lock_time',VARIABLE_VALUE,NULL))
-FROM performance_schema.global_status WHERE VARIABLE_NAME IN ('Innodb_row_lock_waits','Innodb_row_lock_time')";
-            using var row = await cmd.ExecuteReaderAsync();
-            if (!await row.ReadAsync() || row.IsDBNull(0) || row.IsDBNull(1))
-                throw new InvalidOperationException("Missing MySQL lock counters");
-            return (Convert.ToInt64(row[0]), Convert.ToInt64(row[1]));
-        }
-
         for (int n = 1; n <= Warmup; ++n) await Write(n);
-        var before = await ReadCounters();
+        var before = await ReadCounters(cmd);
         int injected = 0;
         var latencies = new double[Samples];
         var run = Stopwatch.StartNew();
@@ -110,7 +123,7 @@ WHERE t.PROCESSLIST_ID=CONNECTION_ID()";
             latencies[i] = clock.Elapsed.TotalMilliseconds;
         }
         run.Stop();
-        var after = await ReadCounters();
+        var after = await ReadCounters(cmd);
         long waits = after.Waits - before.Waits, waitMs = after.Milliseconds - before.Milliseconds;
         if (waits != injected || (injected > 0 && waitMs <= 0))
             throw new InvalidOperationException($"Unexpected MySQL counters: injected={injected} waits={waits} ms={waitMs}");

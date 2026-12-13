@@ -18,6 +18,10 @@ on:
         description: 'Include failover, dual gateways, database profiles and short load tests'
         type: boolean
         default: false
+      data_capacity:
+        description: 'Run Data RPC capacity matrix and save CSV and JSONL reports'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -79,6 +83,7 @@ jobs:
       - name: Build, run SelfTest twice, GlobalTest and ledger checks
         env:
           EXTENDED: ${{ inputs.extended || false }}
+          DATA_CAPACITY: ${{ inputs.data_capacity || false }}
         run: |
           $options = @{}
           if ($env:EXTENDED -eq 'true') {
@@ -92,6 +97,7 @@ jobs:
               SoakBots = 16
             }
           }
+          if ($env:DATA_CAPACITY -eq 'true') { $options.DataCapacity = $true }
           ./scripts/test-isolated.ps1 -RedisBin "$env:RUNNER_TEMP\redis" @options
 
       - name: Summarize regression results
@@ -104,6 +110,18 @@ jobs:
             if ($result) { "- $test — $($result.Line)" >> $env:GITHUB_STEP_SUMMARY }
             else { "- $test — no result" >> $env:GITHUB_STEP_SUMMARY }
           }
+
+      - name: Save Data capacity measurements
+        if: success() && inputs.data_capacity
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: data-capacity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            Mmo/.tmp/logs/audit-*/capacity.csv
+            Mmo/.tmp/logs/audit-*/capacity.jsonl
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Preserve failed run logs and SQL snapshot
         if: failure()

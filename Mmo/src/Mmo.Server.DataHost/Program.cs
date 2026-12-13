@@ -21,7 +21,7 @@ namespace Mmo.Server.DataHost;
 /// </summary>
 internal static class Program
 {
-        private static MySqlDataWriter _writer;
+    private static MySqlDataWriter _writer;
     private static RpcServer _rpc;
 
     private static long _batches;
@@ -42,26 +42,8 @@ internal static class Program
 
         Log.Info("================ Data 启动（写库）================");
 
-        _writer = new MySqlDataWriter(cs);
-
         _rpc = new RpcServer("data", port);
-        _rpc.Register(RpcMethod.DataWriteBatch, HandleWriteBatch);
-        var orders = new RewardOrders(cs);
-        _rpc.Register(RpcMethod.DataReservePickup, async env =>
-        {
-            bool reserved = await orders.ReservePickupAsync(RpcCodec.PidOf(env.OpId), env.CommandId,
-                RpcCodec.Deserialize<RpcGrantRewardReq>(env.Payload));
-            return new RpcEnvelope { Code = reserved ? 0 : 409 };
-        });
-        _rpc.Register(RpcMethod.DataAssetCommand, async env =>
-        {
-            var batch = RpcCodec.Deserialize<AssetBatchWire>(env.Payload);
-            if (batch.Receipt == null || batch.Receipt.PlayerId != RpcCodec.PidOf(env.OpId)
-                || batch.Receipt.CommandId != env.CommandId) return new RpcEnvelope { Code = 400 };
-            var receipt = await _writer.SubmitAsync(batch);
-            return new RpcEnvelope { Payload = RpcCodec.Serialize(receipt) };
-        });
-        _rpc.Register(RpcMethod.DataSettleBatch, HandleWriteBatch);
+        RegisterHandlers(_rpc, cs);
         _rpc.Start();
 
         Log.Info($"[data] 端口 {port}");
@@ -91,6 +73,29 @@ internal static class Program
         catch (PlatformNotSupportedException) { stop.Wait(); }
 
         return 0;
+    }
+
+    // Each Data process owns one writer. The isolated capacity worker uses these same handlers.
+    internal static void RegisterHandlers(RpcServer rpc, string cs)
+    {
+        _writer = new MySqlDataWriter(cs);
+        rpc.Register(RpcMethod.DataWriteBatch, HandleWriteBatch);
+        var orders = new RewardOrders(cs);
+        rpc.Register(RpcMethod.DataReservePickup, async env =>
+        {
+            bool reserved = await orders.ReservePickupAsync(RpcCodec.PidOf(env.OpId), env.CommandId,
+                RpcCodec.Deserialize<RpcGrantRewardReq>(env.Payload));
+            return new RpcEnvelope { Code = reserved ? 0 : 409 };
+        });
+        rpc.Register(RpcMethod.DataAssetCommand, async env =>
+        {
+            var batch = RpcCodec.Deserialize<AssetBatchWire>(env.Payload);
+            if (batch.Receipt == null || batch.Receipt.PlayerId != RpcCodec.PidOf(env.OpId)
+                || batch.Receipt.CommandId != env.CommandId) return new RpcEnvelope { Code = 400 };
+            var receipt = await _writer.SubmitAsync(batch);
+            return new RpcEnvelope { Payload = RpcCodec.Serialize(receipt) };
+        });
+        rpc.Register(RpcMethod.DataSettleBatch, HandleWriteBatch);
     }
 
     private static void Shutdown()
