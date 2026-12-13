@@ -1,6 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <ItemGroup>
-    <ProjectReference Include="..\Mmo.Shared\Mmo.Shared.csproj" />
-    <ProjectReference Include="..\Mmo.Core\Mmo.Core.csproj" />
-  </ItemGroup>
-</Project>
