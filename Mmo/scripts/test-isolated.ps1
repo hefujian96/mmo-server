@@ -89,15 +89,27 @@ $verified = $false
 $proc = $redisProcess = $null
 New-Item -ItemType Directory -Path $dir | Out-Null
 try {
-    & mysqld --no-defaults --initialize-insecure "--datadir=$dir"
+    # The default error log lives inside the disposable data directory. Keep startup
+    # diagnostics with the run even if the server exits before opening its port.
+    & mysqld --no-defaults --console --initialize-insecure "--datadir=$dir" 2>&1 |
+        Tee-Object -FilePath "$logs\mysql-init.log"
     if ($LASTEXITCODE -ne 0) { throw 'MySQL initialization failed' }
     $proc = Start-Process -FilePath (Get-Command mysqld).Source -WindowStyle Hidden -PassThru -ArgumentList @(
         '--no-defaults', ('--datadir="{0}"' -f $dir), '--port=49876', '--bind-address=127.0.0.1',
-        '--mysqlx=OFF', '--skip-log-bin', '--innodb-buffer-pool-size=32M')
+        '--mysqlx=OFF', '--skip-log-bin', '--innodb-buffer-pool-size=32M', '--secure-file-priv=NULL', '--console'
+    ) -RedirectStandardOutput "$logs\mysqld.log" -RedirectStandardError "$logs\mysqld.err"
+    $listening = $false
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 400
-        if ($proc.HasExited) { throw 'MySQL failed to start' }
-        if (Get-NetTCPConnection -State Listen -LocalPort 49876 -ErrorAction SilentlyContinue) { break }
+        if ($proc.HasExited) { break }
+        if (Get-NetTCPConnection -State Listen -LocalPort 49876 -OwningProcess $proc.Id -ErrorAction SilentlyContinue) {
+            $listening = $true
+            break
+        }
+    }
+    if (!$listening) {
+        Get-Content -LiteralPath "$logs\mysqld.err" -Tail 20
+        throw 'Isolated MySQL did not start listening on port 49876'
     }
     $path = & mysql @dbc -e 'SELECT @@datadir'
     if ($LASTEXITCODE -ne 0 -or $proc.HasExited -or $path.TrimEnd('\') -ne $dir) { throw 'Unexpected MySQL data directory' }

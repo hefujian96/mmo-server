@@ -43,7 +43,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check the runner SDK against Mmo/global.json
+        id: sdk
+        run: |
+          if (Get-Command dotnet -ErrorAction SilentlyContinue) {
+            # From Mmo/ the CLI applies the repository's SDK roll-forward policy.
+            dotnet --version
+            if ($LASTEXITCODE -eq 0) { 'available=true' >> $env:GITHUB_OUTPUT }
+          }
+          exit 0
+
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: steps.sdk.outputs.available != 'true'
         with:
           global-json-file: Mmo/global.json
 
