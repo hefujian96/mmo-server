@@ -16,7 +16,7 @@ internal static partial class Program
     private static bool _onlineRun;
     private static long _moves, _attacks, _pickupSent, _picked, _pickupRejected, _chatRejected;
     private static readonly ConcurrentDictionary<int, long> Offers = new();
-    private static volatile ConcurrentQueue<Reply> _window;
+    private static volatile ReplyWindow _window;
     private readonly record struct Reply(string Name, int Code, double Ms);
 
     private static double? P99(IEnumerable<double> values)
@@ -32,7 +32,7 @@ internal static partial class Program
         var steps = args[1].Split(',').Select(int.Parse).ToArray();
         int ramp = int.Parse(args[2]), seconds = int.Parse(args[3]);
         if (steps.Length == 0 || steps.Length > 12 || !steps.SequenceEqual(steps.Distinct().Order()) ||
-            steps[0] <= 0 || steps[^1] > 10000 || ramp is < 1 or > 200 || seconds is < 15 or > 600)
+            steps[0] <= 0 || steps[^1] > 10000 || ramp is < 1 or > 200 || seconds is < 15 or > 1800)
             throw new ArgumentException("Invalid steps, ramp or hold time");
 
         _onlineRun = true;
@@ -60,28 +60,39 @@ internal static partial class Program
                     await Task.Delay(200);
                 await Task.Delay(3000);
                 var cohort = clients.Skip(previous).ToArray();
-                var replies = new ConcurrentQueue<Reply>();
+                var replies = new ReplyWindow();
                 int initial = Live(), min = initial;
                 long sent = _sendFrames, recv = _recvFrames, moves = _moves, attacks = _attacks, damage = _damageDealt;
                 long chat = _chatSent, chatAck = _chatAcks, chatFail = _chatRejected;
                 long pickups = _pickupSent, picked = _picked, rejected = _pickupRejected;
+                var push = DownlinkProbe.Enabled ? new PushWindow() : null;
                 var start = DateTimeOffset.Now;
+                _pushWindow = push;
                 _window = replies;
                 clock.Restart();
                 Console.WriteLine($"HOLD target={target} live={initial} start={start:O}");
+                int nextSample = 60;
                 while (clock.Elapsed.TotalSeconds < seconds)
                 {
                     await Task.Delay(1000);
-                    min = Math.Min(min, Live());
+                    int current = Live();
+                    min = Math.Min(min, current);
+                    if (seconds >= 120 && push != null && clock.Elapsed.TotalSeconds >= nextSample)
+                    {
+                        Console.WriteLine("ONLINE_SAMPLE " + JsonSerializer.Serialize(push.Interval(target, current, clock.Elapsed.TotalSeconds)));
+                        nextSample += 60;
+                    }
                 }
                 _window = null;
+                _pushWindow = null;
                 double elapsed = clock.Elapsed.TotalSeconds;
                 var finish = DateTimeOffset.Now;
                 var live = clients.Where(c => c.Online).ToArray();
-                var results = replies.ToArray();
+                var results = replies.Close();
                 var report = new
                 {
                     target, start, finish, elapsed, initial, min, live = live.Length, entered = _entered,
+                    downlink = push?.Report(),
                     lost = _lost, connFail = _connFail, loginFail = _loginFail, errors = _errors,
                     orderErrors = _enterOrderViolations,
                     scenes = live.GroupBy(c => c.SceneId).ToDictionary(g => g.Key, g => g.Count()),
@@ -91,15 +102,11 @@ internal static partial class Program
                     attacks = _attacks - attacks, damage = _damageDealt - damage,
                     chat = _chatSent - chat, chatAck = _chatAcks - chatAck, chatRejected = _chatRejected - chatFail,
                     pickups = _pickupSent - pickups, picked = _picked - picked, pickupRejected = _pickupRejected - rejected,
-                    requests = results.Length, success = results.Count(x => x.Code == 0),
-                    timeouts = results.Count(x => x.Code == -1), p99Ms = P99(results.Where(r => r.Code == 0).Select(r => r.Ms)),
-                    operations = results.GroupBy(r => r.Name).ToDictionary(g => g.Key, g => new
-                    {
-                        counts = g.GroupBy(r => r.Code).ToDictionary(h => h.Key, h => h.Count()),
-                        p99Ms = P99(g.Where(r => r.Code == 0).Select(r => r.Ms))
-                    })
+                    requests = results.Requests, success = results.Success, timeouts = results.Timeouts,
+                    p99Ms = results.Latency, operations = results.Operations
                 };
                 Console.WriteLine("ONLINE " + JsonSerializer.Serialize(report));
+                if (push != null && (report.downlink == null || !push.Valid)) complete = false;
                 complete &= min == target && live.Length == target && _errors == 0 && _lost == 0 &&
                     _loginFail == 0 && _connFail == 0 && report.success > 0 && report.timeouts == 0;
                 if (min < target * .95 || report.success == 0 || report.timeouts > report.requests * .05) break;
@@ -171,10 +178,16 @@ internal static partial class Program
             try
             {
                 await Task.Delay((_index * 7919) % 5000, ct);
-                int role = _index % 20, pair = _index / 20;
-                bool funded = role < 2 && await Query("sign", Msg.ReqSignIn, new ReqSignIn(), Msg.ResSignIn) != null;
+                // 每 20 人维持一组交易，每 30 秒一次。签到发 200 金币，商品单价 10，
+                // 每对做 15 轮后轮换。已上架的拍卖仍由原买家完成，不给账号直接加钱。
+                const int cyclesPerOffer = 6, cyclesPerPair = 15 * cyclesPerOffer;
+                int role = _index % 2, pair = _index / 2, slot = pair % 10;
+                bool funded = false;
                 for (int cycle = 0; !ct.IsCancellationRequested; cycle++)
                 {
+                    bool activePair = cycle / cyclesPerPair % 10 == slot;
+                    if (activePair && !funded && cycle % cyclesPerPair == 0)
+                        funded = await Query("sign", Msg.ReqSignIn, new ReqSignIn(), Msg.ResSignIn) != null;
                     switch ((cycle + _index) % 9)
                     {
                         case 0: await Query("shop", Msg.ReqShopList, new ReqShopList(), Msg.ResShopList); break;
@@ -190,7 +203,7 @@ internal static partial class Program
                         case 7: await Query("life", Msg.ReqLifeInfo, new ReqLifeInfo(), Msg.ResLifeInfo); break;
                         case 8: await Query("lots", Msg.ReqAuctionList, new ReqAuctionList { Page = 1, PageSize = 10 }, Msg.ResAuctionList); break;
                     }
-                    if (funded && role == 0 && cycle % 6 == 0 && !Offers.ContainsKey(pair))
+                    if (activePair && funded && role == 0 && cycle % cyclesPerOffer == 0 && !Offers.ContainsKey(pair))
                     {
                         var buy = new ReqShopBuy { Tid = 5009, Num = 1, OrderId = $"shop-{cycle}" };
                         if (await Query("purchase", Msg.ReqShopBuy, buy, Msg.ResShopBuy) != null)

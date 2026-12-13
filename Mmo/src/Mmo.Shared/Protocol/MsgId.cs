@@ -290,9 +290,8 @@ public static class Msg
     /// <para>网关的发送队列分级、场景的背压降频都以它为唯一判据。</para>
     /// </summary>
     public static bool IsDiscardableDownlink(uint msgId) =>
+        // 单实体和批量 AOI 进出都是增量，状态包无法重建漏掉的创建或移除。
         msgId == ResMonsterState
-        || msgId == ResEntityEnter
-        || msgId == ResEntityLeave
         || msgId == ResSyncStatus
         || msgId == ResMoveTo
         || msgId == ResEntityStates

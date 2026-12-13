@@ -24,13 +24,12 @@ namespace Mmo.Server.Scene;
 /// <para>
 /// 线程模型（三层，互不阻塞）：
 /// ① 场景线程：编码 → 一级队列（无锁、绝不等待网络）；
-/// ② flusher 线程（20ms）：按**字节预算**切批 + 按 endpoint 分组 → 投递到发送队列；
-/// ③ 每个 endpoint 一个发送任务：**异步** await RPC，同一网关内保持批次顺序。
+/// ② 单分批线程使用 5 ms 合并窗口，按目标和玩家分片切批。
+/// ③ 每个目标四个有界 FIFO，片内有序，不要求跨玩家全序。
 /// </para>
 /// <para>
 /// 有界策略：一级队列 <see cref="PushQueuePolicy.MaxQueuedItems"/>、
-/// 每 endpoint <see cref="PushQueuePolicy.SenderQueueBatches"/> 批；满了就丢并计数，
-/// 绝不阻塞场景线程。
+/// 每分片 <see cref="PushQueuePolicy.SenderQueueBatches"/> 批，预留必要消息空间。
 /// </para>
 /// </summary>
 public sealed partial class SceneDownlink : IClientDownlink, IDisposable
@@ -138,6 +137,8 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         public int Port;
         public string Key;
         public long SessionEpoch;
+        public int RecoveryPending;
+        public int Stopped;
     }
 
     private readonly ConcurrentDictionary<long, RouteInfo> _routes = new();
@@ -145,7 +146,22 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
     /// <summary>host:port → 发送分片。空 key 表示按服务名（单网关/兼容路径）。</summary>
     private readonly ConcurrentDictionary<string, EndpointSender[]> _senders = new();
 
-    private long _throttled;
+    private long _throttled, _stoppedRoutes, _offlineSkipped;
+
+    // 仅暂停当前路由。不得删除它后回落到无代次的默认网关，也不影响离场与位置保存。
+    public bool StopPush(long player, long epoch)
+    {
+        if (epoch <= 0 || !_routes.TryGetValue(player, out var route) || route.SessionEpoch != epoch) return false;
+        if (Interlocked.Exchange(ref route.Stopped, 1) == 0) Interlocked.Increment(ref _stoppedRoutes);
+        return true;
+    }
+
+    private bool IsOffline(long player)
+    {
+        if (!_routes.TryGetValue(player, out var route) || Volatile.Read(ref route.Stopped) == 0) return false;
+        Interlocked.Increment(ref _offlineSkipped);
+        return true;
+    }
 
     private Thread _flusher;
     private volatile bool _running;
@@ -171,6 +187,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
     private long _dropped;
     private long _droppedByWatermark;
     private long _droppedBySenderQueue;
+    private long _shed, _refusedItems, _stale, _invalidItems, _watermarkCritical, _beforeQueueDrop;
     private long _criticalDropped;
     private long _senderQueueDepth;
     private long _flushRounds;
@@ -256,6 +273,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         _running = true;
 
         _flusher = new Thread(Loop) { Name = "scene-downlink", IsBackground = true };
+        _recoveryTask = RecoverAsync();
         _flusher.Start();
     }
 
@@ -276,8 +294,11 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
 
     public string Stats =>
         $"pending={Interlocked.Read(ref _pending)} queuedKB={Interlocked.Read(ref _queuedBytes) >> 10} " +
-        $"sendQ={Interlocked.Read(ref _senderQueueDepth)} " +
+        $"sendQ={Interlocked.Read(ref _senderQueueDepth)} stoppedRoutes={_stoppedRoutes} offlineSkipped={_offlineSkipped} " +
         $"qDrop={Interlocked.Read(ref _droppedByWatermark)} sqDrop={Interlocked.Read(ref _droppedBySenderQueue)} " +
+        $"shed={_shed} ageShed={_ageShed} expired={_expired} sqRejected={_refusedItems} stale={_stale} invalidItems={_invalidItems} qCritical={_watermarkCritical} " +
+        $"rpcFailed={_rpcFailed} rpcUnknown={_rpcUnknown} gwStale={_gatewayStale} gwRejected={_gatewayRejected} gwFaults={_gatewayErrors} " +
+        $"resyncAck={_recoverySent} resyncFailed={_recoveryFailed} resyncStale={_recoveryStale} " +
         $"criticalDrop={Interlocked.Read(ref _criticalDropped)} oldestMs={OldestMs()} " +
         $"flushRounds={Interlocked.Read(ref _flushRounds)} " +
         $"statePkts={Interlocked.Read(ref _statePackets)} stateEnts={Interlocked.Read(ref _stateEntities)} " +
@@ -384,7 +405,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             _profileLastTicks = now;
 
             var rows = new List<(uint id, double items, double bytes, double dropped, double throttled, double avgB)>(_byMsg.Count);
-            double totalItems = 0, totalBytes = 0, totalDrop = 0, totalThrottle = 0;
+            double totalItems = 0, totalBytes = 0, totalThrottle = 0;
 
             foreach (var kv in _byMsg)
             {
@@ -409,7 +430,6 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
                 rows.Add((kv.Key, dItems, dBytes, dDrop, dThr, dItems > 0 ? dBytes / dItems : 0));
                 totalItems += dItems;
                 totalBytes += dBytes;
-                totalDrop += dDrop;
                 totalThrottle += dThr;
             }
 
@@ -440,9 +460,13 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             _prevCombatEvents = combatEvents;
             _prevCombatPkts = combatPkts;
 
-            // 生产 = 入队 + 被丢。队列满时 TryReserveQueueSlot 直接丢，不会进 Enqueued，
-            // 只看 enqueued 会把"生产"低估一半以上（1200 人时实测 39k vs 71k）。
-            double attempted = totalItems + totalDrop;
+            // 分片、路由和网关拒绝都已计入 Enqueued，不能再算一次生产。
+            long beforeDrop = Interlocked.Read(ref _beforeQueueDrop);
+            long dropped = Interlocked.Read(ref _dropped);
+            double attempted = totalItems + (beforeDrop - _prevBeforeDrop) / dt;
+            double totalDrop = (dropped - _prevDrop) / dt;
+            _prevBeforeDrop = beforeDrop;
+            _prevDrop = dropped;
             string perPlayer = onlinePlayers > 0
                 ? $" perPlayer={FormatRate(attempted / onlinePlayers)}/s"
                 : "";
@@ -510,6 +534,8 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
                       $"idleWakeups={idleShare.ToString("F1", CultureInfo.InvariantCulture)}%");
         }
 
+        foreach (var endpoint in _senders.Values)
+            foreach (var sender in endpoint) lines.Add(sender.Snapshot());
         return lines;
     }
 
@@ -570,6 +596,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
 
     public void Send(long playerId, uint msgId, IMessage msg)
     {
+        if (IsOffline(playerId)) return;
         if (!ShouldSend(playerId, msgId))
         {
             Interlocked.Increment(ref _throttled);
@@ -577,11 +604,17 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             return;
         }
 
-        if (!TryReserveQueueSlot(msgId)) return;
-
-        var body = EncodeBody(msgId, msg);
+        if (!TryReserveQueueSlot(playerId, msgId)) return;
+        byte[] body = null;
+        try { body = EncodeBody(msgId, msg); }
+        finally
+        {
+            if (body == null) Interlocked.Decrement(ref _pending);
+        }
         if (body == null)
         {
+            RecoverEncodeFailure(playerId, msgId);
+            Interlocked.Increment(ref _beforeQueueDrop);
             Interlocked.Increment(ref _dropped);
             Interlocked.Increment(ref StatOf(msgId).Dropped);
             return;
@@ -595,6 +628,11 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
     /// </summary>
     private bool SendEncoded(long playerId, uint msgId, byte[] body, bool owned = false, int bodyLen = -1)
     {
+        if (IsOffline(playerId))
+        {
+            if (owned) ReturnBody(body);
+            return false;
+        }
         if (!ShouldSend(playerId, msgId))
         {
             Interlocked.Increment(ref _throttled);
@@ -603,7 +641,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             return false;
         }
 
-        if (!TryReserveQueueSlot(msgId))
+        if (!TryReserveQueueSlot(playerId, msgId))
         {
             if (owned) ReturnBody(body);
             return false;
@@ -617,6 +655,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
     {
         int len = bodyLen > 0 ? bodyLen : body.Length;
 
+        long queued = Interlocked.Add(ref _queuedBytes, len);
         _queue.Enqueue(new GatewayPushItem
         {
             PlayerId = playerId,
@@ -624,14 +663,14 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             MsgId = msgId,
             Body = body,
             BodyLen = len,
+            ProbeStamp = DownlinkProbe.Stamp(),
             EnqueuedMs = Environment.TickCount64,
             Owned = owned,
         });
-        Interlocked.Increment(ref _pending);
         StatEnqueue(StatOf(msgId), len);
 
         // 只有积压到"突发阈值"才提前叫醒；平时让 flusher 攒满合并窗口再切，批次才装得满。
-        if (Interlocked.Add(ref _queuedBytes, len) >= BurstWakeBytes) SignalFlusher();
+        if (queued >= BurstWakeBytes) SignalFlusher();
     }
 
     // ================================================================
@@ -694,6 +733,8 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         var body = EncodeBody(msgId, msg);
         if (body == null)
         {
+            Interlocked.Add(ref _beforeQueueDrop, playerIds.Count);
+            foreach (long playerId in playerIds) RecoverEncodeFailure(playerId, msgId);
             Interlocked.Add(ref _dropped, playerIds.Count);
             Interlocked.Add(ref StatOf(msgId).Dropped, playerIds.Count);
             return;
@@ -701,10 +742,11 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
 
         long enqueuedAt = Environment.TickCount64;
         var stat = StatOf(msgId);
-        long addedBytes = 0;
+        bool wake = false;
 
         for (int i = 0; i < playerIds.Count; i++)
         {
+            if (IsOffline(playerIds[i])) continue;
             if (!ShouldSend(playerIds[i], msgId))
             {
                 Interlocked.Increment(ref _throttled);
@@ -712,25 +754,22 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
                 continue;
             }
 
-            if (!TryReserveQueueSlot(msgId)) continue;
+            if (!TryReserveQueueSlot(playerIds[i], msgId)) continue;
 
+            wake |= Interlocked.Add(ref _queuedBytes, body.Length) >= BurstWakeBytes;
             _queue.Enqueue(new GatewayPushItem
             {
                 PlayerId = playerIds[i],
                 SessionEpoch = _routes.TryGetValue(playerIds[i], out var route) ? route.SessionEpoch : 0,
                 MsgId = msgId,
                 Body = body,
+                ProbeStamp = DownlinkProbe.Stamp(),
                 EnqueuedMs = enqueuedAt,
             });
-            Interlocked.Increment(ref _pending);
             StatEnqueue(stat, body.Length);
-            addedBytes += body.Length;
         }
 
-        if (addedBytes <= 0) return;
-
-        // 同 Send：只有积压到突发阈值才提前叫醒
-        if (Interlocked.Add(ref _queuedBytes, addedBytes) >= BurstWakeBytes) SignalFlusher();
+        if (wake) SignalFlusher();
     }
 
     public void ClearRoute(long playerId) => _routes.TryRemove(playerId, out _);
@@ -745,32 +784,34 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
     /// 现在 50% 水位先丢可丢消息（记 <c>qDrop</c>），75% 水位才动关键消息（记 <c>criticalDrop</c>）。
     /// </para>
     /// </summary>
-    private bool TryReserveQueueSlot(uint msgId)
+    private bool TryReserveQueueSlot(long playerId, uint msgId)
     {
-        long pending = Interlocked.Read(ref _pending);
-        if (pending < PushQueuePolicy.HighWatermark) return true;
-
         bool discardable = Msg.IsDiscardableDownlink(msgId);
+        long limit = discardable ? PushQueuePolicy.HighWatermark : PushQueuePolicy.CriticalWatermark;
+        while (true)
+        {
+            long pending = Interlocked.Read(ref _pending);
+            if (pending >= limit) break;
+            if (Interlocked.CompareExchange(ref _pending, pending + 1, pending) == pending) return true;
+        }
+        Interlocked.Increment(ref _beforeQueueDrop);
 
         // 50%~75%：只丢可丢消息，关键消息照常入队
         if (discardable)
         {
             Interlocked.Increment(ref _dropped);
             Interlocked.Increment(ref StatOf(msgId).Dropped);
-            long n = Interlocked.Increment(ref _droppedByWatermark);
-            if ((n & 8191) == 1)
-                Log.Warn($"[scene-downlink] 一级队列到 50% 水位（{pending}/{PushQueuePolicy.MaxQueuedItems}），开始丢弃可丢消息，累计 {n} 条");
+            Interlocked.Increment(ref _droppedByWatermark);
             return false;
         }
 
         // 关键消息：75% 水位以下照常入队
-        if (pending < PushQueuePolicy.CriticalWatermark) return true;
+        Interlocked.Increment(ref _watermarkCritical);
+        if (_routes.TryGetValue(playerId, out var current)) RequestRecovery(playerId, current.SessionEpoch);
 
         Interlocked.Increment(ref _dropped);
         Interlocked.Increment(ref StatOf(msgId).Dropped);
-        long c = Interlocked.Increment(ref _criticalDropped);
-        if ((c & 1023) == 1)
-            Log.Error($"[scene-downlink] 一级队列到 75% 水位（{pending}/{PushQueuePolicy.MaxQueuedItems}），关键消息开始丢弃，累计 {c} 条");
+        Interlocked.Increment(ref _criticalDropped);
 
         return false;
     }
@@ -847,10 +888,11 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
     // ================================================================
 
     /// <summary>一个 shard 正在攒的批次（跨轮复用，稳态零分配）。</summary>
-    private sealed class ShardBucket
+    internal sealed class ShardBucket
     {
         public readonly List<GatewayPushItem> Items = new(512);
         public int Bytes;
+        public long FirstTick;
 
         public void Clear()
         {
@@ -903,6 +945,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
                     rounds++;
                 }
 
+                FlushTails(true);
                 long workTicks = Stopwatch.GetTimestamp() - wakeStart - sleptTicks;
 
                 Interlocked.Increment(ref _wakeups);
@@ -929,7 +972,6 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         if (_queue.IsEmpty) return false;
 
         long roundStart = Stopwatch.GetTimestamp();
-        ResetBuckets();
 
         int totalItems = 0;
         int totalBytes = 0;
@@ -941,9 +983,8 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
 
             if (it.Body == null)
             {
-                Interlocked.Decrement(ref _pending);
-                Interlocked.Increment(ref _dropped);
-                Interlocked.Increment(ref StatOf(it.MsgId).Dropped);
+                Interlocked.Increment(ref _invalidItems);
+                DropItem(it, true);
                 continue;
             }
 
@@ -953,11 +994,10 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
             string host = null;
             int port = 0;
             _routes.TryGetValue(it.PlayerId, out var route);
-            if (it.SessionEpoch != (route?.SessionEpoch ?? 0))
+            if (it.SessionEpoch != (route?.SessionEpoch ?? 0) || (route != null && Volatile.Read(ref route.Stopped) != 0))
             {
-                if (it.Owned) ReturnBody(it.Body);
-                Interlocked.Decrement(ref _pending);
-                Interlocked.Increment(ref _dropped);
+                Interlocked.Increment(ref _stale);
+                DropItem(it, false);
                 continue;
             }
             if (route != null)
@@ -979,28 +1019,18 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
                 FlushBucket(bucket, shardIndex);
             }
 
-            // 单条就超过整个批次预算：单独成批并告警（否则会永远卡住队列）
+            // 单条就超过整个批次预算：单独成批并在周期日志汇总
             if (shard.Items.Count == 0 && itemBytes > PushBatchBudget.MaxBatchBytes)
-            {
                 Interlocked.Increment(ref _oversizeItems);
-                Log.Warn($"[scene-downlink] 单条推送 {itemBytes}B 超过批次预算，单独成批 pid={it.PlayerId} msg=0x{it.MsgId:X8}");
-            }
 
+            if (shard.Items.Count == 0) shard.FirstTick = Stopwatch.GetTimestamp();
             shard.Items.Add(it);
             shard.Bytes += itemBytes;
             totalItems++;
             totalBytes += itemBytes;
         }
 
-        // 收尾：把没装满的桶也发掉
-        for (int i = 0; i < _bucketList.Count; i++)
-        {
-            var b = _bucketList[i];
-            for (int s = 0; s < b.Shards.Length; s++)
-            {
-                if (b.Shards[s].Items.Count > 0) FlushBucket(b, s);
-            }
-        }
+        FlushTails(!_mergeRounds || _queue.IsEmpty);
 
         long roundTicks = Stopwatch.GetTimestamp() - roundStart;
         Interlocked.Add(ref _roundTicks, roundTicks);
@@ -1012,13 +1042,19 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         return totalItems > 0;
     }
 
-    private void ResetBuckets()
+    // 仅合并同一次唤醒中相邻轮次的尾批。空闲、关停和预算耗尽时立即提交。
+    private readonly bool _mergeRounds = Environment.GetEnvironmentVariable("MMO_SCENE_PUSH_MERGE") != "0";
+    private void FlushTails(bool force)
     {
-        for (int i = 0; i < _bucketList.Count; i++)
-        {
-            var b = _bucketList[i];
-            for (int s = 0; s < b.Shards.Length; s++) b.Shards[s].Clear();
-        }
+        long now = Stopwatch.GetTimestamp();
+        foreach (var bucket in _bucketList)
+            for (int i = 0; i < bucket.Shards.Length; i++)
+            {
+                var shard = bucket.Shards[i];
+                if (shard.Items.Count != 0 && (force || now - shard.FirstTick >= SlowRoundTicks
+                    || shard.Bytes >= PushBatchBudget.MaxBatchBytes || shard.Items.Count >= MaxBatch))
+                    FlushBucket(bucket, i);
+            }
     }
 
     private EndpointBucket GetBucket(string key, string host, int port)
@@ -1040,31 +1076,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         if (count == 0) return;
 
         var sender = bucket.Senders[shardIndex];
-        var batch = new GatewayPushBatch { Items = shard.Items.ToArray() };
-        int batchBytes = shard.Bytes;
-
-        Interlocked.Increment(ref _sentBatchCount);
-        Interlocked.Add(ref _batchBytesTotal, batchBytes);
-        if (batchBytes > Interlocked.Read(ref _batchBytesMax))
-            Interlocked.Exchange(ref _batchBytesMax, batchBytes);
-
-        if (sender.TryEnqueue(batch))
-        {
-            Interlocked.Increment(ref _senderQueueDepth);
-        }
-        else
-        {
-            Interlocked.Increment(ref _droppedBySenderQueue);
-            Interlocked.Add(ref _dropped, count);
-            Interlocked.Add(ref _pending, -count);
-            for (int i = 0; i < count; i++)
-            {
-                Interlocked.Increment(ref StatOf(shard.Items[i].MsgId).Dropped);
-                if (shard.Items[i].Owned) ReturnBody(shard.Items[i].Body);
-            }
-            Log.Warn($"[scene-downlink] 网关 {sender.Key} 发送队列已满，丢弃 {count} 条（{batchBytes}B）");
-        }
-
+        OfferBatch(sender.Queue, shard);
         shard.Clear();
     }
 
@@ -1074,69 +1086,147 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         return _senders.GetOrAdd(key, _ =>
         {
             var arr = new EndpointSender[SenderShards];
+            // 共享地址的四片默认共用连接。显式分流时，固定分片与连接的对应关系，不能轮询选连接。
+            bool split = !string.IsNullOrEmpty(host) && port is > 0 and <= 65535 &&
+                Environment.GetEnvironmentVariable("MMO_SCENE_PUSH_CONNECTIONS") == "4";
             for (int i = 0; i < arr.Length; i++)
-                arr[i] = new EndpointSender(string.IsNullOrEmpty(key) ? "" : key + "#" + i, host, port, SendBatchAsync);
+            {
+                var client = split ? RpcClient.ForPushShard(host, port, i)
+                    : string.IsNullOrEmpty(host) ? RpcClient.For("gatewayrpc")
+                    : RpcClient.ForEndpoint("gatewayrpc", host, port);
+                arr[i] = new EndpointSender(string.IsNullOrEmpty(key) ? "" : key + "#" + i, client, split, SendBatchAsync);
+            }
             return arr;
         });
     }
 
     // ================================================================
-    //  每 endpoint 一个发送任务
+    //  每分片一个发送任务
     // ================================================================
 
     private sealed class EndpointSender
     {
-        private readonly BlockingCollection<GatewayPushBatch> _queue;
+        public readonly SendQueue Queue = new();
+        public readonly WindowLatency QueueTime = new(), RoundTrip = new(), Resume = new();
+        private readonly WindowLatency _encode = new(), _connect = new(), _sendLock = new(), _write = new(),
+            _response = new(), _decode = new(), _continuation = new(), _lane = new(), _handle = new(), _replyGate = new();
+        public long Started, Completed, ExpiredBatches;
+
+        public void Record(SendQueue.Work w, RpcEnvelope ack)
+        {
+            if (w.Written == 0 || w.Decoded == 0) return;
+            _encode.Observe(w.Encoded - w.Started);
+            _connect.Observe(w.BeforeLock - w.Encoded);
+            _sendLock.Observe(w.Acquired - w.BeforeLock);
+            _write.Observe(w.Written - w.Acquired);
+            _response.Observe(w.Read - w.Written);
+            _decode.Observe(w.Decoded - w.Read);
+            _continuation.Observe(w.Resumed - w.Decoded);
+            _lane.ObserveUs(ack.PushQueueUs);
+            _handle.ObserveUs(ack.PushHandleUs);
+            _replyGate.ObserveUs(ack.PushReplyGateUs);
+        }
+        public string Snapshot() => $"[downlink.shard] key={Key} continuous={_continuous} window={(_continuous && _pipeline ? 2 : 1)} connections={(_split ? SenderShards : 1)} {Queue.Stats()} started={Started} completed={Completed} expiredBatches={ExpiredBatches} " +
+            $"inflight={Started - Completed} queueP99Us={QueueTime.P99()} rpcP99Us={RoundTrip.P99()} resumeP99Us={Resume.P99()} " +
+            $"encodeP99Us={_encode.P99()} connectP99Us={_connect.P99()} sendLockP99Us={_sendLock.P99()} writeP99Us={_write.P99()} " +
+            $"responseP99Us={_response.P99()} decodeP99Us={_decode.P99()} continuationP99Us={_continuation.P99()} " +
+            $"laneP99Us={_lane.P99()} handleP99Us={_handle.P99()} replyGateP99Us={_replyGate.P99()}";
         private readonly Thread _thread;
-        private readonly Func<EndpointSender, GatewayPushBatch, Task> _send;
+        private readonly Func<EndpointSender, SendQueue.Work, Task> _send;
 
         public string Key { get; }
-        public string Host { get; }
-        public int Port { get; }
+        public RpcClient Client { get; }
+        private readonly bool _split;
 
-        public EndpointSender(string key, string host, int port, Func<EndpointSender, GatewayPushBatch, Task> send)
+        public EndpointSender(string key, RpcClient client, bool split, Func<EndpointSender, SendQueue.Work, Task> send)
         {
             Key = key;
-            Host = host;
-            Port = port;
+            Client = client;
+            _split = split;
             _send = send;
 
             // 用独立线程而不是 Task.Run：场景的 EnterScene 同步等待会打满线程池，
             // 发送任务一旦排在线程池里就会被饿死（实测只发出 75 批）。
-            _queue = new BlockingCollection<GatewayPushBatch>(
-                new ConcurrentQueue<GatewayPushBatch>(), PushQueuePolicy.SenderQueueBatches);
 
             _thread = new Thread(Run) { Name = "scene-send-" + key, IsBackground = true };
             _thread.Start();
         }
 
+        private readonly bool _pipeline = Environment.GetEnvironmentVariable("MMO_SCENE_PUSH_WINDOW") == "2";
+
+        // 同片最多两个在途批。从完整帧写出或失败结算起才允许下一批进入 RPC，
+        // 不能靠 Task 的创建顺序或 SemaphoreSlim 的唤醒顺序保证消息有序。
+        private async Task PipelineAsync(SendQueue.Work work)
+        {
+            Task previous = null;
+            SendQueue.Work priorWork = null;
+            try
+            {
+                do
+                {
+                    work.EnableWriteSignal();
+                    var current = StartSend(work);
+                    await work.WriteFinished.ConfigureAwait(false);
+                    if (previous != null)
+                    {
+                        bool waiting = !previous.IsCompleted;
+                        await previous.ConfigureAwait(false);
+                        // 写入后才开始等上一批，仅在确实挂起时计入恢复耗时。
+                        if (waiting) Resume.Observe(Stopwatch.GetTimestamp() - priorWork.CompletedAt);
+                    }
+                    previous = current;
+                    priorWork = work;
+                } while ((work = Queue.Take(false)) != null);
+            }
+            finally
+            {
+                if (previous != null) await previous.ConfigureAwait(false);
+            }
+        }
+
+        private readonly bool _continuous = Environment.GetEnvironmentVariable("MMO_SCENE_PUSH_DRAIN") != "0";
+
+        private Task StartSend(SendQueue.Work work)
+        {
+            QueueTime.Observe(Stopwatch.GetTimestamp() - work.Enqueued);
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            var pending = _send(this, work);
+            Interlocked.Add(ref Metrics.AllocSenderThread, GC.GetAllocatedBytesForCurrentThread() - start);
+            return pending;
+        }
+
+        // 空闲时由专用线程等信号，队列繁忙时续体直接取下一批。只有一个消费者。
+        private async Task DrainAsync(SendQueue.Work work)
+        {
+            do
+            {
+                await StartSend(work).ConfigureAwait(false);
+                Resume.Observe(Stopwatch.GetTimestamp() - work.CompletedAt);
+            } while ((work = Queue.Take(false)) != null);
+        }
+
         private void Run()
         {
-            foreach (var batch in _queue.GetConsumingEnumerable())
+            while (Queue.Take(true) is { } work)
             {
-                long allocStart = GC.GetAllocatedBytesForCurrentThread();
                 try
                 {
-                    _send(this, batch).GetAwaiter().GetResult();
+                    if (_continuous && _pipeline) PipelineAsync(work).GetAwaiter().GetResult();
+                    else if (_continuous) DrainAsync(work).GetAwaiter().GetResult();
+                    else
+                    {
+                        StartSend(work).GetAwaiter().GetResult();
+                        Resume.Observe(Stopwatch.GetTimestamp() - work.CompletedAt);
+                    }
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn($"[scene-downlink] 发送器 {Key} 异常：{ex.Message}");
-                }
-                finally
-                {
-                    Interlocked.Add(ref Metrics.AllocSenderThread,
-                        GC.GetAllocatedBytesForCurrentThread() - allocStart);
+                    Log.Error($"[scene-downlink] sender {Key} failed", ex);
                 }
             }
         }
 
-        public bool TryEnqueue(GatewayPushBatch batch) => _queue.TryAdd(batch);
-
-        public void Complete()
-        {
-            try { _queue.CompleteAdding(); } catch { }
-        }
+        public void Complete() => Queue.Complete();
 
         public void WaitDrain(int ms)
         {
@@ -1145,52 +1235,44 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
     }
 
     /// <summary>异步发送一批。所有出口（成功/失败/异常）都必须结算 _pending 和队列深度。</summary>
-    private async Task SendBatchAsync(EndpointSender sender, GatewayPushBatch batch)
+    private async Task SendBatchAsync(EndpointSender sender, SendQueue.Work work)
     {
-        int count = batch.Items?.Length ?? 0;
-        if (count == 0) return;
+        var batch = work.Materialize();
+        if (sender.Queue.MaxAgeMs > 0) ExpireStates(sender.Queue, batch, Environment.TickCount64);
+        int count = batch.Items.Length;
+        if (count == 0)
+        {
+            Interlocked.Decrement(ref _senderQueueDepth);
+            Interlocked.Increment(ref sender.ExpiredBatches);
+            work.CompletedAt = Stopwatch.GetTimestamp();
+            work.FinishWrite();
+            return;
+        }
 
         int batchBytes = 0;
         for (int i = 0; i < batch.Items.Length; i++)
-            batchBytes += PushBatchBudget.ItemBytes(ItemLen(batch.Items[i]));
+            batchBytes += PushBatchBudget.ItemBytes(batch.Items[i].Body.Length);
 
+        Interlocked.Increment(ref _sentBatchCount);
+        Interlocked.Add(ref _batchBytesTotal, batchBytes);
+        if (batchBytes > Interlocked.Read(ref _batchBytesMax))
+            Interlocked.Exchange(ref _batchBytesMax, batchBytes);
+        Interlocked.Increment(ref sender.Started);
         long t0 = Stopwatch.GetTimestamp();
 
         try
         {
-            // ⚠️ 必须传**空 OpId**！
-            // RPC 服务端对非空 OpId 做幂等缓存，如果这里给一个固定值，
-            // 第一次推送之后的所有批次都会命中缓存直接返回——数据被静默吞掉。
-            // 推送是"流"，天然不幂等，不该进缓存。
-            var client = string.IsNullOrEmpty(sender.Host)
-                ? RpcClient.For("gatewayrpc")
-                : RpcClient.ForEndpoint("gatewayrpc", sender.Host, sender.Port);
-
-            var resp = await client
-                .CallAsync(RpcMethod.GatewayPush, batch, timeoutMs: PushTimeoutMs, idempotent: false, opId: "")
+            // 推流使用空 OpId、禁用幂等重试，回包超时不重发整批。
+            var resp = await sender.Client
+                .PushAsync(batch, PushTimeoutMs, work)
                 .ConfigureAwait(false);
 
-            if (resp.Code == 413)
-            {
-                Interlocked.Increment(ref _payloadRejected);
-                Interlocked.Add(ref _dropped, count);
-                Log.Error($"[scene-downlink] 批次 {batchBytes}B 被 RPC 拒绝（payload 超限），丢弃 {count} 条");
-            }
-            else if (resp.Code != 0)
-            {
-                Interlocked.Add(ref _dropped, count);
-                Log.Warn($"[scene-downlink] push 失败 code={resp.Code} {resp.Error}，丢弃 {count} 条");
-            }
-            else
-            {
-                Interlocked.Increment(ref _sentBatches);
-                Interlocked.Add(ref _sentItems, count);
-            }
+            sender.Record(work, resp);
+            ApplyReceipt(batch.Items, resp, work.WriteAttempted);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            Interlocked.Add(ref _dropped, count);
-            Log.Warn($"[scene-downlink] push 异常：{ex.Message}，丢弃 {count} 条");
+            FailedPush(batch.Items, 502, work.WriteAttempted);
         }
         finally
         {
@@ -1202,9 +1284,13 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
                 if (batch.Items[i].Owned) ReturnBody(batch.Items[i].Body);
 
             long dt = Stopwatch.GetTimestamp() - t0;
+            sender.RoundTrip.Observe(dt);
+            Interlocked.Increment(ref sender.Completed);
             Interlocked.Increment(ref _rpcCalls);
             Interlocked.Add(ref _rpcTicks, dt);
             if (dt > Interlocked.Read(ref _rpcMaxTicks)) Interlocked.Exchange(ref _rpcMaxTicks, dt);
+            work.CompletedAt = Stopwatch.GetTimestamp();
+            work.FinishWrite(); // 编码、建连、写入失败也要释放窗口。
         }
     }
 
@@ -1220,13 +1306,13 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
         try { _workSignal.Release(); } catch (SemaphoreFullException) { }
 
         // 1) 先停生产者（flusher），避免它在 Complete 之后继续投递
-        try { _flusher?.Join(500); } catch { }
+        _flusher?.Join();
 
         // 2) 把一级队列剩余条目投递出去
         try
         {
-            for (int guard = 0; guard < 512 && !_queue.IsEmpty; guard++)
-                if (!DrainRound()) break;
+            while (!_queue.IsEmpty) DrainRound();
+            FlushTails(true);
         }
         catch { }
 
@@ -1244,5 +1330,7 @@ public sealed partial class SceneDownlink : IClientDownlink, IDisposable
                 s.WaitDrain(remain);
             }
         }
+        _recoveries.Writer.TryComplete();
+        _recoveryTask?.Wait(Math.Max(0, deadline - Environment.TickCount));
     }
 }

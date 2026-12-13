@@ -39,11 +39,11 @@ public static class PerfStats
         finally { Volatile.Write(ref _logging, 0); }
     }
 
-    public enum Stage { Connect, Send, Wait, Queue, Handle, Reply, Open, Begin, Receipt, Version, Apply, Commit, Rollback }
+    public enum Stage { Connect, Send, Wait, Queue, Handle, Reply, Open, Begin, Receipt, Version, Apply, Commit, Rollback, ReplyGate, ReplyEncode, ReplyWrite }
 
     public sealed class Series
     {
-        private readonly long[][] _bins = new long[(int)Stage.Rollback + 1][];
+        private readonly long[][] _bins = new long[(int)Stage.ReplyWrite + 1][];
         private long _total, _timeout, _rejected, _failed;
 
         public void Finish(int code)

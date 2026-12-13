@@ -862,7 +862,8 @@ public sealed partial class WorldScene
 
             if (_monsters.TryGetValue(e.TargetWorldId, out var m))
                 OnMonsterDied(m, e.AttackerWorldId);
-            else if (_players.TryGetValue(e.TargetWorldId, out var p))
+            // 战斗事件使用 WorldId，_players 的键是 PlayerId。按实体索引找回玩家后再按角色调度复活。
+            else if (FindPlayerByWorldId(e.TargetWorldId) is { } p)
                 OnPlayerDied(p, e.AttackerWorldId);
         }
     }

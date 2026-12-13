@@ -66,6 +66,16 @@ public sealed class RpcEnvelope : IMessage
     [ProtoMember(15)] public string CommandId { get; set; } = "";
     [ProtoMember(16)] public AssetOutcome Outcome { get; set; }
     [ProtoMember(17)] public int PositionLane { get; set; }
+    // 推送回执只携带负反馈，旧网关回空 ACK 仍可兼容。
+    [ProtoMember(18)] public int PushStale { get; set; }
+    [ProtoMember(19)] public int PushRejected { get; set; }
+    [ProtoMember(20)] public int PushCritical { get; set; }
+    [ProtoMember(21)] public int PushFaults { get; set; }
+    [ProtoMember(22)] public int PushQueueUs { get; set; }
+    [ProtoMember(23)] public int PushHandleUs { get; set; }
+    [ProtoMember(24)] public int PushReplyGateUs { get; set; }
+    [ProtoMember(25)] public int PushLane { get; set; }
+    [ProtoIgnore] internal long PushQueuedAt, PushStartedAt, PushReplySeen, PushReadAt;
 }
 
 public enum AssetOutcome { Unspecified, Rejected, Committed, Unknown }
@@ -214,6 +224,7 @@ public enum RpcMethod : int
 
     /// <summary>网关 → 场景：玩家存活心跳（防幽灵，TTL 兜底）。</summary>
     SceneTouch = 2009,
+    SceneStopPush = 2010,
 
     /// <summary>Base → Data：写一批变更。</summary>
     DataWriteBatch = 3001,
@@ -225,6 +236,7 @@ public enum RpcMethod : int
 
     /// <summary>场景 → 网关：反向批量推送。</summary>
     GatewayPush = 2100,
+    GatewayResync = 2101,
 
     // ---- Activity ----
     /// <summary>活动列表（Activity 服务）。</summary>
@@ -411,6 +423,7 @@ public sealed class RpcServer : IDisposable
     public string Name => _service;
     public int Port => _port;
     public int MethodCount => _handlers.Count + _asyncHandlers.Count;
+    public bool SplitPlayerLists { get; init; }
 
     private readonly PlayerSessions _sessions;
 
@@ -478,6 +491,9 @@ public sealed class RpcServer : IDisposable
 
             try
             {
+                // 只影响推送服务端的短 ACK，保留连接级回退开关。
+                if (_service == "gatewayrpc" && Environment.GetEnvironmentVariable("MMO_PUSH_NODELAY") == "1")
+                    socket.NoDelay = true;
                 while (!ct.IsCancellationRequested)
                 {
                     int n = await socket.ReceiveAsync(buf.AsMemory(len), SocketFlags.None, ct).ConfigureAwait(false);
@@ -524,6 +540,7 @@ public sealed class RpcServer : IDisposable
 
     /// <summary>按 playerId 串行派发的有序车道（见 <see cref="Dispatch"/>）。</summary>
     private readonly Concurrency.OrderedLanes _lanes = new(64);
+    private readonly bool _splitPush = Environment.GetEnvironmentVariable("MMO_GATEWAY_PUSH_LANES") == "4";
 
     /// <summary>有序车道诊断（车道数/投递/执行/失败/拒绝/最大队列）。</summary>
     public string LaneStats => _lanes.Stats;
@@ -547,13 +564,23 @@ public sealed class RpcServer : IDisposable
     {
         long queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         long key = RpcCodec.PidOf(req.OpId);
+        // 选角前没有 pid。首个请求可能创建角色，必须将同账号的查找与兜底创建串行化。
+        // 只占用四个现有车道，沿用总容量、队列超时和回包规则。缺少账号时保留共享车道。
+        if (SplitPlayerLists && key == 0 && (RpcMethod)req.Method == RpcMethod.PlayerList)
+        {
+            long account = RpcCodec.AccOf(req.OpId);
+            if (account > 0) key = long.MinValue + 32 + account % 4;
+        }
+        // 与其他 RPC 的分区键分离。未标记的聊天、旧版场景等继续经过共享车道。
+        if (_splitPush && (RpcMethod)req.Method == RpcMethod.GatewayPush && req.PushLane is >= 1 and <= 4)
+            key = long.MinValue + 16 + req.PushLane;
         // 查收据是独立只读操作，不能排在正在等待 Data 回包的同玩家写事务之后。
         if ((RpcMethod)req.Method == RpcMethod.AssetResult && key > 0) key = -1 - key % 64;
         if ((RpcMethod)req.Method == RpcMethod.DataPositions && req.PositionLane is >= 1 and <= 4)
             key = long.MinValue + req.PositionLane;
 
         bool control = (RpcMethod)req.Method is RpcMethod.Offline or RpcMethod.LeaveScene
-            or RpcMethod.SavePosition or RpcMethod.AssetResult or RpcMethod.LineRelease;
+            or RpcMethod.SavePosition or RpcMethod.AssetResult or RpcMethod.LineRelease or RpcMethod.GatewayResync or RpcMethod.SceneStopPush;
         bool accepted = _lanes.Post(key, () => ExecuteAsync(socket, req, ct, queuedAt), req.Payload?.Length ?? 0, control);
         if (!accepted) PerfStats.For("server", _service, (RpcMethod)req.Method)?.Finish(503);
         return accepted;
@@ -562,6 +589,11 @@ public sealed class RpcServer : IDisposable
     private async Task ExecuteAsync(Socket socket, RpcEnvelope req, CancellationToken ct, long queuedAt)
     {
         long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        if ((RpcMethod)req.Method == RpcMethod.GatewayPush)
+        {
+            req.PushQueuedAt = queuedAt;
+            req.PushStartedAt = startedAt;
+        }
         Interlocked.Increment(ref _dispatchCount);
         Interlocked.Add(ref _queueTicks, startedAt - queuedAt);
         var perf = PerfStats.For("server", _service, (RpcMethod)req.Method);
@@ -619,8 +651,22 @@ public sealed class RpcServer : IDisposable
         deadline.CancelAfter(RpcClient.SendTimeoutMs);
         try
         {
+            var replyPerf = req.PushStartedAt == 0 ? null : PerfStats.For("server", _service, RpcMethod.GatewayPush);
+            long beforeGate = req.PushStartedAt == 0 ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
             await gate.WaitAsync(deadline.Token).ConfigureAwait(false);
-            try { await SendAsync(socket, resp, deadline.Token).ConfigureAwait(false); }
+            try
+            {
+                if (beforeGate != 0)
+                {
+                    static int Us(long a, long b) => (int)Math.Min(int.MaxValue, System.Diagnostics.Stopwatch.GetElapsedTime(a, b).TotalMicroseconds);
+                    resp.PushQueueUs = Us(req.PushQueuedAt, req.PushStartedAt);
+                    resp.PushHandleUs = Us(req.PushStartedAt, beforeGate);
+                    long acquired = System.Diagnostics.Stopwatch.GetTimestamp();
+                    resp.PushReplyGateUs = Us(beforeGate, acquired);
+                    replyPerf?.Observe(PerfStats.Stage.ReplyGate, beforeGate, acquired);
+                }
+                await SendAsync(socket, resp, deadline.Token, replyPerf).ConfigureAwait(false);
+            }
             finally { gate.Release(); }
             Interlocked.Increment(ref _responseCount);
             Interlocked.Add(ref _respPayloadBytes, resp.Payload?.Length ?? 0);
@@ -719,7 +765,7 @@ public sealed class RpcServer : IDisposable
         return resp;
     }
 
-    private async Task SendAsync(Socket socket, RpcEnvelope msg, CancellationToken ct)
+    private async Task SendAsync(Socket socket, RpcEnvelope msg, CancellationToken ct, PerfStats.Series replyPerf)
     {
         // ⚠️ 这里曾经是 `new byte[MaxFrame]`（256KB）：**每个 RPC 响应**都分配一个 256KB 大对象，
         // 直接进 LOH（大对象堆）。场景每秒处理几千个 MoveTo/Attack，就是几百 MB/s 的 LOH 分配，
@@ -734,6 +780,7 @@ public sealed class RpcServer : IDisposable
             if (n <= 0) return;
 
             long tSend = System.Diagnostics.Stopwatch.GetTimestamp();
+            replyPerf?.Observe(PerfStats.Stage.ReplyEncode, tEncode, tSend);
             int offset = 0;
             while (offset < n)
             {
@@ -742,7 +789,9 @@ public sealed class RpcServer : IDisposable
                 if (sent <= 0) throw new SocketException((int)SocketError.ConnectionReset);
                 offset += sent;
             }
-            Interlocked.Add(ref _sendTicks, System.Diagnostics.Stopwatch.GetTimestamp() - tSend);
+            long written = System.Diagnostics.Stopwatch.GetTimestamp();
+            Interlocked.Add(ref _sendTicks, written - tSend);
+            replyPerf?.Observe(PerfStats.Stage.ReplyWrite, tSend, written);
         }
         finally
         {

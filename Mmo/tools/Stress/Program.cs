@@ -836,7 +836,8 @@ internal static partial class Program
 
         private async Task ReceiveLoopAsync()
         {
-            var buf = new byte[FrameHeader.MaxFrameLength];
+            // 5,000 个本机机器人按需扩容，避免仅接收缓冲就常驻 312.5 MiB。
+            var buf = new byte[_onlineRun ? 4096 : FrameHeader.MaxFrameLength];
             int len = 0;
 
             try
@@ -854,7 +855,12 @@ internal static partial class Program
                         if (!FrameHeader.TryRead(span, out var header)) return;
 
                         int total = (int)header.Length;
-                        if (span.Length < total) break;
+                        if (span.Length < total)
+                        {
+                            // 头已校验最大帧长，扩容后由下方逻辑保留半帧。
+                            if (total > buf.Length) Array.Resize(ref buf, Math.Min(FrameHeader.MaxFrameLength, Math.Max(total, buf.Length * 2)));
+                            break;
+                        }
 
                         OnFrame(in header, span.Slice(FrameHeader.Size, total - FrameHeader.Size));
                         offset += total;
@@ -905,6 +911,7 @@ internal static partial class Program
 
         private void OnFrame(in FrameHeader header, ReadOnlySpan<byte> payload)
         {
+            _pushWindow?.Observe(in header);
             Interlocked.Increment(ref _recvFrames);
 
             // 怪物状态包不解析内容，只计数：这是"场景推送真的到了客户端"的最直接证据

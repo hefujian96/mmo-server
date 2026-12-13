@@ -7,7 +7,7 @@ $rows = @(Get-Content -LiteralPath "$dir\online.log" -Encoding UTF8 | Where-Obje
     ForEach-Object { $_.Substring(7) | ConvertFrom-Json })
 if (!$rows.Count) { throw 'No completed online hold found' }
 $processes = Import-Csv -LiteralPath "$dir\online-process.csv"
-$scene = Select-String -LiteralPath "$dir\SceneHost.log" -Pattern '\[frame\] map=1 |\[downlink\] pending=|\[egress\] posted='
+$scene = Select-String -LiteralPath "$dir\SceneHost.log" -Pattern '\[frame\] map=1 |\[downlink\] pending=|\[downlink\.shard\] key=|\[egress\] posted='
 $gateway = Select-String -LiteralPath "$dir\Launcher.log" -Pattern '\[stats\] sessions='
 $ops = [Collections.Generic.List[object]]::new()
 
@@ -26,6 +26,41 @@ function Get-OnlineMetric($Lines, [string]$Field) {
     }
 }
 
+# Keep the original whole-run checks. Snapshot times are sample boundaries, not exact loss timestamps.
+$shards = [Collections.Generic.List[object]]::new()
+$delivery = foreach ($record in $scene) {
+    if ($record.Line -notmatch '^\[(\d\d:\d\d:\d\d\.\d\d\d)\].*\[downlink(\.shard)?\] (?:pending|key)=') { continue }
+    $time = $Matches[1]
+    $isShard = [bool]$Matches[2]
+    $firstHold = ([DateTimeOffset]$rows[0].start).LocalDateTime
+    $stamp = $firstHold.Date + [TimeSpan]::Parse($time)
+    if ($stamp -lt $firstHold.AddHours(-12)) { $stamp = $stamp.AddDays(1) }
+    if ($stamp -gt $firstHold.AddHours(12)) { $stamp = $stamp.AddDays(-1) }
+    $phase = 'exit'
+    $target = $rows[-1].target
+    foreach ($hold in $rows) {
+        $target = $hold.target
+        if ($stamp -lt ([DateTimeOffset]$hold.start).LocalDateTime) { $phase = 'ramp'; break }
+        if ($stamp -le ([DateTimeOffset]$hold.finish).LocalDateTime) { $phase = 'hold'; break }
+    }
+    $entry = [ordered]@{ stamp = $time; phase = $phase; target = $target }
+    if ($isShard) {
+        foreach ($m in [regex]::Matches($record.Line, '(?:^|\s)(\w+)=(\S+)')) {
+            $entry[$m.Groups[1].Value] = $m.Groups[2].Value
+        }
+        $shards.Add([pscustomobject]$entry)
+        continue
+    }
+    foreach ($key in 'routes','pending','sendQ','items','batches','dropped','criticalDrop','qDrop','qCritical',
+        'sqDrop','sqRejected','shed','stale','invalidItems','rpcFailed','rpcUnknown','gwStale','gwRejected',
+        'gwFaults','resyncAck','resyncFailed','resyncStale','encodeFail','stoppedRoutes','offlineSkipped','expired','ageShed') {
+        $entry[$key] = Get-OnlineMetric $record.Line $key
+    }
+    [pscustomobject]$entry
+}
+$delivery | Export-Csv -LiteralPath "$dir\online-downlink.csv" -Encoding UTF8
+if ($shards.Count) { $shards | Export-Csv -LiteralPath "$dir\online-downlink-shards.csv" -Encoding UTF8 }
+
 $summary = foreach ($row in $rows) {
     $start = ([DateTimeOffset]$row.start).LocalDateTime
     $finish = ([DateTimeOffset]$row.finish).LocalDateTime
@@ -34,6 +69,9 @@ $summary = foreach ($row in $rows) {
     $frames = @($lines | Where-Object { $_ -match '\[frame\]' })
     $routes = @($lines | Where-Object { $_ -match '\[downlink\]' })
     $drops = @(Get-OnlineMetric $routes 'dropped')
+    # Include the first (possibly partial) window as a separate observation. Keep the
+    # warmed-up delta below so a short burst just after login remains distinguishable.
+    $holdSamples = @($delivery | Where-Object { $_.target -eq $row.target -and $_.phase -eq 'hold' })
     $egress = @($lines | Where-Object { $_ -match '\[egress\]' })
     $sessions = @(Get-OnlineWindow $gateway $start $finish 0)
     $samples = @($processes | Where-Object {
@@ -90,6 +128,17 @@ $summary = foreach ($row in $rows) {
         Timeouts = $row.timeouts
         SuccessPerSec = [Math]::Round($row.success / $row.elapsed, 1)
         SuccessP99Ms = $row.p99Ms
+        PushSamples = $row.downlink.count
+        PushInvalid = $row.downlink.invalid
+        PushP50Ms = $row.downlink.p50
+        PushP95Ms = $row.downlink.p95
+        PushP99Ms = $row.downlink.p99
+        PushOver50 = $row.downlink.over50
+        PushPerSecond = if ($row.downlink.count -gt 0) { [Math]::Round($row.downlink.count / $row.elapsed, 1) }
+        PushOver50Pct = if ($row.downlink.count -gt 0) { [Math]::Round(100.0 * $row.downlink.over50 / $row.downlink.count, 3) }
+        PushWithin50Ms = if ($row.downlink.count -gt 0) { $row.downlink.invalid -eq 0 -and $row.downlink.p99 -le 50 }
+        SceneToGatewayP99Ms = $row.downlink.sceneToGatewayP99
+        GatewayToBotP99Ms = $row.downlink.gatewayToBotP99
         FrameWindows = $frames.Count
         MaxWindowP99Ms = (Get-OnlineMetric $frames 'p99ms' | Measure-Object -Maximum).Maximum
         Frames = (Get-OnlineMetric $frames 'frames' | Measure-Object -Sum).Sum
@@ -98,6 +147,8 @@ $summary = foreach ($row in $rows) {
         MaxDownlinkQueue = (Get-OnlineMetric $routes 'sendQ' | Measure-Object -Maximum).Maximum
         # Cumulative counter includes the ramp. Delta covers only the sampled stable interval.
         DownlinkDropTotal = $drops[-1]
+        FirstHoldSampleDropped = if ($holdSamples.Count) { $holdSamples[0].dropped }
+        HoldSampleDropIncrease = if ($holdSamples.Count -ge 2) { $holdSamples[-1].dropped - $holdSamples[0].dropped }
         SampledDropIncrease = $drops[-1] - $drops[0]
         CriticalDropTotal = (Get-OnlineMetric $routes 'criticalDrop' | Measure-Object -Maximum).Maximum
         EgressFailedTotal = (Get-OnlineMetric $egress 'failed' | Measure-Object -Maximum).Maximum

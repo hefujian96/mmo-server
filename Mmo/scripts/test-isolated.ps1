@@ -1,4 +1,4 @@
-﻿# Invoke in a dedicated Windows PowerShell process on an isolated test worker.
+# Invoke in a dedicated Windows PowerShell process on an isolated test worker.
 # pwsh -NoProfile -File scripts/test-isolated.ps1 -Smoke
 [CmdletBinding()]
 param(
@@ -20,8 +20,14 @@ param(
     [ValidateRange(2,64)][int]$DataPoolSize = 8,
     [switch]$CapacityOnly,
     [string]$OnlineSteps = '',
+    [switch]$SingleScene,
+    [long]$OnlineBotMask = 0,
+    [long]$OnlineSceneMask = 0,
+    [long]$OnlineGatewayMask = 0,
     [ValidateRange(1,200)][int]$OnlineRamp = 40,
-    [ValidateRange(15,600)][int]$OnlineHoldSeconds = 60,
+    [ValidateRange(15,1800)][int]$OnlineHoldSeconds = 60,
+    [switch]$OnlineProbe,
+    [switch]$OnlineDownlinkProfile,
     [ValidateRange(64,65536)][ValidateScript({$_ % 64 -eq 0})][int]$CapacitySamples = 512,
     [ValidateRange(1,32)][int]$CapacityBatchSize = 8,
     [switch]$Smoke
@@ -40,6 +46,19 @@ function Test-RegressionResult($Process, [string]$OutputLog, [string]$SuccessMar
 if ($SoakSeconds -gt 0 -and $SoakSeconds -lt 12 + [Math]::Ceiling($SoakBots / $SoakRamp)) {
     throw 'SoakSeconds must include the ramp and at least 12 seconds for login and sampling.'
 }
+if ($OnlineBotMask -or $OnlineSceneMask -or $OnlineGatewayMask) {
+    if (!$OnlineSteps) { throw 'Online CPU masks require OnlineSteps' }
+    $allowed = [Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity.ToInt64()
+    $used = 0L
+    foreach ($mask in @($OnlineBotMask,$OnlineSceneMask,$OnlineGatewayMask)) {
+        if ($mask -lt 0 -or ($mask -band $allowed) -ne $mask -or ($mask -band $used)) {
+            throw 'Use non-overlapping CPU masks inside the current processor affinity'
+        }
+        $used = $used -bor $mask
+    }
+}
+if ($SingleScene -and !$OnlineSteps) { throw 'SingleScene requires OnlineSteps' }
+if ($OnlineDownlinkProfile -and !$OnlineSteps) { throw 'OnlineDownlinkProfile requires OnlineSteps' }
 if ($BaseDataRate -and !$BaseDataCapacity) { throw 'BaseDataRate requires BaseDataCapacity' }
 if ($BaseDataCapacity -and ($OnlineSteps -or $CapacityOnly -or $Probe -or $RestartTrade -or $Recovery -or $Dual -or $Smoke -or $SoakSeconds)) {
     throw 'Base/Data capacity runs only Base and DataHost.'
@@ -51,7 +70,7 @@ if ($OnlineSteps) {
     }
     $targets = [int[]]($OnlineSteps.Split(','))
     if ($targets[-1] -gt 6000 -or (($targets | Sort-Object -Unique) -join ',') -ne $OnlineSteps) {
-        throw 'Online steps must increase and fit four 1500-player lines.'
+        throw 'Online steps must increase and stay within the isolated limit of 6000 players.'
     }
 }
 if ($CapacityOnly -and ($Probe -or $RestartTrade -or $Recovery -or $Dual -or $Smoke -or $SoakSeconds)) {
@@ -71,6 +90,34 @@ New-Item -ItemType Directory -Path $sqlSnapshot | Out-Null
 Copy-Item -Path 'sql/*.sql' -Destination $sqlSnapshot
 $env:MMO_GT_SQL = $sqlSnapshot
 Write-Output "Logs stored in $logs"
+if ($OnlineDownlinkProfile) {
+    # 同机整栈对照用。仅影响本次隔离进程及其子进程，不改机器配置和正式服务默认值。
+    $OnlineProbe = $true
+    $SkipRank = $true
+    $profileSettings = [ordered]@{
+        DOTNET_GCConserveMemory = '5'
+        DOTNET_GCHeapCount = '4'
+        DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS = '0'
+        MMO_DATA_POOL_MODE = 'quota'
+        MMO_DATA_POSITION_SLOTS = '2'
+        MMO_BASE_PLAYER_LIST_LANES = '4'
+        MMO_GATEWAY_MIN_WORKERS = '24'
+        MMO_GATEWAY_SEND_WORKERS = '0'
+        MMO_GATEWAY_PUSH_LANES = '4'
+        MMO_PUSH_NODELAY = '1'
+        MMO_SCENE_PUSH_CONNECTIONS = '4'
+        MMO_SCENE_PUSH_WINDOW = '2'
+        MMO_SCENE_PUSH_DRAIN = '1'
+        MMO_SCENE_PUSH_MERGE = '1'
+        MMO_SCENE_PUSH_AGE_MS = '0'
+        MMO_SCENE_STAGGER = '1'
+    }
+    foreach ($entry in $profileSettings.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+    }
+    $profileSettings | ConvertTo-Json | Set-Content -LiteralPath "$logs/online-profile.json" -Encoding utf8
+    Write-Output 'ONLINE_PROFILE local downlink, same-host probe enabled, settings recorded in online-profile.json'
+}
 $env:DOTNET_ROLL_FORWARD = 'LatestMajor'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $env:MMO_SELFTEST_MYSQL = $null
@@ -316,12 +363,13 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
     $env:MMO_SCENE_DEDICATED_LINES = '1:0'
     $env:MMO_LOOPER = '2'
     if ($OnlineSteps) {
-        $env:MMO_SCENE_LINES = '1:0,1:1,1:2,1:3'
+        $env:MMO_SCENE_LINES = if ($SingleScene) { '1:0' } else { '1:0,1:1,1:2,1:3' }
         $env:MMO_SCENE_DEDICATED_LINES = $env:MMO_SCENE_LINES
-        $env:MMO_SCENE_CAPACITY = '1500'
-        $env:MMO_LOOPER = '4'
+        $env:MMO_SCENE_CAPACITY = if ($SingleScene) { '6000' } else { '1500' }
+        $env:MMO_LOOPER = if ($SingleScene) { '1' } else { '4' }
     }
     $env:MMO_ADVERTISE_HOST="127.0.0.1"
+    $env:MMO_LOCAL_PUSH_PROBE = if ($OnlineProbe -and $OnlineSteps) { '1' } else { '0' }
     $env:MMO_GT_SPLIT = if ($Dual) { '1' } else { $null }
     $env:MMO_BASE_MULTI = if ($Dual) { '1' } else { $null }
     $env:MMO_BASE_NODE_ID = '1'
@@ -343,6 +391,8 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
         $p=Start-Process -FilePath (Join-Path $base $exe) -WorkingDirectory $base -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\$name.log" -RedirectStandardError "$logs\$name.err"
         $handles+=$p
         $servers[$name] = $p
+        if ($OnlineSceneMask -and $name -eq 'SceneHost') { $p.ProcessorAffinity = [IntPtr]$OnlineSceneMask }
+        if ($OnlineGatewayMask -and $name -eq 'Launcher') { $p.ProcessorAffinity = [IntPtr]$OnlineGatewayMask }
         if ($name -eq 'TradeHost') { $tradeProcess = $p; $tradeDir = $base }
         if ($name -eq 'SceneHost') { $sceneProcess = $p; $sceneDir = $base }
         Start-Sleep -Milliseconds 350
@@ -429,6 +479,8 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
         $env:MMO_STRESS_HOME_RADIUS = '40'
         $botExe = Join-Path $root 'tools\Stress\bin\Release\net8.0\Mmo.Stress.exe'
         $load = Start-Process -FilePath $botExe -WorkingDirectory (Split-Path -Parent $botExe) -WindowStyle Hidden -PassThru -ArgumentList @('--online',$OnlineSteps,$OnlineRamp,$OnlineHoldSeconds) -RedirectStandardOutput "$logs\online.log" -RedirectStandardError "$logs\online.err"
+        if ($OnlineBotMask) { $load.ProcessorAffinity = [IntPtr]$OnlineBotMask }
+        Write-Output "ONLINE_CPU botMask=$OnlineBotMask sceneMask=$OnlineSceneMask gatewayMask=$OnlineGatewayMask"
         $handles += $load
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $budget = $targets[-1] / $OnlineRamp + ($OnlineHoldSeconds + 35) * $targets.Count + 60

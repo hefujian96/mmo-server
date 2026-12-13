@@ -82,7 +82,11 @@ internal static class Program
         _assets = new AssetService(repo, _data, itemCfg,
             checkVersions: Environment.GetEnvironmentVariable("MMO_BASE_MULTI") == "1");
 
-        _rpc = new RpcServer("base", port);
+        _rpc = new RpcServer("base", port)
+        {
+            SplitPlayerLists = Environment.GetEnvironmentVariable("MMO_BASE_PLAYER_LIST_LANES") == "4"
+        };
+        Log.Info($"[base] playerListLanes={(_rpc.SplitPlayerLists ? 4 : 1)}");
         Register();
         _rpc.Start();
         _ = RecoverRewardsAsync(new RewardOrders(cs), Recovery.Token);

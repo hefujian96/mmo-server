@@ -182,7 +182,8 @@ internal static class Program
             idx++;
         }
 
-        _scheduler = new SceneScheduler(loopers, MmoConst.TickRate);
+        _scheduler = new SceneScheduler(loopers, MmoConst.TickRate,
+            stagger: Environment.GetEnvironmentVariable("MMO_SCENE_STAGGER") == "1");
         bool Exclusive(SceneEntry entry) => dedicated.Contains($"{entry.MapId}:{entry.LineId}");
         foreach (var e in _scenes.Values.OrderByDescending(Exclusive)) _scheduler.Attach(e.Scene, Exclusive(e));
         _scheduler.Start();
@@ -423,6 +424,16 @@ internal static class Program
                 Z = r.Z,
                 Hp = r.Hp, MaxHp = r.MaxHp, Mp = r.Mp, MaxMp = r.MaxMp,
             });
+        });
+
+        _rpc.Register(RpcMethod.SceneStopPush, env =>
+        {
+            var items = RpcCodec.Deserialize<GatewayPushBatch>(env.Payload)?.Items;
+            if (items == null || items.Length is < 1 or > 128 ||
+                items.Any(x => x == null || x.PlayerId <= 0 || x.SessionEpoch <= 0))
+                return new RpcEnvelope { Code = 400 };
+            foreach (var it in items) _downlink.StopPush(it.PlayerId, it.SessionEpoch);
+            return Ack();
         });
 
         _rpc.Register(RpcMethod.LeaveScene, async env =>

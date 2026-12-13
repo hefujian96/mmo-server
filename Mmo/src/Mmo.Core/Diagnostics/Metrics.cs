@@ -48,7 +48,7 @@ public static class Metrics
 
     // ---------------- 进图顺序保证 ----------------
     /// <summary>因"进图中"被暂存的场景下行帧数（保证 ResEnterScene 先到）。</summary>
-    public static long EnterBuffered;
+    public static long EnterBuffered, EnterFlushFailed, EnterFlushCritical;
 
     public static void EnterBufferedInc() => Interlocked.Increment(ref EnterBuffered);
 
@@ -139,6 +139,7 @@ public static class Metrics
         sb.Append($"auth={AuthOk}/{AuthFail} kick={Kicked} ");
         sb.Append($"moveRej={MoveRejected} aoiCross={AoiCellChanged} bcast={BroadcastFrames} ");
         sb.Append($"inboxDrop={Interlocked.Read(ref InboxDropped)} enterBuf={Interlocked.Read(ref EnterBuffered)} ");
+        sb.Append($"enterFlushFailed={Interlocked.Read(ref EnterFlushFailed)} enterFlushCritical={Interlocked.Read(ref EnterFlushCritical)} ");
         sb.Append($"sceneErr={SceneException}/{SceneMessageError} ");
         sb.Append($"save={StoreSave}/{StoreFail} ");
         sb.Append($"frame avg={avg:F2}ms fps={fps:F1} max={max:F2}ms");

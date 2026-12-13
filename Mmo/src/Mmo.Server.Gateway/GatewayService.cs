@@ -75,6 +75,7 @@ public sealed partial class GatewayService : IClientDownlink
             if (s?.SessionEpoch == epoch) Revoke(s);
         }).ConfigureAwait(false);
         StartChatFanout();
+        _ = StopPushLoopAsync();
 
         _ = Task.Run(() => SweeperLoopAsync(_cts.Token));
         await _server.RunAsync(_cts.Token).ConfigureAwait(false);
@@ -83,6 +84,7 @@ public sealed partial class GatewayService : IClientDownlink
     public void Stop()
     {
         try { _cts?.Cancel(); } catch { }
+        _stops.Writer.TryComplete();
         _replacements?.Unsubscribe();
         _server.Stop();
     }
@@ -93,6 +95,7 @@ public sealed partial class GatewayService : IClientDownlink
     {
         var session = _sessions.OnConnected(conn);
         conn.OnFrame = OnFrame;
+        if (_cts != null) conn.OnClosed = Closed;
         Log.Info($"[gateway] +conn {conn.Id} from {conn.RemoteAddress} (total={_sessions.Count})");
     }
 
@@ -106,7 +109,7 @@ public sealed partial class GatewayService : IClientDownlink
     private void OnFrame(TcpConnection conn, in FrameHeader header, ReadOnlySpan<byte> payload)
     {
         var session = _sessions.GetByConn(conn.Id);
-        if (session == null) return;
+        if (session == null || conn.IsClosed) return;
 
         session.LastRecvMs = FrameClock.NowMs;
 
@@ -297,6 +300,7 @@ public sealed partial class GatewayService : IClientDownlink
 
             // 清标志的瞬间可能又有新消息进来，这里补一次检查，避免消息卡在队列里
             if (!session.Mailbox.IsEmpty) TryDrain(session);
+            else if (session.Conn.IsClosed) FinishClosed(session);
         }
     }
 
@@ -337,8 +341,8 @@ public sealed partial class GatewayService : IClientDownlink
         {
             Metrics.Kicked++;
             Send(old, Msg.NotifyKick, new NotifyKick { Reason = ErrorCode.AlreadyOnline, Message = "账号在别处登录" });
-            old.Conn.Close();
             _sessions.Remove(old);
+            old.Conn.Close();
             Log.Info($"[gateway] kick old session of account {result.AccountId}");
         }
 
@@ -413,8 +417,8 @@ public sealed partial class GatewayService : IClientDownlink
             {
                 Metrics.Kicked++;
                 Send(old, Msg.NotifyKick, new NotifyKick { Reason = ErrorCode.AlreadyOnline, Message = "角色在别处登录" });
-                old.Conn.Close();
                 _sessions.Remove(old);
+                old.Conn.Close();
             }
 
             // 聊天展示要"名字 + 等级"，选角响应里正好有：存到会话上，随 ChatRoute 上报。
@@ -534,11 +538,13 @@ public sealed partial class GatewayService : IClientDownlink
                 return;
             }
 
-            if (session.Conn.IsClosed || _sessions.GetByPlayer(session.PlayerId) != session) return;
-            _sessions.MarkInScene(session, r.SceneId, r.WorldId);
+            if (_sessions.GetByPlayer(session.PlayerId) != session) return;
+            // 进图成功后即使 TCP 先关闭，邮箱收尾仍需要这条地址完成离场。
             session.SceneHost = assign.Host;
             session.ScenePort = assign.Port;
             session.SceneKey = assign.SceneKey;
+            if (session.Conn.IsClosed) return;
+            _sessions.MarkInScene(session, r.SceneId, r.WorldId);
             session.LineId = assign.LineId;
             session.MapId = req.MapId > 0 ? req.MapId : snapshot.MapId;
 
@@ -591,16 +597,22 @@ public sealed partial class GatewayService : IClientDownlink
         {
             session.Entering = false;
 
-            int n = session.EnterBuffer.Count;
-            if (n == 0) return;
-
             if (deliver)
             {
                 while (session.EnterBuffer.Count > 0)
                 {
                     var (msgId, frame) = session.EnterBuffer.Dequeue();
-                    try { SendFrame(session, msgId, frame); }
-                    catch { /* 连接已断，丢弃即可 */ }
+                    bool accepted;
+                    try { accepted = SendSceneFrame(session, msgId, frame, frame.Length, false); }
+                    catch (Exception) { accepted = false; }
+                    if (accepted) continue;
+                    // 缓冲时已回 ACK，刷出失败只能在网关本地记录并恢复该连接。
+                    Interlocked.Increment(ref Metrics.EnterFlushFailed);
+                    if (!Msg.IsDiscardableDownlink(msgId))
+                    {
+                        Interlocked.Increment(ref Metrics.EnterFlushCritical);
+                        session.Conn.Close();
+                    }
                 }
             }
 
@@ -765,6 +777,14 @@ public sealed partial class GatewayService : IClientDownlink
     }
 
 
+    // 取旧连接引用并核对代次。禁止对新登录的连接执行旧事件的恢复指令。
+    public void ResyncIfCurrent(long playerId, long epoch)
+    {
+        var session = _sessions.GetByPlayer(playerId);
+        if (epoch > 0 && session?.SessionEpoch == epoch && session.PlayerId == playerId)
+            session.Conn?.Close();
+    }
+
     // ---------------------------------------------------------------- 场景远程推送
 
     /// <summary>
@@ -772,11 +792,46 @@ public sealed partial class GatewayService : IClientDownlink
     /// <para>这里不做任何业务判断——网关在这一步是纯粹的"管道"。</para>
     /// </summary>
     public void PushRaw(long playerId, uint msgId, byte[] body, int bodyLen = -1, long sessionEpoch = 0)
+        => TryPushRaw(playerId, msgId, body, bodyLen, sessionEpoch);
+
+    private static long _pushInvalid, _pushEntryLimit, _pushClosed, _pushFrames, _pushBytes;
+    public static string PushRefusalStats =>
+        $"pushInvalid={Interlocked.Read(ref _pushInvalid)} pushEntryLimit={Interlocked.Read(ref _pushEntryLimit)} " +
+        $"pushClosed={Interlocked.Read(ref _pushClosed)} pushFrameLimit={Interlocked.Read(ref _pushFrames)} pushByteLimit={Interlocked.Read(ref _pushBytes)}";
+
+    private static bool SendSceneFrame(Session session, uint msgId, byte[] frame, int length, bool pooled)
+    {
+        // 在入队位置区分关闭与满队列。字节超限本身会关闭连接，事后检查 IsClosed 会归错原因。
+        var result = Msg.IsDiscardableDownlink(msgId)
+            ? session.Conn.EnqueueFrame(frame, length, pooled)
+            : session.Conn.EnqueueCritical(frame, length, pooled, ordered: true);
+        switch (result)
+        {
+            case TcpConnection.Admission.Accepted: return true;
+            case TcpConnection.Admission.Closed: Interlocked.Increment(ref _pushClosed); break;
+            case TcpConnection.Admission.FrameLimit: Interlocked.Increment(ref _pushFrames); break;
+            case TcpConnection.Admission.ByteLimit: Interlocked.Increment(ref _pushBytes); break;
+            default: Interlocked.Increment(ref _pushInvalid); break;
+        }
+        return false;
+    }
+
+    public PushResult TryPushItem(GatewayPushItem item)
+        => PushFrame(item.PlayerId, item.MsgId, item.Body, item.BodyLen, item.SessionEpoch, item.ProbeStamp);
+
+    public PushResult TryPushRaw(long playerId, uint msgId, byte[] body, int bodyLen, long sessionEpoch)
+        => PushFrame(playerId, msgId, body, bodyLen, sessionEpoch, 0);
+
+    private PushResult PushFrame(long playerId, uint msgId, byte[] body, int bodyLen, long sessionEpoch, int probe)
     {
         var session = _sessions.GetByPlayer(playerId);
-        if (session?.Conn == null || session.Conn.IsClosed) return;
-
-        if (sessionEpoch != 0 && sessionEpoch != session.SessionEpoch) return;
+        if (session?.Conn == null || session.Conn.IsClosed ||
+            sessionEpoch != 0 && sessionEpoch != session.SessionEpoch) return PushResult.Stale;
+        if (bodyLen < -1 || bodyLen > (body?.Length ?? 0))
+        {
+            Interlocked.Increment(ref _pushInvalid);
+            return PushResult.Rejected;
+        }
         if (bodyLen <= 0) bodyLen = body?.Length ?? 0;
         int frameLen = FrameHeader.Size + bodyLen;
 
@@ -784,39 +839,43 @@ public sealed partial class GatewayService : IClientDownlink
         // 客户端会先收到一堆实体、后知道自己的 WorldId。
         lock (session.EnterGate)
         {
+            // 等待进图缓冲刷出时会话可能已经切换，旧推送不能进入新连接的发送队列。
+            if (session.Conn.IsClosed || sessionEpoch != 0 && sessionEpoch != session.SessionEpoch)
+                return PushResult.Stale;
             if (session.Entering)
             {
+                // 不驱逐已被确认的事件。缓冲区耗尽时拒绝新帧，必要事件触发代次保护的恢复。
+                if (session.EnterBufferBytes + frameLen > Session.EnterBufferLimit)
+                {
+                    Interlocked.Increment(ref session.EnterBufferDropped);
+                    Interlocked.Increment(ref _pushEntryLimit);
+                    return PushResult.Rejected;
+                }
                 var buffered = new byte[frameLen];
-                WriteFrame(buffered, frameLen, msgId, body, bodyLen);
+                WriteFrame(buffered, frameLen, msgId, body, bodyLen, probe);
 
                 session.EnterBuffer.Enqueue((msgId, buffered));
                 session.EnterBufferBytes += buffered.Length;
                 Metrics.EnterBufferedInc();
 
-                while (session.EnterBufferBytes > Session.EnterBufferLimit && session.EnterBuffer.Count > 1)
-                {
-                    var (_, dropped) = session.EnterBuffer.Dequeue();
-                    session.EnterBufferBytes -= dropped.Length;
-                    Interlocked.Increment(ref session.EnterBufferDropped);
-                }
-                return;
+                return PushResult.Accepted;
             }
 
             // 非进图：从 ArrayPool 租帧缓冲，发送完成后由 TcpConnection 归还（省掉每次推送一次 new byte[]）
             var frame = ArrayPool<byte>.Shared.Rent(frameLen);
-            WriteFrame(frame, frameLen, msgId, body, bodyLen);
+            WriteFrame(frame, frameLen, msgId, body, bodyLen, probe);
 
-            if (!SendFrame(session, msgId, frame, frameLen, pooled: true))
-            {
-                // 连接已关/队列满：SendFrame 内部已经在丢弃路径归还；这里只是兜底
-            }
+            return SendSceneFrame(session, msgId, frame, frameLen, true)
+                ? PushResult.Accepted : PushResult.Rejected;
         }
     }
 
-    private static void WriteFrame(byte[] frame, int frameLen, uint msgId, byte[] body, int bodyLen)
+    private static void WriteFrame(byte[] frame, int frameLen, uint msgId, byte[] body, int bodyLen, int probe)
     {
+        bool measure = probe is > 0 and <= 65536 && DownlinkProbe.Enabled;
         var header = new FrameHeader(
-            (uint)frameLen, msgId, 0, FrameHeader.CurrentVersion, (byte)Channel.Reliable, 0, 0);
+            (uint)frameLen, msgId, measure ? (ushort)(probe - 1) : (ushort)0, FrameHeader.CurrentVersion,
+            (byte)Channel.Reliable, measure ? DownlinkProbe.Flag : (byte)0, measure ? DownlinkProbe.Now : (ushort)0);
         header.WriteTo(frame);
 
         if (bodyLen > 0) Buffer.BlockCopy(body, 0, frame, FrameHeader.Size, bodyLen);
@@ -896,6 +955,7 @@ public sealed partial class GatewayService : IClientDownlink
     // 接管后只关闭旧连接，不能向聊天、场景或 Base 发送新用户的下线通知。
     private void Revoke(Session s)
     {
+        Interlocked.Exchange(ref s.OfflineStarted, 1);
         if (!s.Conn.IsClosed)
         {
             Metrics.Kicked++;
@@ -923,8 +983,8 @@ public sealed partial class GatewayService : IClientDownlink
             Log.Warn($"[gateway] 会话续租失败 pid={s.PlayerId}: {ex.Message}");
             if (Environment.TickCount64 - Interlocked.Read(ref s.LastLeaseMs) >= PlayerSessions.LeaseSeconds * 1000L)
             {
-                s.Conn.Close();
                 _sessions.Remove(s);
+                s.Conn.Close();
             }
         }
     }
@@ -939,9 +999,7 @@ public sealed partial class GatewayService : IClientDownlink
         }
 
         s.Conn?.Close();
-
-        _sessions.Remove(s);
-        if (s.PlayerId != 0) _ = NotifyOfflineAsync(s);
+        if (_sessions.GetByConn(s.Conn.Id) == s) TryDrain(s);
     }
 
     private async Task NotifyOfflineAsync(Session s)

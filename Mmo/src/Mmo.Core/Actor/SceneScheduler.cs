@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Mmo.Core.Actor;
@@ -20,6 +21,7 @@ public sealed class SceneScheduler : IDisposable
         public Thread Thread;
         public readonly List<SceneActor> Scenes = new();
         public long NextFrameMs;
+        public int PhaseMs;
         public volatile bool Running = true;
         public volatile bool Started;
         public bool Dedicated;
@@ -27,19 +29,45 @@ public sealed class SceneScheduler : IDisposable
 
     private readonly Looper[] _loopers;
     private readonly int _frameMs;
+    private readonly bool _stagger;
+    private bool _timerActive;
+    private long _originMs;
     private volatile bool _disposed;
+
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+    private static extern uint BeginPeriod(uint milliseconds);
+    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+    private static extern uint EndPeriod(uint milliseconds);
+
+    private static long NextSlot(long origin, int phase, int period, long now)
+    {
+        long slot = origin + phase;
+        if (slot < now) slot += ((now - slot + period - 1) / period) * period;
+        return slot;
+    }
+
+    private void WaitUntil(long target)
+    {
+        while (!_disposed)
+        {
+            long ms = target - Timing.FrameClock.NowMs;
+            if (ms <= 0) return;
+            Thread.Sleep((int)Math.Min(50, ms));
+        }
+    }
     private volatile bool _started;
 
-    public SceneScheduler(int looperCount, int targetFps)
+    public SceneScheduler(int looperCount, int targetFps, bool stagger = false)
     {
         if (looperCount <= 0) looperCount = 1;
         if (targetFps <= 0) targetFps = 20;
 
-        _frameMs = 1000 / targetFps;
+        _frameMs = Math.Max(1, 1000 / targetFps);
+        _stagger = stagger && looperCount > 1;
         _loopers = new Looper[looperCount];
         for (int i = 0; i < looperCount; i++)
         {
-            var looper = new Looper();
+            var looper = new Looper { PhaseMs = _stagger ? (int)((long)i * _frameMs / looperCount) : 0 };
             looper.Thread = new Thread(() => RunLoop(looper))
             {
                 Name = $"looper-{i}",
@@ -92,6 +120,14 @@ public sealed class SceneScheduler : IDisposable
 
     public void Start()
     {
+        if (_started || _disposed) return;
+        if (_stagger)
+        {
+            // Windows 普通 Sleep 可能一次跨过相邻两条线的目标时刻，退出时归还计时请求。
+            if (OperatingSystem.IsWindows()) _timerActive = BeginPeriod(1) == 0;
+            _originMs = Timing.FrameClock.NowMs;
+            Diagnostics.Log.Info($"[sched] stagger=on timer1ms={_timerActive} period={_frameMs} phases={string.Join(",", _loopers.Select(l => l.PhaseMs))}");
+        }
         _started = true;
 
         foreach (var l in _loopers)
@@ -114,7 +150,13 @@ public sealed class SceneScheduler : IDisposable
 
     private void RunLoop(Looper looper)
     {
-        looper.NextFrameMs = Timing.FrameClock.NowMs + _frameMs;
+        long first = Timing.FrameClock.NowMs;
+        if (_stagger)
+        {
+            first = NextSlot(_originMs, looper.PhaseMs, _frameMs, first);
+            WaitUntil(first);
+        }
+        looper.NextFrameMs = first + _frameMs;
 
         while (looper.Running && !_disposed)
         {
@@ -182,7 +224,8 @@ public sealed class SceneScheduler : IDisposable
 
             // 绝对时间推进
             long wait = looper.NextFrameMs - Timing.FrameClock.NowMs;
-            if (wait > 0)
+            if (_stagger) WaitUntil(looper.NextFrameMs);
+            else if (wait > 0)
             {
                 // Thread.Sleep 精度约 15ms，剩余时间用自旋补齐
                 if (wait > 16) Thread.Sleep((int)(wait - 15));
@@ -194,7 +237,9 @@ public sealed class SceneScheduler : IDisposable
 
             // 严重滞后（进程被挂起等）则重置，不追帧
             if (Timing.FrameClock.NowMs > looper.NextFrameMs + _frameMs * 5)
-                looper.NextFrameMs = Timing.FrameClock.NowMs + _frameMs;
+                looper.NextFrameMs = (_stagger
+                    ? NextSlot(_originMs, looper.PhaseMs, _frameMs, Timing.FrameClock.NowMs)
+                    : Timing.FrameClock.NowMs) + _frameMs;
         }
     }
 
@@ -209,6 +254,11 @@ public sealed class SceneScheduler : IDisposable
             {
                 try { l.Thread.Join(2000); } catch { }
             }
+        }
+        if (_timerActive)
+        {
+            EndPeriod(1);
+            _timerActive = false;
         }
     }
 

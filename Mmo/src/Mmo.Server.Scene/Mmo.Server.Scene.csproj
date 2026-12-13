@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <InternalsVisibleTo Include="Mmo.SelfTest" />
     <ProjectReference Include="..\Mmo.Shared\Mmo.Shared.csproj" />
     <ProjectReference Include="..\Mmo.Core\Mmo.Core.csproj" />
     <ProjectReference Include="..\Mmo.Game\Mmo.Game.csproj" />

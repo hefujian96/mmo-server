@@ -107,6 +107,7 @@ public sealed class Session
     public long AccountId;
     public long PlayerId;
     public long SessionEpoch;
+    internal int OfflineStarted;
     public long LastLeaseMs;
     public Net.TcpConnection Conn;
 

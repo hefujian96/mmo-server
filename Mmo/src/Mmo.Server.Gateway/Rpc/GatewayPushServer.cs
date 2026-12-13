@@ -6,6 +6,8 @@ using Mmo.Shared.Rpc;
 
 namespace Mmo.Server.Gateway.Rpc;
 
+public enum PushResult { Accepted, Stale, Rejected }
+
 /// <summary>
 /// 网关的 **RPC 服务端**：只做一件事——接收场景推来的批量数据包，写回客户端连接。
 /// <para>
@@ -17,7 +19,9 @@ namespace Mmo.Server.Gateway.Rpc;
 public sealed class GatewayPushServer : IDisposable
 {
     private readonly RpcServer _server;
-    private readonly Action<long, uint, byte[], int, long> _deliver;
+    private readonly Func<GatewayPushItem, PushResult> _deliver;
+    private readonly Action<long, long> _resync;
+    private long _stale, _critical;
 
     private long _batches;
     private long _items;
@@ -31,11 +35,35 @@ public sealed class GatewayPushServer : IDisposable
     private long _bytes;
     private long _maxBytes;
 
-    public GatewayPushServer(int port, Action<long, uint, byte[], int, long> deliver, Action<ChatBroadcastEvt> onChatBroadcast = null)
+    public GatewayPushServer(int port, Action<long, uint, byte[], int, long> deliver, Action<ChatBroadcastEvt> onChatBroadcast = null,
+        Action<long, long> requestResync = null)
+        : this(port, (pid, msg, bytes, len, epoch) =>
+          {
+              deliver(pid, msg, bytes, len, epoch);
+              return PushResult.Accepted;
+          }, onChatBroadcast, requestResync) { }
+
+    public GatewayPushServer(int port, Func<long, uint, byte[], int, long, PushResult> deliver,
+        Action<ChatBroadcastEvt> onChatBroadcast = null, Action<long, long> requestResync = null)
+        : this(port, it => deliver(it.PlayerId, it.MsgId, it.Body, it.BodyLen, it.SessionEpoch),
+            onChatBroadcast, requestResync) { }
+
+    public GatewayPushServer(int port, Func<GatewayPushItem, PushResult> deliver,
+        Action<ChatBroadcastEvt> onChatBroadcast = null, Action<long, long> requestResync = null)
     {
+        _resync = requestResync;
         _deliver = deliver;
         _server = new RpcServer("gatewayrpc", port);
         _server.Register(RpcMethod.GatewayPush, HandlePush);
+        if (requestResync != null)
+            _server.Register(RpcMethod.GatewayResync, env =>
+            {
+                var items = RpcCodec.Deserialize<GatewayPushBatch>(env.Payload).Items;
+                if (items == null || items.Length > 128) return new RpcEnvelope { Code = 400 };
+                foreach (var item in items)
+                    if (item.PlayerId > 0 && item.SessionEpoch > 0) requestResync(item.PlayerId, item.SessionEpoch);
+                return new RpcEnvelope();
+            });
 
         // 聊天频道事件：世界/场景**不逐人推**，Chat 只发一条，由网关本地过滤广播。
         if (onChatBroadcast != null)
@@ -61,7 +89,7 @@ public sealed class GatewayPushServer : IDisposable
             double deliver = b <= 0 ? 0 : Interlocked.Read(ref _deliverTicks) / f / b;
             double max = Interlocked.Read(ref _deliverMaxTicks) / f;
             long bytes = Interlocked.Read(ref _bytes);
-            return $"batches={b} items={_items} missed={_missed} empty={_emptyBatches} " +
+            return $"batches={b} items={_items} missed={_missed} stale={_stale} critical={_critical} empty={_emptyBatches} " +
                    $"deserAvgMs={deser:F2} deliverAvgMs={deliver:F2} deliverMaxMs={max:F1} " +
                    $"avgBytes={(b <= 0 ? 0 : bytes / b)} maxBytes={Interlocked.Read(ref _maxBytes)} " +
                    $"queueAvgMs={_server.AvgQueueMs:F1}";
@@ -81,11 +109,19 @@ public sealed class GatewayPushServer : IDisposable
             // 以前这里静默返回 Code=0，导致场景把"整批丢失"计成成功——必须可见。
             Interlocked.Increment(ref _emptyBatches);
             Log.Warn("[gateway-push] 收到空批次（payload 为空或 Items 为 null），整批丢弃");
-            return new RpcEnvelope { Code = 0 };
+            return new RpcEnvelope { Code = 400 };
         }
 
+        if (env.PushLane != 0)
+        {
+            if (env.PushLane is < 1 or > 4) return new RpcEnvelope { Code = 400 };
+            foreach (var item in items)
+                if (item == null || (item.PlayerId & 3) + 1 != env.PushLane)
+                    return new RpcEnvelope { Code = 400 };
+        }
         Interlocked.Increment(ref _batches);
-        _items += items.Length;
+        var ack = new RpcEnvelope();
+        Interlocked.Add(ref _items, items.Length);
 
         int payloadBytes = env.Payload?.Length ?? 0;
         Interlocked.Add(ref _bytes, payloadBytes);
@@ -94,12 +130,15 @@ public sealed class GatewayPushServer : IDisposable
         for (int i = 0; i < items.Length; i++)
         {
             var it = items[i];
-            try { _deliver(it.PlayerId, it.MsgId, it.Body, it.BodyLen, it.SessionEpoch); }
-            catch (Exception ex)
-            {
-                _missed++;
-                Log.Debug($"[gateway-push] 投递失败 pid={it.PlayerId} msg=0x{it.MsgId:X8}: {ex.Message}");
-            }
+            PushResult result;
+            try { result = _deliver(it); }
+            catch (Exception) { ack.PushFaults++; result = PushResult.Rejected; }
+            if (result == PushResult.Accepted) continue;
+            if (result == PushResult.Stale) { ack.PushStale++; continue; }
+            ack.PushRejected++;
+            if (Msg.IsDiscardableDownlink(it.MsgId)) continue;
+            ack.PushCritical++;
+            _resync?.Invoke(it.PlayerId, it.SessionEpoch);
         }
 
         long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -107,7 +146,10 @@ public sealed class GatewayPushServer : IDisposable
         Interlocked.Add(ref _deliverTicks, t2 - t1);
         if (t2 - t1 > Interlocked.Read(ref _deliverMaxTicks)) Interlocked.Exchange(ref _deliverMaxTicks, t2 - t1);
 
-        return new RpcEnvelope { Code = 0 };
+        Interlocked.Add(ref _missed, ack.PushRejected);
+        Interlocked.Add(ref _stale, ack.PushStale);
+        Interlocked.Add(ref _critical, ack.PushCritical);
+        return ack;
     }
 
     public void Dispose() => _server.Dispose();

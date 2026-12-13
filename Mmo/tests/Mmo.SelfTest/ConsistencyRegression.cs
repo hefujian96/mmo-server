@@ -102,8 +102,20 @@ internal static partial class Program
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
         using var client = RpcClient.ForEndpoint("rpc-limit-test", "127.0.0.1", port);
-        using var server = new RpcServer("rpc-limit-test", port);
+        using var server = new RpcServer("rpc-limit-test", port) { SplitPlayerLists = true };
         using var stop = new CancellationTokenSource(5000);
+        var listGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int listCalls = 0;
+        server.Register(RpcMethod.PlayerList, async env =>
+        {
+            if (RpcCodec.AccOf(env.OpId) == 101 && Interlocked.Increment(ref listCalls) == 1)
+            {
+                listEntered.TrySetResult(true);
+                await listGate.Task.WaitAsync(stop.Token);
+            }
+            return new RpcEnvelope { Code = 0 };
+        });
         var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         int calls = 0;
@@ -133,6 +145,19 @@ internal static partial class Program
         gate.SetResult(true);
         Check("过期排队命令不会执行，后续请求正常", (await first).Code == 0 &&
             (await Call(1500)).Code == 0 && calls == 3 && client.InFlight == 0);
+        Task<RpcEnvelope> ListPlayers(long acc, string trace) =>
+            client.CallAsync(RpcMethod.PlayerList, new ReqPlayerList(), 2000, idempotent: true,
+                opId: RpcCodec.MakeOpId(0, acc, trace));
+        var creating = ListPlayers(101, "create");
+        await listEntered.Task.WaitAsync(stop.Token);
+        var same = ListPlayers(101, "retry");
+        var sameLane = ListPlayers(105, "same-lane");
+        var different = await ListPlayers(102, "other-lane");
+        Check("首角创建等待时其他账号分片可返回", different.Code == 0 && !creating.IsCompleted);
+        Check("同账号及同分片查询保持串行", listCalls == 1 && !same.IsCompleted && !sameLane.IsCompleted);
+        listGate.SetResult(true);
+        Check("首角创建结束后排队请求均可返回",
+            (await Task.WhenAll(creating, same, sameLane)).All(r => r.Code == 0) && listCalls == 2);
         client.Dispose();
         await serving.WaitAsync(stop.Token);
     }

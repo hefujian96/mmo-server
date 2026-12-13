@@ -56,7 +56,9 @@ public sealed class Launcher
         // 8080 的 listen backlog 填满后，内核直接对新连接回 RST。
         // ⚠️ 这不是提速开关；MySQL max_connections=151 是另一个更硬的上限。
         ThreadPool.GetMinThreads(out int minW, out int minIo);
-        ThreadPool.SetMinThreads(Math.Max(minW, 200), Math.Max(minIo, 200));
+        int workerFloor = int.TryParse(Environment.GetEnvironmentVariable("MMO_GATEWAY_MIN_WORKERS"), out int desired)
+            && desired is >= 1 and <= 512 ? desired : 200;
+        ThreadPool.SetMinThreads(Math.Max(minW, workerFloor), Math.Max(minIo, 200));
         ThreadPool.GetMinThreads(out int newW, out int newIo);
 
         Log.Info("================ 网关启动 ================");
@@ -87,8 +89,8 @@ public sealed class Launcher
         // ---- 场景反向推送入口 + 聊天频道事件入口 ----
         // 两者共用 7002：都是"服务端 → 这台网关"的内部 RPC，只是处理器不同。
         _pushServer = new GatewayPushServer(_cfg.GatewayRpcPort,
-            _gateway.PushRaw,
-            evt => _gateway.OnChatBroadcast(evt));
+            _gateway.TryPushItem,
+            evt => _gateway.OnChatBroadcast(evt), _gateway.ResyncIfCurrent);
         _pushServer.Start();
 
         // 网关注册表：报自己的**游戏端口**和连接数，/enter 会选最闲的一台
@@ -219,8 +221,9 @@ public sealed class Launcher
                      $"completed={ThreadPool.CompletedWorkItemCount} min={pw}/{pio} " +
                      $"gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} " +
                      $"gcPauseMs={GC.GetTotalPauseDuration().TotalMilliseconds:F0} heapMB={GC.GetTotalMemory(false) >> 20}");
-            Log.Info($"[stats] sessions={_gateway.Sessions.Count} 推送[{_pushServer.Stats}] moveIn={_gateway.MoveIn} moveOut={_gateway.MoveOut}");
+            Log.Info($"[stats] sessions={_gateway.Sessions.Count} 推送[{_pushServer.Stats}] moveIn={_gateway.MoveIn} moveOut={_gateway.MoveOut} {_gateway.StopPushStats}");
             Log.Info($"[stats] 聊天[{_gateway.ChatStats}]");
+            Log.Info($"[stats] {GatewayService.PushRefusalStats}");
             Log.Info($"[stats] {Metrics.Snapshot()}");
         }
     }

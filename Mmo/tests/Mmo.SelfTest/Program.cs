@@ -39,6 +39,7 @@ internal static partial class Program
         TestSnapshotInterpolator();
         TestPushBatchBudget();
         TestPushQueuePolicy();
+        TestDownlinkProtection();
         TestTimerHeap();
         TestTimerCancel();
         TestAoiGrid();

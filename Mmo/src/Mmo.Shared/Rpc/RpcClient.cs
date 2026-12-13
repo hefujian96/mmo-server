@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Mmo.Shared.Protocol;
+using Mmo.Shared.Messages;
 using Mmo.Shared.Redis;
 
 namespace Mmo.Shared.Rpc;
@@ -123,6 +124,15 @@ public sealed class RpcClient : IDisposable
     public static RpcClient ForEndpoint(string service, string host, int port)
         => _pool.GetOrAdd($"{service}@{host}:{port}", _ => new RpcClient(service, host, port));
 
+    /// <summary>场景下行专用。每个明确的网关地址最多四条分片连接，信封仍使用 gatewayrpc。</summary>
+    public static RpcClient ForPushShard(string host, int port, int shard)
+    {
+        if (string.IsNullOrEmpty(host)) throw new ArgumentException("Missing gateway host", nameof(host));
+        if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
+        if (shard is < 0 or > 3) throw new ArgumentOutOfRangeException(nameof(shard));
+        return _pool.GetOrAdd($"gatewayrpc@{host}:{port}#push{shard}", _ => new RpcClient("gatewayrpc", host, port));
+    }
+
     // ================================================================
     //  调用
     // ================================================================
@@ -132,13 +142,17 @@ public sealed class RpcClient : IDisposable
         long sessionEpoch = 0, string commandId = null, int positionLane = 0)
         => InvokeAsync(method, req, timeoutMs, idempotent, opId, traceId, sceneKey, sessionEpoch, commandId, false, positionLane);
 
+    // 下行不重放。时间戳保留在发起进程，网关仅回传本地耗时。
+    public Task<RpcEnvelope> PushAsync(GatewayPushBatch request, int timeoutMs, PushProgress progress)
+        => InvokeAsync(RpcMethod.GatewayPush, request, timeoutMs, false, "", "", 0, 0, null, false, push: progress);
+
     public async Task<bool> PostAsync(RpcMethod method, IMessage req, int timeoutMs = DefaultTimeoutMs,
         string opId = null, string traceId = null, long sceneKey = 0, long sessionEpoch = 0, string commandId = null)
         => (await InvokeAsync(method, req, timeoutMs, false, opId, traceId, sceneKey, sessionEpoch,
             commandId, true).ConfigureAwait(false)).Code == 0;
 
     private async Task<RpcEnvelope> InvokeAsync(RpcMethod method, IMessage req, int timeoutMs, bool idempotent,
-        string opId, string traceId, long sceneKey, long sessionEpoch, string commandId, bool oneWay, int positionLane = 0)
+        string opId, string traceId, long sceneKey, long sessionEpoch, string commandId, bool oneWay, int positionLane = 0, PushProgress push = null)
     {
         var perf = PerfStats.For("client", _service, method);
         bool asset = AssetMethods.IsMutation(method);
@@ -160,6 +174,7 @@ public sealed class RpcClient : IDisposable
         {
             long deadline = Environment.TickCount64 + timeoutMs;
             using var budget = new CancellationTokenSource(timeoutMs);
+            if (push != null) push.Started = System.Diagnostics.Stopwatch.GetTimestamp();
             var payload = Serialize(req, out _);
             if (payload == null)
             {
@@ -170,12 +185,12 @@ public sealed class RpcClient : IDisposable
             var env = new RpcEnvelope
             {
                 Method = (int)method, Service = _service, Payload = payload, OneWay = oneWay,
-                PositionLane = positionLane,
+                PositionLane = positionLane, PushLane = push?.Lane ?? 0,
                 SceneKey = sceneKey, SessionEpoch = sessionEpoch, OpId = opId ?? "",
                 TraceId = traceId ?? "", Idempotent = idempotent,
                 CommandId = commandId ?? ""
             };
-            var result = await CallOnceAsync(env, deadline, budget.Token, perf).ConfigureAwait(false);
+            var result = await CallOnceAsync(env, deadline, budget.Token, perf, push).ConfigureAwait(false);
             if (result.Code == 502 && idempotent && !string.IsNullOrEmpty(opId) &&
                 !AssetMethods.IsMutation(method) && Environment.TickCount64 < deadline)
                 result = await CallOnceAsync(env, deadline, budget.Token, perf).ConfigureAwait(false);
@@ -190,7 +205,7 @@ public sealed class RpcClient : IDisposable
         finally { Interlocked.Decrement(ref _inFlight); }
     }
 
-    private async Task<RpcEnvelope> CallOnceAsync(RpcEnvelope env, long deadline, CancellationToken ct, PerfStats.Series perf)
+    private async Task<RpcEnvelope> CallOnceAsync(RpcEnvelope env, long deadline, CancellationToken ct, PerfStats.Series perf, PushProgress push = null)
     {
         long tA = System.Diagnostics.Stopwatch.GetTimestamp();
         Connection conn;
@@ -204,13 +219,26 @@ public sealed class RpcClient : IDisposable
         {
             long tC = System.Diagnostics.Stopwatch.GetTimestamp();
             using (perf?.Measure(PerfStats.Stage.Send))
-                await SendAsync(conn, env, deadline, ct).ConfigureAwait(false);
+                await SendAsync(conn, env, deadline, ct, push).ConfigureAwait(false);
             if (waiter == null) return new RpcEnvelope();
             long tD = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (push != null)
+            {
+                push.Encoded = tA;
+                push.BeforeLock = tC;
+                push.Written = tD;
+                push.FinishWrite();
+            }
             RpcEnvelope result;
             using (perf?.Measure(PerfStats.Stage.Wait))
                 result = await waiter.Task.WaitAsync(ct).ConfigureAwait(false);
             long tE = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (push != null)
+            {
+                push.Read = result.PushReadAt;
+                push.Decoded = result.PushReplySeen;
+                push.Resumed = tE;
+            }
             // 诊断累计（每次调用一次）
             if (_diagEnabled)
             {
@@ -329,11 +357,19 @@ public sealed class RpcClient : IDisposable
                     int total = (int)header.Length;
                     if (span.Length < total) break;
 
+                    long readAt = _diagEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var resp = _codec.Decode(in header, span.Slice(FrameHeader.Size, total - FrameHeader.Size)) as RpcEnvelope;
                     offset += total;
 
                     if (resp != null && conn.Pending.TryRemove(resp.RequestId, out var tcs))
+                    {
+                        if (_diagEnabled)
+                        {
+                            resp.PushReadAt = readAt;
+                            resp.PushReplySeen = System.Diagnostics.Stopwatch.GetTimestamp();
+                        }
                         tcs.TrySetResult(resp);
+                    }
                 }
 
                 if (offset > 0)
@@ -363,11 +399,12 @@ public sealed class RpcClient : IDisposable
                 waiter.TrySetResult(new RpcEnvelope { Code = 502, Error = "disconnected", RequestId = kv.Key });
     }
 
-    private async Task SendAsync(Connection conn, RpcEnvelope env, long deadline, CancellationToken ct)
+    private async Task SendAsync(Connection conn, RpcEnvelope env, long deadline, CancellationToken ct, PushProgress push)
     {
         await conn.SendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (push != null) push.Acquired = System.Diagnostics.Stopwatch.GetTimestamp();
             long remaining = deadline - Environment.TickCount64;
             if (remaining <= 0) throw new OperationCanceledException(ct);
             env.QueueBudgetMs = (int)remaining;
@@ -380,6 +417,7 @@ public sealed class RpcClient : IDisposable
                 try
                 {
                     int offset = 0;
+                    if (push != null) push.WriteAttempted = true;
                     while (offset < n)
                     {
                         int sent = await conn.Socket.SendAsync(scratch.AsMemory(offset, n - offset), SocketFlags.None, ct)

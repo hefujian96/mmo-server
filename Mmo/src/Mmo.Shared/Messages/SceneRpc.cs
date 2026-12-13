@@ -98,6 +98,9 @@ public sealed class GatewayPushItem
     /// <summary>入队时刻（TickCount64），只用于场景侧统计积压年龄，不上线。</summary>
     public long EnqueuedMs;
 
+    // 零值由 protobuf 省略，仅同机隔离测试携带。
+    [ProtoMember(6)] public int ProbeStamp { get; set; }
+
     /// <summary>
     /// Body 是否来自场景的 body 池（发送完成后要归还）。
     /// <para>只有"单所有者"的包（状态包）才为 true；Broadcast 共享同一个 byte[]，不能归还。</para>
