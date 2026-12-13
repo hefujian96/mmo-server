@@ -64,7 +64,11 @@ public sealed class RpcEnvelope : IMessage
     [ProtoMember(13)] public long SessionEpoch { get; set; }
     [ProtoMember(14)] public int QueueBudgetMs { get; set; }
     [ProtoMember(15)] public string CommandId { get; set; } = "";
+    [ProtoMember(16)] public AssetOutcome Outcome { get; set; }
+    [ProtoMember(17)] public int PositionLane { get; set; }
 }
+
+public enum AssetOutcome { Unspecified, Rejected, Committed, Unknown }
 
 public enum RpcMethod : int
 {
@@ -216,6 +220,8 @@ public enum RpcMethod : int
     DataSettleBatch = 3002,
     DataAssetCommand = 3003,
     DataReservePickup = 3004,
+    DataPositionFence = 3005,
+    DataPositions = 3006,
 
     /// <summary>场景 → 网关：反向批量推送。</summary>
     GatewayPush = 2100,
@@ -495,7 +501,7 @@ public sealed class RpcServer : IDisposable
                         // **读与处理解耦**：读到就派发，响应按 RequestId 回给客户端（顺序无关）。
                         // 处理完再读下一个请求会让同一条连接上的请求完全串行。
                         if (!Dispatch(socket, req, ct) && !req.OneWay)
-                            await ReplyAsync(socket, req, new RpcEnvelope { Code = 503, Error = "RPC queue full" }, ct)
+                            await ReplyAsync(socket, req, new RpcEnvelope { Code = 503, Outcome = AssetOutcome.Rejected, Error = "RPC queue full" }, ct)
                                 .ConfigureAwait(false);
                     }
 
@@ -541,6 +547,10 @@ public sealed class RpcServer : IDisposable
     {
         long queuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         long key = RpcCodec.PidOf(req.OpId);
+        // 查收据是独立只读操作，不能排在正在等待 Data 回包的同玩家写事务之后。
+        if ((RpcMethod)req.Method == RpcMethod.AssetResult && key > 0) key = -1 - key % 64;
+        if ((RpcMethod)req.Method == RpcMethod.DataPositions && req.PositionLane is >= 1 and <= 4)
+            key = long.MinValue + req.PositionLane;
 
         bool control = (RpcMethod)req.Method is RpcMethod.Offline or RpcMethod.LeaveScene
             or RpcMethod.SavePosition or RpcMethod.AssetResult or RpcMethod.LineRelease;
@@ -562,13 +572,16 @@ public sealed class RpcServer : IDisposable
             && System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt, startedAt).TotalMilliseconds >= req.QueueBudgetMs)
         {
             perf?.Finish(504);
-            if (!req.OneWay) await ReplyAsync(socket, req, new RpcEnvelope { Code = 504, Error = "Expired in queue" }, ct)
+            if (!req.OneWay) await ReplyAsync(socket, req, new RpcEnvelope { Code = 504, Outcome = AssetOutcome.Rejected, Error = "Expired in queue" }, ct)
                 .ConfigureAwait(false);
             return;
         }
 
         // 单向请求只统计排队和执行，不生成回包样本。
         if (req.OneWay) Interlocked.Increment(ref _oneWayCount);
+        if (req.QueueBudgetMs > 0)
+            req.QueueBudgetMs = Math.Max(1, req.QueueBudgetMs -
+                (int)System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt).TotalMilliseconds);
         RpcEnvelope resp;
         try
         {
@@ -590,6 +603,13 @@ public sealed class RpcServer : IDisposable
 
     private async Task ReplyAsync(Socket socket, RpcEnvelope req, RpcEnvelope resp, CancellationToken ct)
     {
+        if (req.CommandId.Length > 0 && AssetMethods.IsMutation((RpcMethod)req.Method))
+        {
+            resp.CommandId = req.CommandId;
+            if (resp.Outcome == AssetOutcome.Unspecified)
+                resp.Outcome = resp.Code == 0 ? AssetOutcome.Committed :
+                    resp.Code >= 500 ? AssetOutcome.Unknown : AssetOutcome.Rejected;
+        }
         resp.RequestId = req.RequestId;
         resp.IsResponse = true;
         resp.Service = req.Service;
@@ -637,7 +657,7 @@ public sealed class RpcServer : IDisposable
         // key 必须包含 Method——同一个 OpId 用在不同方法上不能互相命中
         //（曾经只按 OpId 缓存，导致 SavePosition 的结果把 Offline 吞掉）。
         bool cacheable = req.Idempotent && !req.OneWay && !string.IsNullOrEmpty(req.OpId)
-            && (RpcMethod)req.Method is not (RpcMethod.AssetResult or RpcMethod.DataAssetCommand)
+            && (RpcMethod)req.Method is not (RpcMethod.AssetResult or RpcMethod.DataAssetCommand or RpcMethod.SavePosition)
             && !AssetMethods.IsMutation((RpcMethod)req.Method);
         string opKey = cacheable ? req.Method + "|" + req.OpId : null;
 

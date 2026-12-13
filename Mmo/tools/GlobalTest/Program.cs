@@ -75,7 +75,8 @@ internal static class Program
         long gid = await TestGuild(a, b);
         await TestFriend(a, b);
         await TestChat(a, b, gid);
-        await TestRank(a);
+        if (Mmo.Shared.Redis.RankWriter.Enabled) await TestRank(a);
+        else Console.WriteLine("TEST_SCOPE rank=disabled");
         // 测试环境通过 Base 准备初始余额，发邮件只转移已有金币。
         int basePort = args.Length > 2 ? int.Parse(args[2]) : 7201;
         var funding = RpcClient.ForEndpoint("base", "127.0.0.1", basePort);
@@ -952,7 +953,7 @@ internal static class Program
 
         var info2 = await a.CallAsync<ResArena>(Msg.ReqArenaInfo, new ReqArenaInfo());
         Check("次数用完显示 0", info2?.ChallengesLeft == 0, $"left={info2?.ChallengesLeft}");
-        Check("积分已上榜有排名", info2 != null && info2.MyRank >= 1, $"rank={info2?.MyRank} score={info2?.Score}");
+        if (Mmo.Shared.Redis.RankWriter.Enabled) Check("积分已上榜有排名", info2 != null && info2.MyRank >= 1, $"rank={info2?.MyRank} score={info2?.Score}");
 
         Console.WriteLine();
     }

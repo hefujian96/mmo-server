@@ -5,6 +5,12 @@ using Mmo.Shared.Rpc;
 
 namespace Mmo.Server.Data;
 
+/// <summary>远端明确拒绝本次尝试，尚未进入事务。</summary>
+public sealed class AssetNotAdmittedException(int code) : Exception("Data did not admit asset write")
+{
+    public int Code { get; } = code;
+}
+
 /// <summary>
 /// 远程写库：把一批变更通过 RPC 发给 Data 进程。
 /// <para>
@@ -12,13 +18,15 @@ namespace Mmo.Server.Data;
 /// 真正的 SQL 执行在 Data 进程里。
 /// </para>
 /// </summary>
-public sealed class RemoteDataWriter : IDataWriter, IAssetWriter
+public sealed partial class RemoteDataWriter : IDataWriter, IAssetWriter
 {
     public async System.Threading.Tasks.Task<AssetReceipt> SubmitAsync(AssetBatchWire batch)
     {
         var r = batch.Receipt;
-        var resp = await Client.CallAsync(RpcMethod.DataAssetCommand, batch, TimeoutMs,
+        var resp = await Client.CallAsync(RpcMethod.DataAssetCommand, batch, batch.TimeoutMs > 0 ? Math.Min(batch.TimeoutMs, TimeoutMs) : TimeoutMs,
             opId: RpcCodec.MakeOpId(r.PlayerId, 0, r.CommandId), idempotent: false, commandId: r.CommandId);
+        if (resp.Code is 503 or 504 && resp.Outcome == AssetOutcome.Rejected)
+            throw new AssetNotAdmittedException(resp.Code);
         if (resp.Code != 0) throw new InvalidOperationException($"asset write failed {resp.Code} {resp.Error}");
         return RpcCodec.Deserialize<AssetReceipt>(resp.Payload);
     }

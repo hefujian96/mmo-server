@@ -129,8 +129,8 @@ public sealed class RpcClient : IDisposable
 
     public Task<RpcEnvelope> CallAsync(RpcMethod method, IMessage req, int timeoutMs = DefaultTimeoutMs,
         bool idempotent = false, string opId = null, string traceId = null, long sceneKey = 0,
-        long sessionEpoch = 0, string commandId = null)
-        => InvokeAsync(method, req, timeoutMs, idempotent, opId, traceId, sceneKey, sessionEpoch, commandId, false);
+        long sessionEpoch = 0, string commandId = null, int positionLane = 0)
+        => InvokeAsync(method, req, timeoutMs, idempotent, opId, traceId, sceneKey, sessionEpoch, commandId, false, positionLane);
 
     public async Task<bool> PostAsync(RpcMethod method, IMessage req, int timeoutMs = DefaultTimeoutMs,
         string opId = null, string traceId = null, long sceneKey = 0, long sessionEpoch = 0, string commandId = null)
@@ -138,15 +138,23 @@ public sealed class RpcClient : IDisposable
             commandId, true).ConfigureAwait(false)).Code == 0;
 
     private async Task<RpcEnvelope> InvokeAsync(RpcMethod method, IMessage req, int timeoutMs, bool idempotent,
-        string opId, string traceId, long sceneKey, long sessionEpoch, string commandId, bool oneWay)
+        string opId, string traceId, long sceneKey, long sessionEpoch, string commandId, bool oneWay, int positionLane = 0)
     {
         var perf = PerfStats.For("client", _service, method);
-        if (timeoutMs <= 0) { perf?.Finish(504); return TimeoutResponse(); }
+        bool asset = AssetMethods.IsMutation(method);
+        bool tracksWrite = asset || method == RpcMethod.DataAssetCommand;
+        if (asset) commandId ??= Guid.NewGuid().ToString("N");
+        RpcEnvelope Failure(int code, string message, bool sent) => new()
+        {
+            Code = code, Error = message, CommandId = commandId ?? "",
+            Outcome = !tracksWrite ? AssetOutcome.Unspecified : sent ? AssetOutcome.Unknown : AssetOutcome.Rejected
+        };
+        if (timeoutMs <= 0) { perf?.Finish(504); return Failure(504, "RPC deadline exceeded", false); }
         if (Interlocked.Increment(ref _inFlight) > MaxInFlight)
         {
             Interlocked.Decrement(ref _inFlight);
             perf?.Finish(503);
-            return new RpcEnvelope { Code = 503, Error = "in-flight limit" };
+            return Failure(503, "in-flight limit", false);
         }
         try
         {
@@ -157,28 +165,30 @@ public sealed class RpcClient : IDisposable
             {
                 Interlocked.Increment(ref RpcDiag.PayloadOverflows);
                 perf?.Finish(413);
-                return new RpcEnvelope { Code = 413, Error = "payload too large" };
+                return Failure(413, "payload too large", false);
             }
             var env = new RpcEnvelope
             {
                 Method = (int)method, Service = _service, Payload = payload, OneWay = oneWay,
+                PositionLane = positionLane,
                 SceneKey = sceneKey, SessionEpoch = sessionEpoch, OpId = opId ?? "",
                 TraceId = traceId ?? "", Idempotent = idempotent,
-                CommandId = commandId ?? (AssetMethods.IsMutation(method) ? Guid.NewGuid().ToString("N") : "")
+                CommandId = commandId ?? ""
             };
             var result = await CallOnceAsync(env, deadline, budget.Token, perf).ConfigureAwait(false);
             if (result.Code == 502 && idempotent && !string.IsNullOrEmpty(opId) &&
                 !AssetMethods.IsMutation(method) && Environment.TickCount64 < deadline)
                 result = await CallOnceAsync(env, deadline, budget.Token, perf).ConfigureAwait(false);
+            if (asset && result.CommandId.Length == 0) result.CommandId = commandId;
+            if (asset && result.Outcome == AssetOutcome.Unspecified && result.Code >= 500)
+                result.Outcome = AssetOutcome.Unknown;
             perf?.Finish(result.Code);
             return result;
         }
-        catch (OperationCanceledException) { perf?.Finish(504); return TimeoutResponse(); }
-        catch (Exception ex) { perf?.Finish(502); return new RpcEnvelope { Code = 502, Error = ex.Message }; }
+        catch (OperationCanceledException) { perf?.Finish(504); return Failure(504, "RPC deadline exceeded", true); }
+        catch (Exception ex) { perf?.Finish(502); return Failure(502, ex.Message, true); }
         finally { Interlocked.Decrement(ref _inFlight); }
     }
-
-    private static RpcEnvelope TimeoutResponse() => new() { Code = 504, Error = "RPC deadline exceeded" };
 
     private async Task<RpcEnvelope> CallOnceAsync(RpcEnvelope env, long deadline, CancellationToken ct, PerfStats.Series perf)
     {

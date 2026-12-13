@@ -66,6 +66,22 @@ public sealed class RpcSavePosReq : IMessage
     [ProtoMember(1)] public int MapId { get; set; }
     [ProtoMember(2)] public float X { get; set; }
     [ProtoMember(3)] public float Z { get; set; }
+    // 会话内的最后一个序号专用于离场。重试沿用首次生成的版本。
+    public const long Final = long.MaxValue;
+    [ProtoMember(4)] public long Sequence { get; set; }
+}
+
+public enum PositionStatus
+{
+    Unknown, Accepted, Committed, Rejected, Superseded, Conflict, Missing
+}
+
+[ProtoContract]
+public sealed class RpcPositionResult : IMessage
+{
+    [ProtoMember(1)] public PositionStatus Status { get; set; }
+    [ProtoMember(2)] public long Epoch { get; set; }
+    [ProtoMember(3)] public long Sequence { get; set; }
 }
 
 /// <summary>加物品 / 加钱 / 加经验（场景/交易 → Base）。</summary>

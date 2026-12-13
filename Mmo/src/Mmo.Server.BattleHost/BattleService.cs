@@ -101,7 +101,7 @@ public sealed class BattleService : IDisposable
         {
             Code = ErrorCode.Ok,
             Score = score,
-            MyRank = MyRank(pid),
+            MyRank = RankWriter.Enabled ? MyRank(pid) : 0,
             Wins = wins,
             Losses = losses,
             ChallengesLeft = Math.Max(0, MaxChallengesPerDay - used),
@@ -151,7 +151,7 @@ public sealed class BattleService : IDisposable
         Interlocked.Increment(ref _challenges);
         if (win) Interlocked.Increment(ref _wins);
 
-        PublishRank(pid, newScore);
+        if (RankWriter.Enabled) PublishRank(pid, newScore);
 
         long coin = 0;
         string message = "";
@@ -175,7 +175,7 @@ public sealed class BattleService : IDisposable
             Win = win,
             Score = newScore,
             ScoreDelta = delta,
-            MyRank = MyRank(pid),
+            MyRank = RankWriter.Enabled ? MyRank(pid) : 0,
             RewardCoin = coin,
             ChallengesLeft = Math.Max(0, MaxChallengesPerDay - used),
             Log = $"我的战力 {myPower} vs {op.Value.name} 战力 {opPower} → {(win ? "胜利" : "失败")}",

@@ -21,7 +21,9 @@ namespace Mmo.Server.DataHost;
 /// </summary>
 internal static class Program
 {
-    private static MySqlDataWriter _writer;
+    private static MySqlDataWriter _writer, _positionWriter;
+    private static WriteBudget _budget;
+    private static RpcEnvelope Busy() => new() { Code = 503, Error = "Data write admission busy", Outcome = AssetOutcome.Rejected };
     private static RpcServer _rpc;
 
     private static long _batches;
@@ -53,7 +55,7 @@ internal static class Program
             while (true)
             {
                 await Task.Delay(10000).ConfigureAwait(false);
-                Log.Info($"[data] batches={Interlocked.Read(ref _batches)} rows={Interlocked.Read(ref _rows)} failed={Interlocked.Read(ref _failed)}");
+                Log.Info($"[data] batches={Interlocked.Read(ref _batches)} rows={Interlocked.Read(ref _rows)} failed={Interlocked.Read(ref _failed)} fusedCoins={_writer.FusedCoins} {_budget.Stats}");
             }
         });
 
@@ -78,11 +80,32 @@ internal static class Program
     // Each Data process owns one writer. The isolated capacity worker uses these same handlers.
     internal static void RegisterHandlers(RpcServer rpc, string cs)
     {
-        _writer = new MySqlDataWriter(cs);
+        _budget = WriteBudget.FromEnvironment(cs);
+        _writer = new MySqlDataWriter(_budget.CriticalConnection);
+        _positionWriter = new MySqlDataWriter(_budget.PositionConnection);
         rpc.Register(RpcMethod.DataWriteBatch, HandleWriteBatch);
-        var orders = new RewardOrders(cs);
+        rpc.Register(RpcMethod.DataPositionFence, async env =>
+        {
+            if (env.PositionLane != PositionBatch.Lanes)
+                return new RpcEnvelope { Code = 409, Error = "Position lane configuration mismatch" };
+            using var permit = await _budget.Critical.EnterAsync(env.QueueBudgetMs);
+            if (permit == null) return Busy();
+            return new RpcEnvelope { Code = await _writer.FenceAsync(RpcCodec.PidOf(env.OpId), env.SessionEpoch) ? 0 : 409 };
+        });
+        rpc.Register(RpcMethod.DataPositions, async env =>
+        {
+            var rows = RpcCodec.Deserialize<PositionBatch>(env.Payload)?.Rows;
+            if (!PositionBatch.MatchesLane(env.PositionLane, rows)) return new RpcEnvelope { Code = 400 };
+            using var permit = await _budget.Positions.EnterAsync(env.QueueBudgetMs);
+            if (permit == null) return Busy();
+            var states = await _positionWriter.SaveAsync(rows);
+            return new RpcEnvelope { Payload = RpcCodec.Serialize(new PositionResults { States = states }) };
+        });
+        var orders = new RewardOrders(_budget.CriticalConnection);
         rpc.Register(RpcMethod.DataReservePickup, async env =>
         {
+            using var permit = await _budget.Critical.EnterAsync(env.QueueBudgetMs);
+            if (permit == null) return Busy();
             bool reserved = await orders.ReservePickupAsync(RpcCodec.PidOf(env.OpId), env.CommandId,
                 RpcCodec.Deserialize<RpcGrantRewardReq>(env.Payload));
             return new RpcEnvelope { Code = reserved ? 0 : 409 };
@@ -92,6 +115,8 @@ internal static class Program
             var batch = RpcCodec.Deserialize<AssetBatchWire>(env.Payload);
             if (batch.Receipt == null || batch.Receipt.PlayerId != RpcCodec.PidOf(env.OpId)
                 || batch.Receipt.CommandId != env.CommandId) return new RpcEnvelope { Code = 400 };
+            using var permit = await _budget.Critical.EnterAsync(env.QueueBudgetMs);
+            if (permit == null) return Busy();
             var receipt = await _writer.SubmitAsync(batch);
             return new RpcEnvelope { Payload = RpcCodec.Serialize(receipt) };
         });
@@ -103,10 +128,11 @@ internal static class Program
         Log.Info("[data] 正在关闭…");
         try { _rpc?.Dispose(); } catch { }
         try { _writer?.Dispose(); } catch { }
+        try { _positionWriter?.Dispose(); } catch { }
         Log.Info("[data] 关闭完成");
     }
 
-    private static RpcEnvelope HandleWriteBatch(RpcEnvelope env)
+    private static async Task<RpcEnvelope> HandleWriteBatch(RpcEnvelope env)
     {
         try
         {
@@ -125,7 +151,11 @@ internal static class Program
 
             if (env.Method == (int)RpcMethod.DataSettleBatch && list[0].Kind != DataChangeKind.TradeSettlement)
                 return new RpcEnvelope { Code = 400, Error = "Missing settlement" };
-            int n = _writer.Write(list);
+            bool positions = list.TrueForAll(c => c.Kind == DataChangeKind.UpdatePosition);
+            var gate = positions ? _budget.Positions : _budget.Critical;
+            using var permit = await gate.EnterAsync(env.QueueBudgetMs);
+            if (permit == null) return Busy();
+            int n = (positions ? _positionWriter : _writer).Write(list);
 
             Interlocked.Increment(ref _batches);
             Interlocked.Add(ref _rows, n);

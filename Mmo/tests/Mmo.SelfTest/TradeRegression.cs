@@ -110,6 +110,7 @@ internal static partial class Program
         Check("同事务后续写失败时整批位置回滚", rolledBack &&
             Read($"SELECT COUNT(*) FROM player WHERE (id={buyer} AND posX=64 AND posVersion={positions[63].Version}) " +
                  $"OR (id={seller} AND posX=65 AND posVersion={positions[64].Version})") == 2);
+        TestPositionFence(writer, buyer).GetAwaiter().GetResult();
         Check("重复成交不再扣钱", assets.Settle(buyer, buy, "retry") != ErrorCode.Ok && repo.Load(buyer).Coin == 200);
         var restored = new GlobalDb(cs).LoadMails(1);
         Check("重载卖家附件", restored.Single(m => m.Id == id).Coin == 95);
@@ -259,6 +260,13 @@ internal static partial class Program
             income == 475 && repo.Load(a).Coin + repo.Load(b).Coin + income + 25 == 2000);
     }
 
+    private sealed class RejectAsset : IDataWriter, IAssetWriter
+    {
+        public int Write(System.Collections.Generic.IReadOnlyList<DataChange> batch) => throw new InvalidOperationException();
+        public Task<AssetReceipt> SubmitAsync(AssetBatchWire batch)
+            => throw new AssetNotAdmittedException(503);
+    }
+
     private sealed class LostAssetReply : IDataWriter, IAssetWriter
     {
         private readonly MySqlDataWriter _writer;
@@ -270,6 +278,24 @@ internal static partial class Program
             await _writer.SubmitAsync(wire);
             throw new TimeoutException("commit succeeded but reply was lost");
         }
+    }
+
+    private static async Task TestPositionFence(MySqlDataWriter writer, long buyer)
+    {
+        var row = new PositionRow { PlayerId = buyer, Epoch = 22, Sequence = 2, MapId = 1, X = 117.17118f, Z = -9.162843f };
+        Check("位置接管拒绝回退", await writer.FenceAsync(buyer, 22) && !await writer.FenceAsync(buyer, 21));
+        Check("位置提交", (await writer.SaveAsync(new[] { row }))[0] == PositionStatus.Committed);
+        Check("相同接管不重置进度", await writer.FenceAsync(buyer, 22) &&
+            (await writer.SaveAsync(new[] { row with { Sequence = 1 } }))[0] == PositionStatus.Superseded);
+        Check("位置重复、同版本冲突", (await writer.SaveAsync(new[] { row }))[0] == PositionStatus.Committed &&
+            (await writer.SaveAsync(new[] { row with { X = 44 } }))[0] == PositionStatus.Conflict);
+        Check("接管后旧最终位置失效", await writer.FenceAsync(buyer, 23) &&
+            (await writer.SaveAsync(new[] { row with { Sequence = RpcSavePosReq.Final } }))[0] == PositionStatus.Superseded);
+        var final = row with { Epoch = 23, Sequence = RpcSavePosReq.Final };
+        var results = await writer.SaveAsync(new[] { final, row with { PlayerId = long.MaxValue } });
+        Check("离场逐行验证", results.SequenceEqual(new[] { PositionStatus.Committed, PositionStatus.Missing }));
+        writer.Write(new[] { DataChange.ForPosition(buyer, 1, 11, 11) });
+        Check("旧协议无法覆盖已接管位置", (await writer.SaveAsync(new[] { final }))[0] == PositionStatus.Committed);
     }
 
     private static async Task TestAssetCommands(string cs, long pid, Func<string, long> read)
@@ -289,6 +315,17 @@ internal static partial class Program
             Method = (int)method, CommandId = id, OpId = RpcCodec.MakeOpId(pid, 0, "same-trace"),
             Payload = RpcCodec.Serialize(req)
         };
+        using (var rejectedData = new DataService(cs, new RejectAsset()))
+        using (var busy = new AssetService(repo, rejectedData, cfg))
+        {
+            var cached = busy.Get(pid);
+            var refused = await busy.ExecuteAsync(Command("not-admitted", RpcMethod.AddCoin,
+                new RpcAddCoinReq { Delta = 1 }));
+            Check("准入拒绝保留原缓存及命令号", refused.Outcome == AssetOutcome.Rejected &&
+                refused.Code == 503 && refused.CommandId == "not-admitted" &&
+                ReferenceEquals(cached, busy.Get(pid)) && cached.Coin == 100 &&
+                await repo.FindCommandAsync(pid, "not-admitted") == null);
+        }
         // 同一个在线玩家的击杀与副本交叉，必须基于同一份剩余经验累计。
         var gain = Command("gain1", RpcMethod.GainExp, new RpcGainExpReq { Exp = 10, Level = 999 });
         var rewardExp = Command("dungeon", RpcMethod.GrantReward, new RpcGrantRewardReq { Exp = 20, Reason = "dungeon_clear" });
@@ -332,11 +369,35 @@ internal static partial class Program
             read($"SELECT COUNT(*) FROM item_log WHERE playerId={pid} AND commandId='pick'") == 1);
         var insufficient = Command("insufficient", RpcMethod.AddCoin, new RpcAddCoinReq { Delta = -80 });
         var rejected = await second.ExecuteAsync(insufficient);
-        await second.ExecuteAsync(Command("deposit", RpcMethod.AddCoin, new RpcAddCoinReq { Delta = 20 }));
+        var deposit = Command("deposit", RpcMethod.AddCoin, new RpcAddCoinReq { Delta = 20 });
+        var credited = await second.ExecuteAsync(deposit);
+        var repeatedDeposit = await first.ExecuteAsync(deposit);
+        Check("正向金币合并开关及丢回包重放", credited.Code == 0 && repeatedDeposit.Code == 0 &&
+            repo.Load(pid).Coin == 90 && writer.FusedCoins == (Environment.GetEnvironmentVariable("MMO_COIN_FUSED") == "0" ? 0 : 1));
+        Check("同一加币单号不同金额拒绝", (await second.ExecuteAsync(Command("deposit", RpcMethod.AddCoin,
+            new RpcAddCoinReq { Delta = 21 }))).Code == 409 && repo.Load(pid).Coin == 90);
         var replay = await second.ExecuteAsync(insufficient);
         Check("余额变化后重试仍返回首次拒绝", rejected.Code == 0 &&
             RpcCodec.Deserialize<RpcAck>(rejected.Payload).Code == ErrorCode.NotEnoughCoin &&
             rejected.Payload.SequenceEqual(replay.Payload) && repo.Load(pid).Coin == 90);
+        // 构造余额过期但版本匹配的草稿，验证条件更新失败时收据与流水均回滚。
+        var mismatch = Command("stale-coin", RpcMethod.AddCoin, new RpcAddCoinReq { Delta = 3, Reason = "stale" });
+        var snapshot = repo.Load(pid);
+        snapshot.Coin = 94;
+        var staleWrite = new AssetBatchWire
+        {
+            Receipt = new AssetReceipt { PlayerId = pid, CommandId = mismatch.CommandId, Method = mismatch.Method,
+                Version = snapshot.AssetVersion + 1, RequestHash = System.Security.Cryptography.SHA256.HashData(mismatch.Payload),
+                Result = RpcCodec.Serialize(new RpcAck()) },
+            Changes = new[] { DataWireConvert.ToWire(DataChange.ForPlayer(snapshot, 91)),
+                DataWireConvert.ToWire(DataChange.ForLog(AssetLogEntry.Coin("stale", pid, 3, "stale"))) }
+        };
+        bool rolledBack = false;
+        try { await writer.SubmitAsync(staleWrite); }
+        catch (InvalidOperationException) { rolledBack = true; }
+        Check("加币余额冲突回滚版本收据和流水", rolledBack && repo.Load(pid).Coin == 90 &&
+            repo.Load(pid).AssetVersion == snapshot.AssetVersion && await repo.FindCommandAsync(pid, "stale-coin") == null &&
+            read($"SELECT COUNT(*) FROM item_log WHERE playerId={pid} AND commandId='stale-coin'") == 0);
         var lookup = await second.QueryAsync(pickup);
         Check("按玩家和单号查询已提交结果", lookup.Code == 0 &&
             RpcCodec.Deserialize<AssetReceipt>(lookup.Payload).Result.SequenceEqual(confirmed.Payload));

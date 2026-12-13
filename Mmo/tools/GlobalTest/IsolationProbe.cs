@@ -86,7 +86,7 @@ JOIN performance_schema.threads t ON w.BLOCKING_THREAD_ID=t.THREAD_ID WHERE t.PR
         Console.WriteLine($"PROBE saved=true posX={saved} initialX={start.X}");
         return 0;
     }
-    // 让第一笔出价同时超过提交和查单预算，随后释放锁，等待 Trade 按原命令恢复。
+    // 确认请求进入待核对且 Data 在等买家行锁，随后释放锁，验证按原命令恢复。
     private static async Task<int> BidAsync(MySqlConnection conn, TestClient buyer)
     {
         using var seller = new TestClient("seller" + DateTimeOffset.UtcNow.ToUnixTimeSeconds(), 8080);
@@ -132,8 +132,18 @@ JOIN performance_schema.threads t ON w.BLOCKING_THREAD_ID=t.THREAD_ID WHERE t.PR
         var pendingSale = seller.CallAsync<ResAuction>(Msg.ReqAuctionSell, sell, 8000);
         var originalBid = new ReqAuctionBid { AuctionId = listing.AuctionId, Price = 100, OrderId = "restart-bid" };
         var response = await buyer.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid, originalBid);
-        if (response == null || response.Code == 0 || clock.ElapsedMilliseconds < 2400)
-            throw new InvalidOperationException($"Did not reproduce ambiguous bid, code={response?.Code}");
+        // Base 会为查单预留时间，不能再由等待秒数推断提交状态。
+        cmd.Parameters.AddWithValue("@bidAuction", listing.AuctionId);
+        cmd.CommandText = @"SELECT COUNT(*) FROM bid_order WHERE auctionId=@bidAuction AND pid=@pid
+AND price=100 AND status=0 AND EXISTS (
+ SELECT 1 FROM performance_schema.data_lock_waits w
+ JOIN performance_schema.threads t ON w.BLOCKING_THREAD_ID=t.THREAD_ID
+ JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID AND l.ENGINE=w.ENGINE
+ WHERE t.PROCESSLIST_ID=CONNECTION_ID() AND l.OBJECT_NAME='player'
+ AND l.INDEX_NAME='PRIMARY' AND l.LOCK_DATA=CAST(@pid AS CHAR))";
+        if (response?.Code != 503 || Convert.ToInt64(await cmd.ExecuteScalarAsync()) != 1)
+            throw new InvalidOperationException($"Expected one unresolved bid blocked on buyer row, code={response?.Code}");
+        Console.WriteLine($"PROBE bidPendingMs={clock.ElapsedMilliseconds} auction={listing.AuctionId} locked=true");
         var uncertain = await pendingSale;
         if (uncertain == null || uncertain.Code == 0)
             throw new InvalidOperationException("Did not reproduce unconfirmed listing");

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Mmo.Shared.Messages;
+using Mmo.Server.Data;
 using Mmo.Shared.Protocol;
 using Mmo.Shared.Rpc;
 using MySqlConnector;
@@ -25,7 +26,7 @@ internal static class BaseDataCapacity
 
     public static async Task<int> RunAsync(string[] args)
     {
-        if (args.Length != 3 || Environment.GetEnvironmentVariable("MMO_SELFTEST_REDIS") != "127.0.0.1:14878")
+        if (args.Length is not (3 or 5) || Environment.GetEnvironmentVariable("MMO_SELFTEST_REDIS") != "127.0.0.1:14878")
             throw new ArgumentException("Use test-isolated.ps1 -BaseDataCapacity");
         using var db = await DatabaseProfile.OpenIsolatedAsync();
         await db.ChangeDatabaseAsync("mmo_stack");
@@ -40,6 +41,15 @@ internal static class BaseDataCapacity
         // Exercise the first asset commit, remote writer connection and position flush before sampling.
         await RunStage(256, 0, 1, 5000, warmup: true);
         first += 256;
+        if (args.Length == 5)
+        {
+            int rate = int.Parse(args[3]), duration = int.Parse(args[4]);
+            if (rate is not (1500 or 2000 or 2250 or 2500) || duration is < 20 or > 300 || duration % 20 != 0)
+                throw new ArgumentException("Invalid fixed workload");
+            await RunStage(5000, 0, rate * duration / 5000, duration * 1000);
+            Console.WriteLine($"BASE_DATA_END verified={passed}");
+            return passed ? 0 : 1;
+        }
         foreach (var count in new[] { 500, 1000, 2000, 3000, 5000 })
         {
             await RunStage(count, 0, 4);
@@ -140,14 +150,19 @@ internal static class BaseDataCapacity
                     if (!verified) throw new InvalidOperationException("Base/Data warmup failed");
                     return;
                 }
-                passed &= verified;
+                bool onTarget = args.Length != 5 || (results.All(path => path.Count(s => s.Code == 0)
+                    / seconds >= samples * 1000.0 / durationMs * 0.99));
+                passed &= verified && onTarget;
                 for (int k = 0; k < methods.Length; k++)
                 {
                     var path = results[k];
                     var times = path.Where(s => s.Code == 0).Select(s => s.Ms).Order().ToArray();
                     var row = new
                     {
-                        mode, players = count, workers, method = methods[k].ToString(),
+                        mode, players = count, workers, method = methods[k].ToString(), onTarget,
+                        rankEnabled = Mmo.Shared.Redis.RankWriter.Enabled,
+                        lanes = PositionBatch.Lanes, poolMode = Environment.GetEnvironmentVariable("MMO_DATA_POOL_MODE") ?? "shared",
+                        fused = Environment.GetEnvironmentVariable("MMO_COIN_FUSED") != "0",
                         targetPerSec = workers == 0 ? samples * 1000 / durationMs : 0, seconds = Math.Round(seconds, 3),
                         sent = samples, success = times.Length,
                         perSec = Math.Round(times.Length / seconds, 1),
@@ -178,7 +193,7 @@ internal static class BaseDataCapacity
                 body = new ReqPullBackpack();
                 break;
             case RpcMethod.SavePosition:
-                body = new RpcSavePosReq { MapId = 1, X = ++a.Positions, Z = a.Id % 100 };
+                body = new RpcSavePosReq { MapId = 1, X = ++a.Positions, Z = a.Id % 100, Sequence = a.Positions };
                 break;
             case RpcMethod.AddCoin:
                 command = $"bd-{a.Id}-{++a.Coins}";
@@ -191,6 +206,12 @@ internal static class BaseDataCapacity
         var response = await client.CallAsync(method, body, TimeoutMs, sessionEpoch: a.Epoch,
             opId: RpcCodec.MakeOpId(a.Id, account, command ?? method.ToString()), commandId: command);
         if (response.Code != 0) return response.Code;
+        if (method == RpcMethod.SavePosition)
+        {
+            var accepted = RpcCodec.Deserialize<RpcPositionResult>(response.Payload);
+            return accepted.Status == PositionStatus.Accepted && accepted.Epoch == a.Epoch &&
+                accepted.Sequence == a.Positions ? 0 : -1;
+        }
         if (method != RpcMethod.Backpack) return RpcCodec.Deserialize<RpcAck>(response.Payload).Code;
         var bag = RpcCodec.Deserialize<ResBackpack>(response.Payload);
         if (bag.Code != 0) return bag.Code;
@@ -221,7 +242,7 @@ WHERE p.id BETWEEN {first} AND {first + count - 1}";
             // An RPC ack only means that Base accepted the position for asynchronous flushing.
             var clock = Stopwatch.StartNew();
             cmd.CommandText = $@"SELECT COUNT(*) FROM player WHERE id BETWEEN {first} AND {last}
-                AND posX={positions} AND posZ=MOD(id,100) AND posVersion>0";
+                AND posX={positions} AND posZ=MOD(id,100) AND posVersion>0 AND posSeq={positions}";
             while (Convert.ToInt32(await cmd.ExecuteScalarAsync()) < count && clock.ElapsedMilliseconds < 15000)
                 await Task.Delay(25);
             drain = clock.ElapsedMilliseconds;
@@ -229,7 +250,7 @@ WHERE p.id BETWEEN {first} AND {first + count - 1}";
         cmd.CommandText = $@"SELECT COUNT(*) FROM player p
 WHERE p.id BETWEEN {first} AND {last} AND p.ucoin={coins} AND p.assetVersion={coins}
 AND p.mapId=1 AND p.posX={positions} AND p.posZ=IF({positions}=0,0,MOD(p.id,100))
-AND IF({positions}=0,p.posVersion=0,p.posVersion>0)
+AND p.posSeq={positions} AND IF({positions}=0,p.posVersion=0,p.posVersion>0)
 AND (SELECT COUNT(*) FROM item_instance i WHERE i.ownerId=p.id)={Slots}
 AND (SELECT COUNT(*) FROM asset_command a WHERE a.playerId=p.id)={coins}
 AND (SELECT COUNT(*) FROM item_log l WHERE l.playerId=p.id)={coins}

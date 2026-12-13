@@ -578,6 +578,10 @@ internal static partial class Program
                         case 0: id = Msg.ReqShopList; req = new ReqShopList(); break;
                         case 1: id = Msg.ReqMailList; req = new ReqMailList(); break;
                         case 2: id = Msg.ReqArenaInfo; req = new ReqArenaInfo(); break;
+                        case 3 when !Mmo.Shared.Redis.RankWriter.Enabled:
+                            // 保留该时间槽，避免把排名负载转移给其余服务。
+                            await Task.Delay(everyMs, _cts.Token).ConfigureAwait(false);
+                            continue;
                         case 3: id = Msg.ReqRankTop; req = new ReqRankTop { Type = 1, Count = 10 }; break;
                         case 4: id = Msg.ReqActivityList; req = new ReqActivityList(); break;
                         case 5: id = Msg.ReqDungeonList; req = new ReqDungeonList(); break;

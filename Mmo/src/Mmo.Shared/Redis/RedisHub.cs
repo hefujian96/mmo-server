@@ -333,6 +333,8 @@ public sealed class RedisServiceRegistry : IDisposable
 /// </summary>
 public static class RankWriter
 {
+    // 仅隔离测试显式关闭时生效。调用方也跳过专为排名进行的缓存加载。
+    public static bool Enabled { get; } = Environment.GetEnvironmentVariable("MMO_TEST_SKIP_RANK") != "1";
     private static long _lastWriteMs;
 
     /// <summary>
@@ -341,7 +343,7 @@ public static class RankWriter
     /// </summary>
     public static void PublishCross(long pid, string name, int level, long coin)
     {
-        if (!RedisBus.IsAvailable || pid <= 0) return;
+        if (!Enabled || !RedisBus.IsAvailable || pid <= 0) return;
 
         try
         {
@@ -364,7 +366,7 @@ public static class RankWriter
 
     public static void Publish(long pid, string name, int level, long coin)
     {
-        if (!RedisBus.IsAvailable || pid <= 0) return;
+        if (!Enabled || !RedisBus.IsAvailable || pid <= 0) return;
 
         try
         {

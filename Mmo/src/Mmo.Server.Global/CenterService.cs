@@ -204,8 +204,11 @@ public sealed class CenterService : IDisposable
         // 网关 → Center：上下线通知（单向）
         _rpc.Register(RpcMethod.FriendOnline, HandleOnline);
 
-        _rpc.Register(RpcMethod.RankTop, env => GlobalRpc.HandleAsync<ReqRankTop>(env, RankTopAsync));
-        _rpc.Register(RpcMethod.RankMyRank, env => GlobalRpc.HandleAsync<ReqRankMyRank>(env, RankMyRankAsync));
+        if (Mmo.Shared.Redis.RankWriter.Enabled)
+        {
+            _rpc.Register(RpcMethod.RankTop, env => GlobalRpc.HandleAsync<ReqRankTop>(env, RankTopAsync));
+            _rpc.Register(RpcMethod.RankMyRank, env => GlobalRpc.HandleAsync<ReqRankMyRank>(env, RankMyRankAsync));
+        }
 
         // ---- 队伍 ----
         _rpc.Register(RpcMethod.TeamCreate, env => GlobalRpc.HandleAsync<ReqTeamCreate>(env, TeamCreateAsync));

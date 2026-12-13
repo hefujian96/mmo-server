@@ -180,7 +180,10 @@ internal static partial class Program
                         case 0: await Query("shop", Msg.ReqShopList, new ReqShopList(), Msg.ResShopList); break;
                         case 1: await Query("mail", Msg.ReqMailList, new ReqMailList(), Msg.ResMailList); break;
                         case 2: await Query("arena", Msg.ReqArenaInfo, new ReqArenaInfo(), Msg.ResArenaInfo); break;
-                        case 3: await Query("rank", Msg.ReqRankTop, new ReqRankTop { Type = 1, Count = 10 }, Msg.ResRankTop); break;
+                        case 3:
+                            if (Mmo.Shared.Redis.RankWriter.Enabled)
+                                await Query("rank", Msg.ReqRankTop, new ReqRankTop { Type = 1, Count = 10 }, Msg.ResRankTop);
+                            break;
                         case 4: await Query("activities", Msg.ReqActivityList, new ReqActivityList(), Msg.ResActivityList); break;
                         case 5: await Query("dungeons", Msg.ReqDungeonList, new ReqDungeonList(), Msg.ResDungeonList); break;
                         case 6: await Query("home", Msg.ReqHomeInfo, new ReqHomeInfo(), Msg.ResHomeInfo); break;

@@ -391,8 +391,17 @@ public sealed partial class WorldScene : SceneActor
         RemoveInternal(p, reason, notify: true);
     }
 
+    private readonly Dictionary<long, (long Epoch, LeaveReason Reason)> _deferredLeaves = new();
+
     private void RemoveInternal(PlayerEntity p, LeaveReason reason, bool notify)
     {
+        if (OnPlayerLeft?.Invoke(p.PlayerId, _mapId, p.X, p.Z, p.SessionEpoch) == false)
+        {
+            if (_deferredLeaves.TryAdd(p.PlayerId, (p.SessionEpoch, reason)))
+                Log.Warn($"[{Name}] 离线出口满，下一帧重试 pid={p.PlayerId} epoch={p.SessionEpoch}");
+            return;
+        }
+        _deferredLeaves.Remove(p.PlayerId);
         if (notify)
         {
             var leave = new ResEntityLeave { WorldId = p.WorldId };
@@ -418,9 +427,6 @@ public sealed partial class WorldScene : SceneActor
         p.Observers.Clear();
         p.Auras?.Clear();
 
-        if (OnPlayerLeft?.Invoke(p.PlayerId, _mapId, p.X, p.Z, p.SessionEpoch) == false)
-            Log.Error($"[{Name}] 离线出口满 pid={p.PlayerId} epoch={p.SessionEpoch}");
-
         Log.Info($"[{Name}] leave player={p.PlayerId} reason={reason} total={_players.Count}");
     }
 
@@ -434,6 +440,17 @@ public sealed partial class WorldScene : SceneActor
         long allocStart = GC.GetAllocatedBytesForCurrentThread();
 
         Frame++;
+        if (!_draining && _deferredLeaves.Count > 0)
+        {
+            int budget = 64;
+            foreach (var (pid, leave) in _deferredLeaves)
+            {
+                if (!_players.TryGetValue(pid, out var player) || player.SessionEpoch != leave.Epoch)
+                    _deferredLeaves.Remove(pid);
+                else RemoveInternal(player, leave.Reason, notify: true);
+                if (--budget == 0) break;
+            }
+        }
         ResolvePickups(nowMs);
         ResolveExperience(nowMs);
         if (_draining)

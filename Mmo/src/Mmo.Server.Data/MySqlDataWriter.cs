@@ -209,7 +209,7 @@ VALUES (@command, @entry, @tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
         {
             var sql = new StringBuilder();
             for (int j = 0; j < size; j++)
-                sql.Append($"UPDATE player SET mapId=@m{j},posX=@x{j},posZ=@z{j},posVersion=@v{j},updatedAt=@t WHERE id=@p{j} AND posVersion<@v{j};");
+                sql.Append($"UPDATE player SET mapId=@m{j},posX=@x{j},posZ=@z{j},posVersion=@v{j},updatedAt=@t WHERE id=@p{j} AND posEpoch=0 AND posVersion<@v{j};");
             return sql.ToString();
         });
         cmd.Parameters.AddWithValue("@t", Now());

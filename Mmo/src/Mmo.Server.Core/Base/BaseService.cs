@@ -191,8 +191,18 @@ public sealed class BaseService : IBaseService
     }
 
     /// <summary>离开场景：位置入队写库（由 DataService 攒批）。</summary>
-    public void SavePosition(long playerId, int mapId, float x, float z)
+    public async Task<PositionStatus> SavePositionAsync(PositionRow row)
     {
+        var status = await _data.SavePositionAsync(row);
+        if (status is PositionStatus.Accepted or PositionStatus.Committed)
+            _recent.TryRemove(row.PlayerId, out _);
+        return status;
+    }
+
+    public Ack SavePosition(long playerId, int mapId, float x, float z)
+    {
+        var result = _data.Enqueue(DataChange.ForPosition(playerId, mapId, x, z));
+        if (result != Ack.Accepted) return result;
         if (_recent.TryGetValue(playerId, out var hit) && hit.expireAt > NowMs())
         {
             var rec = hit.rec;
@@ -202,6 +212,6 @@ public sealed class BaseService : IBaseService
             _recent[playerId] = (rec, NowMs() + RecentTtlMs);
         }
 
-        _data.Enqueue(DataChange.ForPosition(playerId, mapId, x, z));
+        return result;
     }
 }

@@ -54,9 +54,10 @@ public sealed class SceneService : ISceneService
     }
 
     public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0, long sessionEpoch = 0)
-    {
-        _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason, sessionEpoch));
-    }
+        => TryLeaveScene(playerId, reason, sessionEpoch);
+
+    public bool TryLeaveScene(long playerId, LeaveReason reason, long sessionEpoch)
+        => _scene.Post(new SceneMessage(SceneMsgKind.PlayerLeave, playerId, reason, sessionEpoch));
 
     public void MoveTo(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.PlayerMove, playerId, new MovePayload { X = x, Z = z }, sessionEpoch));

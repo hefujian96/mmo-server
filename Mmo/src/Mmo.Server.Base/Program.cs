@@ -88,6 +88,7 @@ internal static class Program
         _ = RecoverRewardsAsync(new RewardOrders(cs), Recovery.Token);
         _ = SweepCachesAsync(Recovery.Token);
 
+        Log.Info($"[base] rankEnabled={RankWriter.Enabled}");
         Log.Info($"[base] 端口 {port}，方法 {_rpc.MethodCount} 个，存储={_store.Kind}");
         Log.Info("================ 启动完成 ================");
 
@@ -124,7 +125,7 @@ internal static class Program
                     if (scheduled >= 2048 || ct.IsCancellationRequested) break;
                     if (_rpc.TryMaintenance(pid, () => _assets.EvictIfIdle(pid, Environment.TickCount64))) scheduled++;
                 }
-                Log.Info($"[base] players={_assets.CachedCount} profilesExpired={profiles} evictionsQueued={scheduled}");
+                Log.Info($"[base] players={_assets.CachedCount} profilesExpired={profiles} evictionsQueued={scheduled} {_data.Stats}");
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -196,10 +197,16 @@ internal static class Program
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var r = await _base.SelectPlayerAsync(pid, RpcCodec.AccOf(env.OpId)).ConfigureAwait(false);
+            long epoch = 0;
+            if (r.Code == ErrorCode.Ok)
+            {
+                epoch = await PlayerSessions.Live.ClaimAsync(pid);
+                if (!await _data.FenceAsync(pid, epoch))
+                    return new RpcEnvelope { Code = 503, Error = "Position fence not confirmed" };
+            }
             return Ok(new ResSelectPlayer
             {
-                SessionEpoch = r.Code == ErrorCode.Ok
-                    ? await PlayerSessions.Live.ClaimAsync(pid).ConfigureAwait(false) : 0,
+                SessionEpoch = epoch,
                 Code = r.Code,
                 Player = r.Player,
                 Hp = r.Hp,
@@ -221,7 +228,7 @@ internal static class Program
 
             // 玩家进图时刷新排行（Base 拥数据，直接写 ZSET）
             var pd = await _assets.GetAsync(pid);
-            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
+            if (RankWriter.Enabled && pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
 
             return Ok(new RpcSpatialResp
             {
@@ -257,7 +264,7 @@ internal static class Program
                 var result = await _assets.ExecuteAsync(env);
                 if (method is RpcMethod.GainExp or RpcMethod.GrantReward)
                     _base.InvalidateProfile(RpcCodec.PidOf(env.OpId));
-                if (result.Code == 0 && method is RpcMethod.GainExp or RpcMethod.AddCoin or RpcMethod.TradeSettlement
+                if (RankWriter.Enabled && result.Code == 0 && method is RpcMethod.GainExp or RpcMethod.AddCoin or RpcMethod.TradeSettlement
                     or RpcMethod.GrantReward or RpcMethod.EquipStrengthen or RpcMethod.ShopPurchase or RpcMethod.CommitBid)
                 {
                     var pd = await _assets.GetAsync(RpcCodec.PidOf(env.OpId));
@@ -270,11 +277,25 @@ internal static class Program
         _rpc.Register(RpcMethod.SavePosition, async env =>
         {
             long pid = RpcCodec.PidOf(env.OpId);
-            if (!await PlayerSessions.Live.IsCurrentAsync(pid, env.SessionEpoch).ConfigureAwait(false))
-                return new RpcEnvelope { Code = ErrorCode.AlreadyOnline, Error = "Stale session" };
             var req = RpcCodec.Deserialize<RpcSavePosReq>(env.Payload);
-            _base.SavePosition(pid, req.MapId, req.X, req.Z);
-            return Ok(new RpcAck());
+            var row = new PositionRow { PlayerId = pid, Epoch = env.SessionEpoch, Sequence = req.Sequence,
+                MapId = req.MapId, X = req.X, Z = req.Z };
+            if (!row.Valid) return new RpcEnvelope { Code = 400, Error = "Invalid position" };
+            var owner = await PlayerSessions.Live.CurrentEpochAsync(pid);
+            // 恢复离场待办时租约可能过期，仍由 MySQL 代次阻止旧会话写入。
+            if (owner != row.Epoch && (owner != 0 || row.Sequence != RpcSavePosReq.Final))
+                return new RpcEnvelope { Code = ErrorCode.AlreadyOnline, Error = "Stale session" };
+            var state = await _base.SavePositionAsync(row);
+            var reply = Ok(new RpcPositionResult { Status = state, Epoch = row.Epoch, Sequence = row.Sequence });
+            reply.Code = state switch
+            {
+                PositionStatus.Accepted or PositionStatus.Committed => 0,
+                PositionStatus.Rejected => 503,
+                PositionStatus.Unknown => 504,
+                PositionStatus.Missing => 404,
+                _ => 409
+            };
+            return reply;
         });
 
         _rpc.Register(RpcMethod.Offline, async env =>

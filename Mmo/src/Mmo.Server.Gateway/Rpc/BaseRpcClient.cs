@@ -102,19 +102,6 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
         });
     }
 
-    public void SavePosition(long playerId, int mapId, float x, float z, long sessionEpoch)
-    {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Client.CallAsync(RpcMethod.SavePosition,
-                    new RpcSavePosReq { MapId = mapId, X = x, Z = z },
-                    TimeoutMs, idempotent: true, opId: Op(playerId, 0, null), sessionEpoch: sessionEpoch).ConfigureAwait(false);
-            }
-            catch (Exception ex) { Log.Warn($"[base-rpc] savepos failed: {ex.Message}"); }
-        });
-    }
 
     // ================================================================
     //  IAssetService（同步接口 → 阻塞 RPC）

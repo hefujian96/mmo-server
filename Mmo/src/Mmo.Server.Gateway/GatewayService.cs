@@ -951,8 +951,9 @@ public sealed partial class GatewayService : IClientDownlink
             await s.Business.Barrier.ConfigureAwait(false);
             if (!await PlayerSessions.Live.IsCurrentAsync(s.PlayerId, s.SessionEpoch).ConfigureAwait(false)) return;
             if (_sessions.GetByPlayer(s.PlayerId) != null) return;
-            if (s.SceneHost != null)
-                _scenes.For(s.SceneHost, s.ScenePort).LeaveScene(s.PlayerId, LeaveReason.Disconnect, s.SceneKey, s.SessionEpoch);
+            if (s.SceneHost != null &&
+                !await _scenes.For(s.SceneHost, s.ScenePort).LeaveAsync(s.PlayerId, LeaveReason.Disconnect, s.SceneKey, s.SessionEpoch))
+                Log.Error($"[gateway] 离场未受理，等待场景超时回收 pid={s.PlayerId} epoch={s.SessionEpoch}");
             _base.MarkOffline(s.PlayerId, s.SessionEpoch);
             SendChatLeave(s);
             NotifyCenterOnline(s, false);

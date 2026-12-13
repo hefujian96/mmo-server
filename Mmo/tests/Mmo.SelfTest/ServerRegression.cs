@@ -89,13 +89,97 @@ internal static partial class Program
         Check("分包重试不漏不重", keys.Length == 2000 && keys.Distinct().Count() == 2000);
         Check("各批实际 protobuf 大小不超过 RPC 限制",
             sink.Batches.All(b => Serializer.Measure(b).Length <= RpcClient.MaxPayloadBytes));
+        var before = DataChange.ForPosition(42, 1, 10, 0);
+        var after = DataChange.ForPosition(42, 1, 20, 0);
+        data.Enqueue(after);
+        Check("位置拒绝倒序版本", data.Enqueue(before) == Ack.Stale);
+        data.FlushOnce();
+        CheckEq("保留较新快照", 20f, sink.Batches.Last().Changes.Single().X);
+        var svc = new BaseService(null, data);
+        for (int i = 1; i <= DataService.HighWatermark; i++) svc.SavePosition(i, 1, i, 0);
+        Check("位置队列满透传拒绝且允许合并", svc.SavePosition(20001, 1, 0, 0) == Ack.Busy &&
+            svc.SavePosition(1, 1, 77, 0) == Ack.Accepted);
+        data.FlushAll();
         item.Affixes = new byte[RpcClient.MaxPayloadBytes];
         Check("超大单条拒绝且不堵塞后续写入",
             data.Enqueue(DataChange.ForItem(42, item)) == Ack.Failed && data.Pending == 0);
     }
 
+    private sealed class DelayedPositions : IPositionWriter, IDataWriter
+    {
+        public readonly TaskCompletionSource<bool> Held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<bool> Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly ConcurrentQueue<PositionRow> Saved = new();
+        private int _fail = 1;
+        public int Write(IReadOnlyList<DataChange> batch) => throw new InvalidOperationException();
+        public Task<bool> FenceAsync(long pid, long epoch) => Task.FromResult(true);
+        public async Task<PositionStatus[]> SaveAsync(PositionRow[] rows)
+        {
+            if (rows[0].PlayerId == 2 && rows[0].Sequence == 1)
+            {
+                Held.TrySetResult(true);
+                await Release.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+            if (rows[0].PlayerId == 2 && rows[0].Sequence == RpcSavePosReq.Final &&
+                System.Threading.Interlocked.Exchange(ref _fail, 0) == 1)
+                throw new TimeoutException("injected position timeout");
+            foreach (var row in rows) Saved.Enqueue(row);
+            return rows.Select(_ => PositionStatus.Committed).ToArray();
+        }
+    }
+
+    private static async Task TestPositionQueue()
+    {
+        var sink = new DelayedPositions();
+        using var data = new DataService("", sink);
+        data.Start();
+        var a = new PositionRow { PlayerId = 2, Epoch = 33, Sequence = 1, MapId = 1, X = 2 };
+        var b = a with { PlayerId = 3, Sequence = RpcSavePosReq.Final };
+        Check("批次拒绝错分区及重复玩家", !PositionBatch.MatchesLane(0, new[] { a }) &&
+            !PositionBatch.MatchesLane(PositionBatch.Lane(2) + 1, new[] { a, a }) &&
+            (PositionBatch.Lanes == 1 || !PositionBatch.MatchesLane(PositionBatch.Lane(2) + 1, new[] { a, b })));
+        Check("普通位置异步受理", await data.SavePositionAsync(a) == PositionStatus.Accepted);
+        await sink.Held.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var after = a with { Sequence = RpcSavePosReq.Final, X = 3 };
+        var waiting = data.SavePositionAsync(after);
+        var other = data.SavePositionAsync(b);
+        if (PositionBatch.Lanes > 1)
+            Check("不同位置分区独立刷写", await other == PositionStatus.Committed && !waiting.IsCompleted);
+        Check("在途快照拒绝倒序及同版本冲突", await data.SavePositionAsync(a) == PositionStatus.Superseded &&
+            await data.SavePositionAsync(after with { X = 4 }) == PositionStatus.Conflict);
+        sink.Release.TrySetResult(true);
+        Check("写失败重试，旧回包不能清除新位置", await waiting == PositionStatus.Committed &&
+            await other == PositionStatus.Committed && sink.Saved.Count == 3 && sink.Saved.Contains(after));
+    }
+
+    private static async Task TestWriteBudget()
+    {
+        const string cs = "Server=localhost;MaximumPoolSize=2;Pooling=true";
+        foreach (string mode in new[] { "shared", "quota", "split" })
+        {
+            var budget = new Mmo.Server.DataHost.WriteBudget(cs, mode, 1);
+            using var first = await budget.Critical.EnterAsync(500);
+            using var second = await budget.Critical.EnterAsync(25);
+            using var position = await budget.Positions.EnterAsync(25);
+            Check($"连接总量和位置配额 {mode}", first != null && (second != null) == (mode == "shared") &&
+                (position != null) == (mode != "shared") && await budget.Critical.EnterAsync(10) == null);
+            first.Dispose();
+            using var recovered = await budget.Critical.EnterAsync(50);
+            Check($"准入超时后令牌可释放 {mode}", recovered != null);
+            if (mode == "split")
+            {
+                var a = new MySqlConnector.MySqlConnectionStringBuilder(budget.CriticalConnection);
+                var p = new MySqlConnector.MySqlConnectionStringBuilder(budget.PositionConnection);
+                Check("等额分池各自独立且不扩大配额", a.MaximumPoolSize + p.MaximumPoolSize == 2 &&
+                    a.ConnectionString != p.ConnectionString);
+            }
+        }
+    }
+
     private static void TestAssetCommit()
     {
+        TestWriteBudget().GetAwaiter().GetResult();
+        TestPositionQueue().GetAwaiter().GetResult();
         var sink = new RecordingWriter();
         using var data = new DataService("", sink);
         var cfg = new ItemConfig { Items = new[] { new ItemDef { Tid = 1, MaxStack = 10 } } }.Build();

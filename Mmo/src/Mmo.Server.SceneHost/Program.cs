@@ -53,6 +53,7 @@ internal static class Program
     private static SceneDownlink _downlink;
     private static RpcServer _rpc;
     private static BaseEgress _baseEgress;
+    private static DepartureOutbox _departures;
     private static volatile bool _shuttingDown;
 
     private static Task<T> EnqueueResult<T>(Func<Task<T>> run)
@@ -137,6 +138,7 @@ internal static class Program
 
         // 场景 → Base 的出口：经验 / 拾取 / 位置（所有线共用，有界队列 + 固定 worker）
         _baseEgress = new BaseEgress(workerCount: 4, capacity: 8192);
+        _departures = new DepartureOutbox();
 
         // 解析本进程托管的线：MMO_SCENE_LINES=1:0,1:1,2:0
         var lines = ParseLines(Env("MMO_SCENE_LINES", "1:0"));
@@ -165,19 +167,7 @@ internal static class Program
 
             scene.BeginPickup = BeginPickup;
 
-            scene.OnPlayerLeft = (pid, map, x, z, epoch) =>
-                _baseEgress.Post(async () =>
-                {
-                    if (!await PlayerSessions.Live.ReleaseRouteAsync(pid, epoch).ConfigureAwait(false)) return;
-                    var saved = await RpcClient.For("base").CallAsync(RpcMethod.SavePosition,
-                        new RpcSavePosReq { MapId = map, X = x, Z = z }, 2000, true,
-                        RpcCodec.MakeOpId(pid, 0, Trace.Next()), sessionEpoch: epoch).ConfigureAwait(false);
-                    var offline = await RpcClient.For("base").CallAsync(RpcMethod.Offline,
-                        new RpcOfflineReq { PlayerId = pid }, 2000, true,
-                        RpcCodec.MakeOpId(pid, 0, Trace.Next()), sessionEpoch: epoch).ConfigureAwait(false);
-                    if (saved.Code != 0 || offline.Code != 0)
-                        throw new InvalidOperationException($"离线回包异常 pid={pid} save={saved.Code} offline={offline.Code}");
-                });
+            scene.OnPlayerLeft = _departures.Post;
 
             _scenes[key] = new SceneEntry
             {
@@ -203,6 +193,7 @@ internal static class Program
         _rpc = new RpcServer("scene", _scenePort);
         Register();
         _rpc.Start();
+        _departures.Start();
 
         Log.Info($"[scene] 端口 {_scenePort} 运行 {_scenes.Count} 条线 capacity={_capacity} advertise={_advertiseHost}");
         Log.Info("================ 启动完成 ================");
@@ -273,7 +264,7 @@ internal static class Program
                     }
 
                     Log.Info($"[rpc] {_rpc.Stats}");
-                    Log.Info($"[egress] {_baseEgress.Stats}");
+                    Log.Info($"[egress] {_baseEgress.Stats} departures={_departures.Stats}");
                     Log.Info($"[metrics] {Metrics.SceneSnapshot()}| {Metrics.Snapshot()}");
                 }
                 catch (Exception ex)
@@ -349,6 +340,9 @@ internal static class Program
             else Log.Info($"[scene] BaseEgress 已排空 {_baseEgress.Stats}");
         }
         catch (Exception ex) { Log.Warn($"[scene] 排空 BaseEgress 失败：{ex.Message}"); }
+
+        try { _departures.StopAsync().GetAwaiter().GetResult(); }
+        catch (Exception ex) { Log.Error($"[departures] shutdown {ex.Message}"); }
 
         // ④ 最后停下行（把已编码的包尽力发出去）
         try { _downlink?.Dispose(); } catch { }
@@ -436,8 +430,8 @@ internal static class Program
             long pid = RpcCodec.PidOf(env.OpId);
             if (!await PlayerSessions.Live.IsCurrentAsync(pid, env.SessionEpoch).ConfigureAwait(false)) return Ack();
             var req = RpcCodec.Deserialize<RpcLeaveSceneReq>(env.Payload);
-            Resolve(env).LeaveScene(pid, (LeaveReason)req.Reason, env.SceneKey, env.SessionEpoch);
-            return Ack();
+            return Resolve(env).TryLeaveScene(pid, (LeaveReason)req.Reason, env.SessionEpoch)
+                ? Ack() : new RpcEnvelope { Code = 503, Error = "Leave queue busy" };
         });
 
         _rpc.Register(RpcMethod.MoveTo, env =>

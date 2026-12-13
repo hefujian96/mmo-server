@@ -4,6 +4,7 @@
 param(
     [string]$RedisBin = '',
     [switch]$SkipBuild,
+    [switch]$SkipRank,
     [switch]$Probe,
     [switch]$RestartTrade,
     [switch]$Recovery,
@@ -14,6 +15,9 @@ param(
     [switch]$DatabaseProfile,
     [switch]$DataCapacity,
     [switch]$BaseDataCapacity,
+    [ValidateSet(0,1500,2000,2250,2500)][int]$BaseDataRate = 0,
+    [ValidateSet(20,40,60,120,300)][int]$BaseDataSeconds = 60,
+    [ValidateRange(2,64)][int]$DataPoolSize = 8,
     [switch]$CapacityOnly,
     [string]$OnlineSteps = '',
     [ValidateRange(1,200)][int]$OnlineRamp = 40,
@@ -36,6 +40,7 @@ function Test-RegressionResult($Process, [string]$OutputLog, [string]$SuccessMar
 if ($SoakSeconds -gt 0 -and $SoakSeconds -lt 12 + [Math]::Ceiling($SoakBots / $SoakRamp)) {
     throw 'SoakSeconds must include the ramp and at least 12 seconds for login and sampling.'
 }
+if ($BaseDataRate -and !$BaseDataCapacity) { throw 'BaseDataRate requires BaseDataCapacity' }
 if ($BaseDataCapacity -and ($OnlineSteps -or $CapacityOnly -or $Probe -or $RestartTrade -or $Recovery -or $Dual -or $Smoke -or $SoakSeconds)) {
     throw 'Base/Data capacity runs only Base and DataHost.'
 }
@@ -71,6 +76,23 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $env:MMO_SELFTEST_MYSQL = $null
 $env:MMO_SELFTEST_REDIS = $null
 $env:MMO_PERF = '1'
+$env:MMO_TEST_SKIP_RANK = if ($SkipRank) { '1' } else { $null }
+if ($SkipRank) { Write-Output 'TEST_SCOPE rank=disabled (local, cross-server, arena, mixed workload)' }
+
+function Test-IsolatedWorkloadScope {
+    if (!$SkipRank) { return }
+    if (!(Select-String -LiteralPath "$logs/Base.log" -Quiet -Pattern 'rankEnabled=False')) {
+        throw 'Base did not confirm disabled ranking. Rebuild before running with -SkipRank.'
+    }
+    foreach ($file in @('Launcher.log','GatewayB.log','CenterHost.log','online.log','GlobalTest.log')) {
+        $log = Join-Path $logs $file
+        if ((Test-Path -LiteralPath $log) -and
+            (Select-String -LiteralPath $log -Quiet -Pattern '/Rank(Top|MyRank) n=[1-9]|"rank":\{|【排行】')) {
+            throw "Unexpected ranking activity in $file"
+        }
+    }
+    Write-Output 'TEST_SCOPE ranking disabled in Base and no rank requests observed'
+}
 $env:MMO_MYSQL = $null
 $env:MMO_REDIS = $null
 $ports = @(14876,14878)
@@ -220,7 +242,7 @@ try {
     $verified = $true
     $env:MMO_GT_TMPDIR = $dir
     foreach ($database in @('mmo_regression','mmo_stack')) {
-        foreach ($file in @('schema') + @(3..24 | ForEach-Object { "schema-m$_" })) {
+        foreach ($file in @('schema') + @(3..25 | ForEach-Object { "schema-m$_" })) {
             $sql = Get-Content -LiteralPath "$sqlSnapshot/$file.sql" -Encoding UTF8 -Raw
             $sql.Replace('`mmo`', ('`{0}`' -f $database)) | & mysql @dbc
             if ($LASTEXITCODE -ne 0) { throw "Migration failed in $file" }
@@ -311,7 +333,11 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
     $servers = @{}
     $globalDir = Join-Path $root 'tools\GlobalTest\bin\Release\net8.0'
     $hostNames = if ($BaseDataCapacity) { @("DataHost","Base") } else { @("DataHost","Base","LineHost","SceneHost","CenterHost","TradeHost","ChatHost","ActivityHost","ShopHost","LifeHost","BattleHost","DungeonHost","HomeHost","Launcher","LoginHost") }
+    $serviceMySql = $env:MMO_MYSQL
     foreach($name in $hostNames){
+        $env:MMO_MYSQL = if ($name -eq 'DataHost') {
+            $serviceMySql.Replace('MaximumPoolSize=8', "MaximumPoolSize=$DataPoolSize")
+        } else { $serviceMySql }
         $base=Join-Path $root "src\Mmo.Server.$name\bin\Release\net8.0"
         $exe=if($name -eq 'Base'){"Mmo.Server.BaseHost.exe"}else{"Mmo.Server.$name.exe"}
         $p=Start-Process -FilePath (Join-Path $base $exe) -WorkingDirectory $base -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\$name.log" -RedirectStandardError "$logs\$name.err"
@@ -334,6 +360,7 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
     if ($BaseDataCapacity) {
         $arguments = @('tests/Mmo.SelfTest/bin/Release/net8.0/Mmo.SelfTest.dll',
             '--base-data-capacity', $servers.Base.Id, $servers.DataHost.Id)
+        if ($BaseDataRate) { $arguments += @($BaseDataRate, $BaseDataSeconds) }
         $driver = Start-Process -FilePath 'dotnet' -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\base-data.log" -RedirectStandardError "$logs\base-data.err"
         $handles += $driver
         if (!$driver.WaitForExit(600000)) { throw 'Base/Data capacity run timed out' }
@@ -344,8 +371,10 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
         $rows | Format-Table mode,players,workers,method,targetPerSec,success,perSec,p99Ms,correctPlayers
         # Let both hosts write a final cumulative 10-second RPC histogram.
         Start-Sleep -Seconds 11
+        Test-IsolatedWorkloadScope
         Invoke-LedgerAudit 'mmo_stack'
-        if (!$completed -or $rows.Count -ne 30 -or ($rows | Where-Object { !$_.verified }) -or
+        $expectedRows = if ($BaseDataRate) { 3 } else { 30 }
+        if (!$completed -or $rows.Count -ne $expectedRows -or ($rows | Where-Object { !$_.verified }) -or
             $servers.Base.HasExited -or $servers.DataHost.HasExited) {
             Get-Content -LiteralPath "$logs\base-data.err" -Tail 12
             throw 'Base/Data verification failed. Inspect base-data.log, Base.log and DataHost.log.'
@@ -368,12 +397,26 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
             !(Test-RegressionResult $sceneProcess "$logs\SceneHost.log" 'BaseEgress .*failed=0 queue=0 outstanding=0')) {
             throw 'Graceful scene shutdown failed'
         }
+        # 模拟提交成功、清理 Redis 待办前进程中断。新实例应按原版本确认且不再推进 posVersion。
+        $replayQuery = "SELECT JSON_OBJECT('PlayerId',id,'Epoch',posEpoch,'Map',mapId,'X',CAST(posX AS DOUBLE),'Z',CAST(posZ AS DOUBLE)),posVersion FROM player WHERE posSeq=9223372036854775807 ORDER BY id LIMIT 1"
+        $replay = & mysql @dbc mmo_stack -e $replayQuery
+        if ($LASTEXITCODE -or !$replay) { throw 'Missing committed final position' }
+        $json = ($replay -split "\t")[0]
+        $added = $json | & "$bin\redis-cli.exe" -h 127.0.0.1 -p 14878 -x ZADD mmo:departures:pending 0
+        if ($LASTEXITCODE -or $added -ne '1') { throw 'Failed to inject pending departure' }
         $env:MMO_SCENE_SHUTDOWN_AFTER_MS = $null
         $sceneProcess = Start-Process -FilePath "$sceneDir\Mmo.Server.SceneHost.exe" -WorkingDirectory $sceneDir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logs\SceneRestart.log" -RedirectStandardError "$logs\SceneRestart.err"
         $handles += $sceneProcess
         $servers['SceneHost'] = $sceneProcess
         Start-Sleep -Seconds 4
         if ($sceneProcess.HasExited) { throw 'Scene restart failed' }
+        $pendingDepartures = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 14878 ZCARD mmo:departures:pending
+        $failedDepartures = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 14878 SCARD mmo:departures:failed
+        $confirmed = & mysql @dbc mmo_stack -e $replayQuery
+        if ($LASTEXITCODE -or $confirmed -ne $replay -or $pendingDepartures -ne '0' -or $failedDepartures -ne '0') {
+            throw 'Recovered departure changed position or left an unresolved entry'
+        }
+        Write-Output 'Departure replay confirmed, position and version unchanged'
     }
     if ($OnlineSteps) {
         $env:MMO_STRESS_COMBAT = '60'
@@ -427,6 +470,16 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
         if ($LASTEXITCODE) { throw 'Online player audit query failed' }
         $counts | Set-Content "$logs\online-player-counts.tsv"
         Write-Output "Players, saved positions, versioned assets = $counts"
+        $finalCount = & mysql @dbc mmo_stack -e 'SELECT COUNT(*) FROM player WHERE posEpoch>0 AND posSeq=9223372036854775807 AND posVersion>0'
+        if ($LASTEXITCODE) { throw 'Final position audit failed' }
+        $pendingDepartures = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 14878 ZCARD mmo:departures:pending
+        $failedDepartures = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 14878 SCARD mmo:departures:failed
+        $departureReport = "finalPositions=$finalCount pending=$pendingDepartures conflicts=$failedDepartures"
+        Write-Output $departureReport
+        $departureReport | Set-Content "$logs\departures.log"
+        if ($finalCount -ne "$($targets[-1])" -or $pendingDepartures -ne '0' -or $failedDepartures -ne '0') {
+            $onlinePassed = $false
+        }
     } else {
         $client=Start-Process -FilePath "$root\tools\GlobalTest\bin\Release\net8.0\GlobalTest.exe" -WorkingDirectory "$root\tools\GlobalTest\bin\Release\net8.0" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\GlobalTest.log" -RedirectStandardError "$logs\GlobalTest.err"
         $handles+=$client
@@ -631,6 +684,7 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
             throw 'Dual probe failed'
         }
     }
+    Test-IsolatedWorkloadScope
     Invoke-LedgerAudit 'mmo_stack'
     $coverage = Get-Content -LiteralPath "$sqlSnapshot/audit-coverage.sql" -Raw -Encoding UTF8
     $coverageRows = @($coverage | & mysql @dbc mmo_stack)

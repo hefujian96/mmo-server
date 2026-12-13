@@ -13,11 +13,19 @@ namespace Mmo.Server.Core.Base;
 
 public sealed partial class AssetService
 {
+    private readonly SemaphoreSlim _receiptReads = new(2);
+    private async Task<AssetReceipt> ReadReceiptAsync(long pid, string id)
+    {
+        if (!await _receiptReads.WaitAsync(100)) throw new TimeoutException("Receipt lookup busy");
+        try { return await _repo.FindCommandAsync(pid, id); }
+        finally { _receiptReads.Release(); }
+    }
+
     public async Task<RpcEnvelope> QueryAsync(RpcEnvelope env)
     {
         long pid = RpcCodec.PidOf(env.OpId);
         if (pid <= 0 || !AssetMethods.ValidId(env.CommandId)) return new RpcEnvelope { Code = 400 };
-        var r = await _repo.FindCommandAsync(pid, env.CommandId);
+        var r = await ReadReceiptAsync(pid, env.CommandId);
         // 未查到也可能正在提交。调用者只能用原命令重试。
         return r == null ? new RpcEnvelope { Code = 404 } : new RpcEnvelope { Payload = RpcCodec.Serialize(r) };
     }
@@ -28,6 +36,7 @@ public sealed partial class AssetService
         if (pid <= 0 || !AssetMethods.ValidId(env.CommandId) || !AssetMethods.IsMutation((RpcMethod)env.Method))
             return new RpcEnvelope { Code = 400, Error = "Missing or invalid asset command" };
 
+        long deadline = Environment.TickCount64 + (env.QueueBudgetMs > 0 ? env.QueueBudgetMs : 3000);
         var original = await GetAsync(pid);
         if (original == null) return new RpcEnvelope { Code = ErrorCode.PlayerNotFound };
         // 仅允许不写物品的命令共享容器。新增命令默认深拷贝。
@@ -43,12 +52,15 @@ public sealed partial class AssetService
         };
 
         void Invalidate() => _cache.TryRemove(new KeyValuePair<long, PlayerData>(pid, original));
+        int remaining = (int)(deadline - Environment.TickCount64);
+        if (remaining <= 0) return new RpcEnvelope { Code = 504, Outcome = AssetOutcome.Rejected, Error = "Expired before submit" };
         AssetReceipt result;
         try
         {
             result = await _data.SubmitAsync(new AssetBatchWire
             {
                 Receipt = request,
+                TimeoutMs = Math.Max(1, remaining - Math.Min(300, remaining / 4)),
                 Ticket = (RpcMethod)env.Method == RpcMethod.RedeemTicket
                     ? RpcCodec.Deserialize<Mmo.Shared.Messages.RpcRedeemTicket>(env.Payload) : null,
                 Bid = (RpcMethod)env.Method == RpcMethod.CommitBid
@@ -59,13 +71,30 @@ public sealed partial class AssetService
                 Changes = Array.ConvertAll(draft.Changes, DataWireConvert.ToWire)
             });
         }
+        catch (AssetNotAdmittedException busy)
+        {
+            // 本次请求确定没有进入 Data 事务，不在过载期间清缓存、查单和重载玩家。
+            return new RpcEnvelope { Code = busy.Code, Error = busy.Message, CommandId = env.CommandId,
+                Outcome = AssetOutcome.Rejected };
+        }
         catch (Exception ex)
         {
             Invalidate();
             Interlocked.Increment(ref _urgentFailures);
             Log.Error($"[base] 资产提交未确认 pid={pid} cmd={env.CommandId} {ex.Message}");
-            result = await _repo.FindCommandAsync(pid, env.CommandId);
-            if (result == null) return new RpcEnvelope { Code = 503, Error = "Asset outcome unknown" };
+            try
+            {
+                remaining = (int)(deadline - Environment.TickCount64);
+                result = remaining > 0 ? await ReadReceiptAsync(pid, env.CommandId)
+                    .WaitAsync(TimeSpan.FromMilliseconds(remaining)) : null;
+            }
+            catch (Exception lookup)
+            {
+                Log.Warn($"[base] 查单未确认 pid={pid} cmd={env.CommandId} {lookup.Message}");
+                result = null;
+            }
+            if (result == null) return new RpcEnvelope { Code = 503, Error = "Asset outcome unknown",
+                CommandId = env.CommandId, Outcome = AssetOutcome.Unknown };
         }
 
         if (result.PlayerId != pid || result.CommandId != env.CommandId || result.Method != env.Method

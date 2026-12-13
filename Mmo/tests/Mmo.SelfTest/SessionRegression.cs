@@ -69,9 +69,11 @@ internal static partial class Program
             Check("旧下线和无版本下线均无效", world.PlayerCount == 1);
             CheckEq("新网关不继承旧拥塞状态", (byte)0, down.CongestionLevel(pid));
             var left = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
-            world.OnPlayerLeft = (_, _, _, _, epoch) => left.TrySetResult(epoch);
+            int attempts = 0;
+            world.OnPlayerLeft = (_, _, _, _, epoch) => ++attempts > 1 && left.TrySetResult(epoch);
             service.LeaveScene(pid, LeaveReason.Disconnect, 17, 11);
             CheckEq("离场事件保留被移除实体的版本", 11L, await left.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+            CheckEq("离场被拒后重投", 2, attempts);
         }
         queued.Clear();
 
@@ -113,6 +115,11 @@ internal static partial class Program
             catch (InvalidOperationException) { refused = true; }
             Check("过期选角无法重新占线", refused);
             Check("正常离场释放线路", await store.ReleaseRouteAsync(pid, two) && await store.RouteAsync(pid, two) == null);
+            await store.CloseRouteAsync(pid, two);
+            bool closed = false;
+            try { await store.RouteAsync(pid, two, target); }
+            catch (InvalidOperationException) { closed = true; }
+            Check("离场已提交的会话不能再进图", closed);
             long[] claims = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => store.ClaimAsync(pid)));
             Check("并发接管仅最高版本有效", claims.Distinct().Count() == claims.Length &&
                 (await Task.WhenAll(claims.Select(e => store.IsCurrentAsync(pid, e)))).Count(ok => ok) == 1 &&

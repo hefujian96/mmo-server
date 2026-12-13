@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Mmo.Core.Diagnostics;
 using Mmo.Shared.Common;
@@ -26,6 +27,10 @@ public sealed class SceneRpcClient : ISceneService
     private const int EnterTimeoutMs = 6500;   // 比场景侧 5000ms 多 1.5s，避免网关先超时
 
     private readonly RpcClient _client;
+
+    // 每个场景地址共用客户端。批量掉线不能占满同一端点上的进场、移动和离场请求额度。
+    private const int LeaveConcurrency = RpcClient.MaxInFlight / 4;
+    private readonly SemaphoreSlim _leaveSlots = new(LeaveConcurrency, LeaveConcurrency);
 
     /// <summary>本网关的回推地址：进场景时告诉场景"这个玩家的推送发回我这里"。</summary>
     private readonly string _pushHost;
@@ -88,7 +93,28 @@ public sealed class SceneRpcClient : ISceneService
     }
 
     public void LeaveScene(long playerId, LeaveReason reason, long sceneKey = 0, long sessionEpoch = 0)
-        => Fire(RpcMethod.LeaveScene, new RpcLeaveSceneReq { Reason = (byte)reason }, playerId, sceneKey, sessionEpoch);
+        => _ = LeaveAsync(playerId, reason, sceneKey, sessionEpoch);
+
+    public async Task<bool> LeaveAsync(long pid, LeaveReason reason, long key, long epoch)
+    {
+        string op = RpcCodec.MakeOpId(pid, 0, Trace.Next());
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            if (attempt > 0) await Task.Delay((50 << attempt) + Random.Shared.Next(50));
+            // 在发起 RPC 前异步等待，有界超时沿用原重试次数，退避期间不持有名额。
+            if (!await _leaveSlots.WaitAsync(1500).ConfigureAwait(false)) continue;
+            try
+            {
+                var reply = await _client.CallAsync(RpcMethod.LeaveScene,
+                    new RpcLeaveSceneReq { Reason = (byte)reason }, 1500, opId: op, sceneKey: key, sessionEpoch: epoch);
+                if (reply.Code == 0) return true;
+                if (reply.Code < 500) break;
+            }
+            catch (Exception ex) { Log.Warn($"[scene-rpc] leave pid={pid} {ex.Message}"); }
+            finally { _leaveSlots.Release(); }
+        }
+        return false;
+    }
 
     public void MoveTo(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0)
         => Fire(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey, sessionEpoch);

@@ -132,13 +132,14 @@ public enum Ack : byte
     Accepted = 1,
     Busy = 2,
     Failed = 3,
+    Stale = 4,
 }
 
 /// <summary>
 /// 普通变更按字段归属合并，流水逐条保留。后台写失败时保留队列，
 /// 只有写入确认且未被新快照替代的记录才能移除。
 /// </summary>
-public sealed class DataService : IDisposable
+public sealed partial class DataService : IDisposable
 {
     public const int HighWatermark = 20000;      // 队列上限（背压阈值）
     public const int FlushIntervalMs = 200;      // 攒批窗口
@@ -178,14 +179,15 @@ public sealed class DataService : IDisposable
         _writer = writer ?? new MySqlDataWriter(connectionString);
     }
 
-    public bool Degraded => _degraded;
+    public bool Degraded => _degraded || Array.Exists(_lanes, lane => lane.Failed);
 
     public string Stats =>
         $"queued={_enqueued} merged={_merged} flushed={_flushed} urgent={_urgent} " +
-        $"failed={_failed} busy={_busy} dropped={Interlocked.Read(ref _dropped)} oversize={_oversize} pending={Pending} degraded={_degraded} " +
-        $"lastFlush={_lastFlushMs}ms";
+        $"failed={_failed} busy={_busy} dropped={Interlocked.Read(ref _dropped)} oversize={_oversize} pending={Pending} degraded={Degraded} " +
+        $"lastFlush={_lastFlushMs}ms {PositionStats()}";
 
-    public int Pending
+    public int Pending { get { lock (_lock) return _pending.Count + _positions.Count; } }
+    private int LegacyPending
     {
         get { lock (_lock) return _pending.Count; }
     }
@@ -194,6 +196,8 @@ public sealed class DataService : IDisposable
     {
         if (_running) return;
         _running = true;
+        if (_writer is IPositionWriter)
+            _positionWorker = System.Threading.Tasks.Task.WhenAll(Array.ConvertAll(_lanes, FlushPositionsAsync));
 
         _worker = new Thread(WorkerLoop)
         {
@@ -237,8 +241,14 @@ public sealed class DataService : IDisposable
         if (entry == null) return Ack.Failed;
         lock (_lock)
         {
-            bool replace = _pending.ContainsKey(entry.Key);
-            if (replace || _pending.Count < HighWatermark)
+            bool replace = _pending.TryGetValue(entry.Key, out var previous);
+            if (replace && c.Kind == DataChangeKind.UpdatePosition && previous.Wire.Version >= entry.Wire.Version)
+            {
+                if (previous.Wire.Version > entry.Wire.Version) return Ack.Stale;
+                return previous.Wire.MapId == c.MapId && previous.Wire.X == c.X && previous.Wire.Z == c.Z
+                    ? Ack.Accepted : Ack.Failed;
+            }
+            if (replace || _pending.Count + _positions.Count < HighWatermark)
             {
                 if (replace) Interlocked.Increment(ref _merged);
                 _pending[entry.Key] = entry;
@@ -350,7 +360,7 @@ public sealed class DataService : IDisposable
     /// <summary>把当前队列刷一次。返回本次写入条数。</summary>
     public int FlushOnce()
     {
-        if (Pending == 0) return 0;
+        if (LegacyPending == 0) return 0;
         _writeGate.EnterWriteLock();
         long start = Environment.TickCount64;
         try
@@ -384,14 +394,14 @@ public sealed class DataService : IDisposable
         }
     }
 
-    /// <summary>关服 / 下线：把队列全部刷完。</summary>
+    /// <summary>排空通用队列。会话位置由各分区在 Dispose 时独立排空。</summary>
     public int FlushAll()
     {
         int total = 0;
-        for (int i = 0; i < 100 && Pending > 0; i++)
+        for (int i = 0; i < 100 && LegacyPending > 0; i++)
         {
             total += FlushOnce();
-            if (Pending == 0) break;
+            if (LegacyPending == 0) break;
             Thread.Sleep(50);
         }
         return total;
@@ -399,8 +409,15 @@ public sealed class DataService : IDisposable
 
     public void Dispose()
     {
-        _running = false;
+        lock (_lock)
+        {
+            _running = false;
+            foreach (var lane in _lanes) lane.Signal();
+        }
         _worker?.Join();
+        _positionWorker?.GetAwaiter().GetResult();
+        if (_positions.Count > 0) Console.Error.WriteLine($"[positions] shutdown {PositionStats()}");
+        foreach (var lane in _lanes) lane.Wake.Dispose();
         FlushAll();
         if (Pending != 0) Console.Error.WriteLine($"[data] shutdown with {Pending} unconfirmed changes");
         _writeGate.Dispose();
@@ -410,7 +427,7 @@ public sealed class DataService : IDisposable
 /// <summary>
 /// 单调版本时钟：给"进度/位置"这类可被旧快照覆盖的数据打版本。
 /// <para>
-/// 取 <c>max(上次+1, 当前毫秒)</c>，跨进程重启也保持单调（除非系统时钟回拨）。
+/// 取 <c>max(上次+1, 当前毫秒)</c>，只保证进程内递增。跨会话位置另用持久化的代次和序号。
 /// 写库侧用 <c>WHERE progressVersion &lt; @v</c> 丢弃过期写入，因此重试/回刷不会把旧值写回去。
 /// </para>
 /// </summary>

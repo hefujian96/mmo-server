@@ -51,6 +51,9 @@ return epoch";
             new RedisValue[] { LeaseSeconds, Replaced.ToString(), pid, DateTime.UtcNow.Ticks }).ConfigureAwait(false);
     }
 
+    public async Task<long> CurrentEpochAsync(long pid)
+        => (long?)await _db.HashGetAsync(Owner(pid), "epoch").ConfigureAwait(false) ?? 0;
+
     public async Task<bool> IsCurrentAsync(long pid, long epoch)
         => epoch > 0 && await _db.HashGetAsync(Owner(pid), "epoch").ConfigureAwait(false) == epoch;
 
@@ -67,12 +70,23 @@ if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
     {
         if (epoch <= 0) throw new InvalidOperationException("Missing session epoch");
         var result = await _db.ScriptEvaluateAsync(Guard + @"
+if redis.call('HGET',KEYS[1],'closed') == ARGV[1] then return 0 end
 if ARGV[2] ~= '' then redis.call('HSETNX', KEYS[1], 'route', ARGV[2]) end
 return redis.call('HGET', KEYS[1], 'route') or ''", new[] { Owner(pid) },
             new RedisValue[] { epoch, candidate == null ? "" : JsonSerializer.Serialize(candidate) }).ConfigureAwait(false);
         string json = (string)result;
         if (json == "0") throw new InvalidOperationException("Session replaced");
         return string.IsNullOrEmpty(json) ? null : JsonSerializer.Deserialize<SceneAddress>(json);
+    }
+
+    // 最终位置使用会话末序号，提交后必须重新选角才可再次进图。
+    // 申请线路失败时仍使用 ReleaseRouteAsync，允许在当前会话重新选线。
+    public async Task CloseRouteAsync(long pid, long epoch)
+    {
+        if (epoch <= 0) throw new ArgumentOutOfRangeException(nameof(epoch));
+        await _db.ScriptEvaluateAsync(Guard + @"
+redis.call('HSET',KEYS[1],'closed',ARGV[1])
+return redis.call('HDEL',KEYS[1],'route')", new[] { Owner(pid) }, new RedisValue[] { epoch });
     }
 
     public async Task<bool> ReleaseRouteAsync(long pid, long epoch)
