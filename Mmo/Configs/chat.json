@@ -1,0 +1,49 @@
+{
+  "// 聊天系统配置（Chat 进程启动时读取；改完需要重启 Chat 生效）": "",
+  "// 历史条数": "",
+  "MaxHistoryPerChannel": 200,
+
+  "// 单条消息最大字符数，超出截断": "",
+  "MaxContentLength": 200,
+
+  "// 在线路由 TTL：网关正常下线会显式 ChatLeave，这里只是网关进程崩了的兜底": "",
+  "RouteTtlMs": 600000,
+
+  "// 路由里的名字/等级多久算过期（过期后异步向 Base 刷新，本次消息仍用旧值）": "",
+  "ProfileRefreshMs": 30000,
+
+  "// 每玩家记住多少个 ClientMsgId 用于重发去重": "",
+  "ClientMsgWindow": 32,
+
+  "// 各频道历史 scope 上限（超出按最久未用淘汰）": "",
+  "MaxSceneScopes": 512,
+  "MaxGuildScopes": 2048,
+  "MaxPrivateScopes": 4096,
+
+  "// 投递出口队列深度：满了丢弃并计数（宁可丢消息也不堵 actor）": "",
+  "EgressQueue": 8192,
+
+  "// ---- P1 治理 ----": "",
+
+  "// 每玩家限流：每秒补充数 + 突发容量（生产建议 1 条 / 2~3 秒、突发 2~3）": "",
+  "PlayerMsgsPerSec": 4,
+  "PlayerMsgBurst": 6,
+
+  "// 世界频道全服每秒上限（生产按 R<=5 收敛；开发环境放宽便于测试）": "",
+  "WorldMsgsPerSec": 20,
+
+  "// 单次禁言最大时长（秒），防止误操作永久禁言": "",
+  "MaxMuteSeconds": 604800,
+
+  "// 每人最多拉黑多少人": "",
+  "MaxBlockPerPlayer": 200,
+
+  "// 单条消息最多保留多少个 @ 目标": "",
+  "MaxMention": 10,
+
+  "// 系统公告的发送者名字（频道 4）": "",
+  "SystemSenderName": "系统",
+
+  "// 敏感词表：命中后替换成 *（不拒发）；匹配忽略空格/符号/英文大小写": "",
+  "BannedWords": ["敏感词", "外挂"]
+}

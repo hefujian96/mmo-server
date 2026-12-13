@@ -1,0 +1,29 @@
+﻿# 构建产物
+bin/
+obj/
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+.vs/
+# 交付/压缩包
+*.zip
+GameOnline/
+# 本地开发基础设施
+.dev/
+# 日志
+Logs/
+*.log
+# Unity
+Library/
+Temp/
+Mmo/.tmp/
+
+# 会话记忆与临时产物
+.memsearch/
+.tmp/
+
+
+# VS 修复时的用户状态备份
+.vs.bak*/
+Mmo/.vs.bak*/

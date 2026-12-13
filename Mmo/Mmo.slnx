@@ -1,0 +1,32 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Mmo.Bot/Mmo.Bot.csproj" />
+    <Project Path="src/Mmo.Core/Mmo.Core.csproj" />
+    <Project Path="src/Mmo.Game/Mmo.Game.csproj" />
+    <Project Path="src/Mmo.Server.Base/Mmo.Server.Base.csproj" />
+    <Project Path="src/Mmo.Server.CenterHost/Mmo.Server.CenterHost.csproj" />
+    <Project Path="src/Mmo.Server.ChatHost/Mmo.Server.ChatHost.csproj" />
+    <Project Path="src/Mmo.Server.Core/Mmo.Server.Core.csproj" />
+    <Project Path="src/Mmo.Server.Data/Mmo.Server.Data.csproj" />
+    <Project Path="src/Mmo.Server.DataHost/Mmo.Server.DataHost.csproj" />
+    <Project Path="src/Mmo.Server.Gateway/Mmo.Server.Gateway.csproj" />
+    <Project Path="src/Mmo.Server.Global/Mmo.Server.Global.csproj" />
+    <Project Path="src/Mmo.Server.Launcher/Mmo.Server.Launcher.csproj" />
+    <Project Path="src/Mmo.Server.LineHost/Mmo.Server.LineHost.csproj" />
+    <Project Path="src/Mmo.Server.LoginHost/Mmo.Server.LoginHost.csproj" />
+    <Project Path="src/Mmo.Server.Scene/Mmo.Server.Scene.csproj" />
+    <Project Path="src/Mmo.Server.SceneHost/Mmo.Server.SceneHost.csproj" />
+    <Project Path="src/Mmo.Server.TradeHost/Mmo.Server.TradeHost.csproj" />
+    <Project Path="src/Mmo.Shared/Mmo.Shared.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Mmo.SelfTest/Mmo.SelfTest.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/GlobalTest/GlobalTest.csproj" />
+    <Project Path="tools/Rollback/Rollback.csproj" />
+  </Folder>
+  <Folder Name="/tools/Stress/">
+    <Project Path="tools/Stress/Mmo.Stress.csproj" />
+  </Folder>
+</Solution>

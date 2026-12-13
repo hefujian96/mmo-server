@@ -1,0 +1,181 @@
+{
+  "version": 1,
+
+  "skills": [
+    {
+      "id": 1,
+      "name": "普通攻击",
+      "castTime": 0,
+      "cooldown": 0,
+      "range": 3,
+      "target": 0,
+      "effectIds": [1],
+      "costMp": 0,
+      "isMelee": true
+    },
+    {
+      "id": 1001,
+      "name": "火球术",
+      "castTime": 1.5,
+      "cooldown": 3,
+      "range": 25,
+      "target": 0,
+      "effectIds": [2],
+      "costMp": 10
+    },
+    {
+      "id": 1002,
+      "name": "治疗术",
+      "castTime": 1.0,
+      "cooldown": 6,
+      "range": 20,
+      "target": 3,
+      "effectIds": [3],
+      "costMp": 15
+    },
+    {
+      "id": 1003,
+      "name": "顺劈斩",
+      "castTime": 0,
+      "cooldown": 5,
+      "range": 5,
+      "target": 0,
+      "effectIds": [4],
+      "costMp": 8
+    },
+    {
+      "id": 1004,
+      "name": "冰霜新星",
+      "castTime": 0,
+      "cooldown": 8,
+      "range": 0,
+      "target": 2,
+      "effectIds": [5, 7],
+      "costMp": 12
+    },
+    {
+      "id": 1005,
+      "name": "毒刃",
+      "castTime": 0,
+      "cooldown": 6,
+      "range": 4,
+      "target": 0,
+      "effectIds": [8],
+      "costMp": 6
+    }
+  ],
+
+  "effects": [
+    { "id": 1, "type": 1, "value": 1.0, "scaleByAttack": true },
+    { "id": 2, "type": 1, "value": 1.8, "scaleByAttack": true },
+    { "id": 3, "type": 2, "value": 2.0, "scaleByAttack": true },
+    { "id": 4, "type": 1, "value": 1.2, "scaleByAttack": true, "radius": 8, "maxTargets": 5 },
+    { "id": 5, "type": 1, "value": 0.8, "scaleByAttack": true, "radius": 8, "maxTargets": 8 },
+    { "id": 6, "type": 1, "value": 0.2, "scaleByAttack": true },
+    { "id": 7, "type": 3, "auraId": 2001, "radius": 8, "maxTargets": 8 },
+    { "id": 8, "type": 3, "auraId": 2002 }
+  ],
+
+  "auras": [
+    {
+      "id": 2001,
+      "name": "冰冻",
+      "duration": 6,
+      "maxStacks": 1,
+      "stackMode": 0,
+      "isDebuff": true,
+      "speedMod": -0.5
+    },
+    {
+      "id": 2002,
+      "name": "中毒",
+      "duration": 10,
+      "maxStacks": 3,
+      "stackMode": 1,
+      "isDebuff": true,
+      "tickEffectId": 6,
+      "tickInterval": 2
+    }
+  ],
+
+  "monsters": [
+    {
+      "id": 3001,
+      "name": "野狼",
+      "level": 1,
+      "maxHp": 1200,
+      "attack": 12,
+      "defense": 5,
+      "critChance": 0.05,
+      "speed": 4.5,
+      "attackRange": 2.5,
+      "aggroRange": 12,
+      "attackInterval": 2.0,
+      "leashRange": 30,
+      "exp": 15,
+      "dropTableId": 4001,
+      "meleeSkillId": 1
+    },
+    {
+      "id": 3002,
+      "name": "山贼",
+      "level": 3,
+      "maxHp": 3600,
+      "attack": 20,
+      "defense": 10,
+      "critChance": 0.08,
+      "speed": 4.0,
+      "attackRange": 2.8,
+      "aggroRange": 14,
+      "attackInterval": 2.2,
+      "leashRange": 35,
+      "exp": 40,
+      "dropTableId": 4002,
+      "meleeSkillId": 1
+    }
+  ],
+
+  "drops": [
+    {
+      "id": 4001,
+      "guaranteed": true,
+      "entries": [
+        { "tid": 5001, "minNum": 1, "maxNum": 2, "chance": 1.0 },
+        { "tid": 5002, "minNum": 1, "maxNum": 1, "chance": 0.5 }
+      ]
+    },
+    {
+      "id": 4002,
+      "guaranteed": true,
+      "entries": [
+        { "tid": 5003, "minNum": 1, "maxNum": 3, "chance": 1.0 },
+        { "tid": 5004, "minNum": 1, "maxNum": 1, "chance": 0.2 }
+      ]
+    }
+  ],
+
+  "spawns": [
+    { "mapId": 1, "templateId": 3001, "x": 64,  "z": 0,   "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 45,  "z": 45,  "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 0,   "z": 64,  "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -45, "z": 45,  "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -64, "z": 0,   "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -45, "z": -45, "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 0,   "z": -64, "radius": 14, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 45,  "z": -45, "radius": 14, "maxCount": 12, "respawnSec": 8 },
+
+    { "mapId": 1, "templateId": 3001, "x": 128, "z": 0,   "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 90,  "z": 90,  "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 0,   "z": 128, "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -90, "z": 90,  "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -128, "z": 0,  "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": -90, "z": -90, "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 0,   "z": -128, "radius": 16, "maxCount": 12, "respawnSec": 8 },
+    { "mapId": 1, "templateId": 3001, "x": 90,  "z": -90, "radius": 16, "maxCount": 12, "respawnSec": 8 },
+
+    { "mapId": 1, "templateId": 3002, "x": 96,  "z": 96,  "radius": 12, "maxCount": 12, "respawnSec": 14 },
+    { "mapId": 1, "templateId": 3002, "x": -96, "z": 96,  "radius": 12, "maxCount": 12, "respawnSec": 14 },
+    { "mapId": 1, "templateId": 3002, "x": -96, "z": -96, "radius": 12, "maxCount": 12, "respawnSec": 14 },
+    { "mapId": 1, "templateId": 3002, "x": 96,  "z": -96, "radius": 12, "maxCount": 12, "respawnSec": 14 }
+  ]
+}

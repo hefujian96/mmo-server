@@ -1,0 +1,465 @@
+﻿# Invoke in a dedicated Windows PowerShell process on an isolated test worker.
+# pwsh -NoProfile -File scripts/test-isolated.ps1 -Smoke
+[CmdletBinding()]
+param(
+    [string]$RedisBin = '',
+    [switch]$SkipBuild,
+    [switch]$Probe,
+    [switch]$RestartTrade,
+    [switch]$Recovery,
+    [switch]$Dual,
+    [ValidateRange(0,86400)][int]$SoakSeconds = 0,
+    [ValidateRange(1,10000)][int]$SoakBots = 16,
+    [ValidateRange(1,1000)][int]$SoakRamp = 8,
+    [switch]$DatabaseProfile,
+    [switch]$Smoke
+)
+
+$ErrorActionPreference = 'Stop'
+
+# Windows PowerShell 5.1 的 Start-Process -PassThru 在只调用 WaitForExit(ms) 时 ExitCode 可能为空。
+function Test-RegressionResult($Process, [string]$OutputLog, [string]$SuccessMarker) {
+    if (!$Process -or !$Process.HasExited) { return $false }
+    $Process.WaitForExit()
+    if ($null -ne $Process.ExitCode -and $Process.ExitCode -ne 0) { return $false }
+    # Windows PowerShell may lose ExitCode. A positive completion marker is mandatory on both runtimes.
+    return [bool](Select-String -LiteralPath $OutputLog -Encoding UTF8 -Pattern $SuccessMarker -Quiet)
+}
+if ($SoakSeconds -gt 0 -and $SoakSeconds -lt 12 + [Math]::Ceiling($SoakBots / $SoakRamp)) {
+    throw 'SoakSeconds must include the ramp and at least 12 seconds for login and sampling.'
+}
+if ($RestartTrade) { $Probe = $true }
+$env:MMO_GT_TRADE_RESTART = $null
+Set-Location (Join-Path $PSScriptRoot '..')
+if (-not $RedisBin) { $RedisBin = Join-Path $PSScriptRoot '..\.tmp\redis' }
+$root = $PWD.Path
+$runId = [guid]::NewGuid().ToString('N')
+$logs = Join-Path $root ".tmp\logs\audit-$runId"
+New-Item -ItemType Directory -Path $logs | Out-Null
+# 整轮使用同一份迁移和核对脚本，避免长测过程中工作区的 SQL 更新改变验收条件。
+$sqlSnapshot = Join-Path $logs 'sql'
+New-Item -ItemType Directory -Path $sqlSnapshot | Out-Null
+Copy-Item -Path 'sql/*.sql' -Destination $sqlSnapshot
+$env:MMO_GT_SQL = $sqlSnapshot
+Write-Output "Logs stored in $logs"
+$env:DOTNET_ROLL_FORWARD = 'LatestMajor'
+$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+$env:MMO_SELFTEST_MYSQL = $null
+$env:MMO_SELFTEST_REDIS = $null
+$env:MMO_PERF = '1'
+$env:MMO_MYSQL = $null
+$env:MMO_REDIS = $null
+$ports = @(7001,7002,8080,49876,49878) + (7201..7214)
+if ($Dual) { $ports += 7011,7012,7301 }
+if (Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -in $ports }) {
+    throw 'Required port in use. Existing services were left running.'
+}
+$bin = (Resolve-Path -LiteralPath $RedisBin).Path
+foreach ($tool in @('mysql','mysqladmin','mysqld','dotnet',"$bin\redis-cli.exe","$bin\redis-server.exe")) {
+    $null = Get-Command $tool -CommandType Application
+}
+if (!$SkipBuild) {
+    dotnet build Mmo.sln -c Release -m:4 -nodeReuse:false /p:UseSharedCompilation=false -v:q 2>&1 |
+        Tee-Object -FilePath "$logs\build.log"
+    if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+}
+
+function Invoke-Regression([string]$Name) {
+    $proc = Start-Process -FilePath 'dotnet' -ArgumentList 'tests/Mmo.SelfTest/bin/Release/net8.0/Mmo.SelfTest.dll' -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput "$logs\$Name.log" -RedirectStandardError "$logs\$Name.err"
+    $ok = Test-RegressionResult $proc "$logs\$Name.log" '^SELFTEST pass=[1-9][0-9]* fail=0$'
+    Get-Content -LiteralPath "$logs\$Name.log" -Tail 2 -Encoding UTF8
+    if (!$ok) { throw "SelfTest failed in $Name" }
+}
+
+function Invoke-LedgerAudit([string]$Database) {
+    $audit = Get-Content -LiteralPath "$sqlSnapshot/audit-assets.sql" -Encoding UTF8 -Raw
+    $rows = @($audit | & mysql @dbc $Database)
+    if ($LASTEXITCODE -ne 0) { throw 'Audit query failed' }
+    $rows | Set-Content -LiteralPath "$logs\audit-$Database.log"
+    if ($rows.Count -ne 0) { throw "Found $($rows.Count) ledger anomalies in $Database" }
+    Write-Output "$Database audit passed"
+}
+
+Invoke-Regression 'ordinary'
+$tempRoot = ([IO.Path]::GetTempPath()).TrimEnd('\')
+$dir = Join-Path $tempRoot "mmo-review-$runId"
+$dbc = @('--no-defaults','--protocol=TCP','--host=127.0.0.1','--port=49876','-uroot','-N','-B','--raw')
+$handles = @()
+$verified = $false
+$proc = $redisProcess = $null
+New-Item -ItemType Directory -Path $dir | Out-Null
+try {
+    & mysqld --no-defaults --initialize-insecure "--datadir=$dir"
+    if ($LASTEXITCODE -ne 0) { throw 'MySQL initialization failed' }
+    $proc = Start-Process -FilePath (Get-Command mysqld).Source -WindowStyle Hidden -PassThru -ArgumentList @(
+        '--no-defaults', ('--datadir="{0}"' -f $dir), '--port=49876', '--bind-address=127.0.0.1',
+        '--mysqlx=OFF', '--skip-log-bin', '--innodb-buffer-pool-size=32M')
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 400
+        if ($proc.HasExited) { throw 'MySQL failed to start' }
+        if (Get-NetTCPConnection -State Listen -LocalPort 49876 -ErrorAction SilentlyContinue) { break }
+    }
+    $path = & mysql @dbc -e 'SELECT @@datadir'
+    if ($LASTEXITCODE -ne 0 -or $proc.HasExited -or $path.TrimEnd('\') -ne $dir) { throw 'Unexpected MySQL data directory' }
+    $verified = $true
+    $env:MMO_GT_TMPDIR = $dir
+    foreach ($database in @('mmo_regression','mmo_stack')) {
+        foreach ($file in @('schema') + @(3..24 | ForEach-Object { "schema-m$_" })) {
+            $sql = Get-Content -LiteralPath "$sqlSnapshot/$file.sql" -Encoding UTF8 -Raw
+            $sql.Replace('`mmo`', ('`{0}`' -f $database)) | & mysql @dbc
+            if ($LASTEXITCODE -ne 0) { throw "Migration failed in $file" }
+        }
+    }
+    $redisProcess = Start-Process -FilePath "$bin\redis-server.exe" -WorkingDirectory $logs -WindowStyle Hidden -PassThru -ArgumentList @(
+        '--bind','127.0.0.1','--port','49878','--save','""','--appendonly','no')
+    Start-Sleep -Seconds 1
+    $info = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 49878 info server
+    if ($redisProcess.HasExited -or ($info -notcontains "process_id:$($redisProcess.Id)")) { throw 'Unexpected Redis process' }
+    $env:MMO_SELFTEST_MYSQL = 'Server=127.0.0.1;Port=49876;User ID=root;Database=mmo_regression;SslMode=None'
+    $env:MMO_SELFTEST_REDIS = '127.0.0.1:49878'
+    Invoke-Regression 'integrations'
+    Invoke-LedgerAudit 'mmo_regression'
+
+    # Prove the auditor also detects missing receipts, amounts and duplicate ledger entries.
+    $audit = Get-Content -LiteralPath "$sqlSnapshot/audit-assets.sql" -Encoding UTF8 -Raw
+    $fixture = @'
+START TRANSACTION;
+INSERT INTO shop_order(pid,tid,num,cost,commandId,delivered) VALUES (1,5004,1,10,'audit-missing',1);
+UPDATE shop_order SET cost=cost+1 WHERE commandId IS NOT NULL AND pid<>1;
+UPDATE bid_order SET price=price+1 WHERE status=1;
+UPDATE trade_order SET amount=amount+1 WHERE status=1;
+UPDATE mail_claim_batch SET expected=expected+1 WHERE orderId='partial';
+UPDATE auction SET buyerMailId=sellerMailId WHERE deliveryTracked=1 AND status=1;
+UPDATE auction SET sellerMailId=NULL WHERE deliveryTracked=1 AND status IN (2,3);
+UPDATE mail m JOIN auction a ON m.id=a.sellerMailId SET m.attachment=NULL WHERE a.status=1;
+UPDATE bid_order SET previousBid=previousBid+1 WHERE previousBidder>0 AND status=1;
+INSERT INTO item_log(playerId,op,deltaCoin,createdAt,commandId,entryNo)
+SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT 1;
+'@
+    $anomalies = @(($fixture + "`n" + $audit + "`nROLLBACK;") | & mysql @dbc mmo_regression)
+    if ($LASTEXITCODE -ne 0 -or !($anomalies -match '^shop_order_receipt') -or
+        !($anomalies -match '^auction_proceeds') -or !($anomalies -match '^auction_goods') -or
+        !($anomalies -match '^auction_return') -or !($anomalies -match '^auction_duplicate_mail') -or
+        !($anomalies -match '^auction_winner') -or !($anomalies -match '^auction_order_mail') -or
+        !($anomalies -match '^claim_batch') -or !($anomalies -match '^claim_ledger') -or
+        !($anomalies -match '^trade_escrow') -or !($anomalies -match '^trade_debit') -or
+        !($anomalies -match '^trade_delivery') -or !($anomalies -match '^bid_amount') -or !($anomalies -match '^bid_refund') -or
+        !(($anomalies -match '^shop_ledger') -notmatch 'audit-missing')) { throw 'Audit failed to detect test corruption' }
+    Invoke-LedgerAudit 'mmo_regression'
+
+    if ($DatabaseProfile) {
+        foreach ($mode in @('batch','asset','batch-blocked','asset-blocked')) {
+            $reportFile = Join-Path $logs "mysql-$mode.log"
+            $worker = Start-Process -FilePath 'dotnet' -ArgumentList 'tests/Mmo.SelfTest/bin/Release/net8.0/Mmo.SelfTest.dll','--mysql-profile',$mode -WindowStyle Hidden -PassThru -RedirectStandardOutput $reportFile -RedirectStandardError "$logs\mysql-$mode.err"
+            if (!$worker.WaitForExit(60000)) {
+                $handles += $worker
+                throw "MySQL profile timed out in $mode"
+            }
+            Get-Content -LiteralPath $reportFile -Encoding UTF8 | Select-String '^MYSQL'
+            if (!(Test-RegressionResult $worker $reportFile "^MYSQL mode=$mode success=128 ")) {
+                Get-Content -LiteralPath "$logs\mysql-$mode.err" -Tail 5
+                throw "MySQL profile failed in $mode"
+            }
+        }
+        Invoke-LedgerAudit 'mmo_regression'
+    }
+    $env:MMO_MYSQL="$($env:MMO_SELFTEST_MYSQL.Replace('mmo_regression','mmo_stack'));MaximumPoolSize=8;Pooling=true;AllowPublicKeyRetrieval=True"
+    $env:MMO_REDIS="$env:MMO_SELFTEST_REDIS,abortConnect=false,connectTimeout=3000,syncTimeout=3000"
+    $env:MMO_DEBUG="1"
+    $env:MMO_SCENE_LINES="1:0,2:0"
+    $env:MMO_SCENE_DEDICATED_LINES = '1:0'
+    $env:MMO_LOOPER = '2'
+    $env:MMO_ADVERTISE_HOST="127.0.0.1"
+    $env:MMO_GT_SPLIT = if ($Dual) { '1' } else { $null }
+    $env:MMO_BASE_MULTI = if ($Dual) { '1' } else { $null }
+    $env:MMO_BASE_NODE_ID = '1'
+    $env:MMO_GATEWAY_PORT="7001"
+    $env:MMO_GATEWAY_RPC_PORT="7002"
+    $env:MMO_HTTP_PORT="8080"
+    $env:MMO_SCENE_PORT="7202"
+    $env:MMO_SCENE_SHUTDOWN_AFTER_MS = if ($Probe) { '20000' } else { $null }
+    $servers = @{}
+    $globalDir = Join-Path $root 'tools\GlobalTest\bin\Release\net8.0'
+    foreach($name in @("DataHost","Base","LineHost","SceneHost","CenterHost","TradeHost","ChatHost","ActivityHost","ShopHost","LifeHost","BattleHost","DungeonHost","HomeHost","Launcher","LoginHost")){
+        $base=Join-Path $root "src\Mmo.Server.$name\bin\Release\net8.0"
+        $exe=if($name -eq 'Base'){"Mmo.Server.BaseHost.exe"}else{"Mmo.Server.$name.exe"}
+        $p=Start-Process -FilePath (Join-Path $base $exe) -WorkingDirectory $base -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\$name.log" -RedirectStandardError "$logs\$name.err"
+        $handles+=$p
+        $servers[$name] = $p
+        if ($name -eq 'TradeHost') { $tradeProcess = $p; $tradeDir = $base }
+        if ($name -eq 'SceneHost') { $sceneProcess = $p; $sceneDir = $base }
+        Start-Sleep -Milliseconds 350
+    }
+    if ($Dual) {
+        $gatewayB = Join-Path $root 'src\Mmo.Server.Launcher\bin\Release\net8.0'
+        $env:MMO_GATEWAY_PORT = '7011'
+        $env:MMO_GATEWAY_RPC_PORT = '7012'
+        $handles += Start-Process -FilePath "$gatewayB\Mmo.Server.Launcher.exe" -WorkingDirectory $gatewayB -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logs\GatewayB.log" -RedirectStandardError "$logs\GatewayB.err"
+        $env:MMO_GATEWAY_PORT = '7001'
+        $env:MMO_GATEWAY_RPC_PORT = '7002'
+    }
+    Start-Sleep -Seconds 5
+    foreach($handle in $handles){if($handle.HasExited){throw "server failed $($handle.Id)"}}
+    if ($Probe) {
+        $globalDir = Join-Path $root 'tools\GlobalTest\bin\Release\net8.0'
+        $test = Start-Process -FilePath "$globalDir\GlobalTest.exe" -ArgumentList '--isolation-probe' -WorkingDirectory $globalDir -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\probe.log" -RedirectStandardError "$logs\probe.err"
+        $handles += $test
+        if (!$test.WaitForExit(45000)) { throw 'Isolation probe timeout' }
+        Get-Content -LiteralPath "$logs\probe.log" -Tail 5
+        if (!(Test-RegressionResult $test "$logs\probe.log" '^PROBE saved=true ') -or
+            !(Select-String -LiteralPath "$logs\probe.log" -Pattern 'shopStillBlocked=true')) {
+            Get-Content -LiteralPath "$logs\probe.err" -Tail 8
+            throw 'Isolation probe failed'
+        }
+        if (!$sceneProcess.WaitForExit(15000) -or
+            !(Test-RegressionResult $sceneProcess "$logs\SceneHost.log" 'BaseEgress .*failed=0 queue=0 outstanding=0')) {
+            throw 'Graceful scene shutdown failed'
+        }
+        $env:MMO_SCENE_SHUTDOWN_AFTER_MS = $null
+        $sceneProcess = Start-Process -FilePath "$sceneDir\Mmo.Server.SceneHost.exe" -WorkingDirectory $sceneDir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logs\SceneRestart.log" -RedirectStandardError "$logs\SceneRestart.err"
+        $handles += $sceneProcess
+        $servers['SceneHost'] = $sceneProcess
+        Start-Sleep -Seconds 4
+        if ($sceneProcess.HasExited) { throw 'Scene restart failed' }
+    }
+    $client=Start-Process -FilePath "$root\tools\GlobalTest\bin\Release\net8.0\GlobalTest.exe" -WorkingDirectory "$root\tools\GlobalTest\bin\Release\net8.0" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\GlobalTest.log" -RedirectStandardError "$logs\GlobalTest.err"
+    $handles+=$client
+    if(!$client.WaitForExit(150000)){throw "GlobalTest timeout"}
+    Get-Content -LiteralPath "$logs\GlobalTest.log" -Encoding UTF8 | Select-String 'RESULT|\[FAIL\]|\[SKIP\]|\[x\]'
+    Get-Content -LiteralPath "$logs\GlobalTest.err" -Encoding UTF8 -Tail 6
+    if (!(Test-RegressionResult $client "$logs\GlobalTest.log" '^RESULT pass=[1-9][0-9]* fail=0 skip=0$')) {
+        throw 'GlobalTest failure, skip or missing result'
+    }
+    if ($Probe) {
+        if ($RestartTrade) { $env:MMO_GT_TRADE_RESTART = Join-Path $logs 'trade-restart' }
+        $bidTest = Start-Process -FilePath "$globalDir\GlobalTest.exe" -ArgumentList '--bid-probe' -WorkingDirectory $globalDir -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\bid-probe.log" -RedirectStandardError "$logs\bid-probe.err"
+        $handles += $bidTest
+        if ($RestartTrade) {
+            $marker = $env:MMO_GT_TRADE_RESTART
+            $deadline = [DateTime]::UtcNow.AddSeconds(35)
+            while (!(Test-Path -LiteralPath "$marker.ready")) {
+                if ($bidTest.HasExited -or [DateTime]::UtcNow -gt $deadline) { throw 'Missing pending bid signal' }
+                Start-Sleep -Milliseconds 100
+            }
+            $lot = [long](Get-Content -LiteralPath "$marker.ready" -Raw)
+            $pending = & mysql @dbc mmo_stack -e "SELECT COUNT(*) FROM bid_order WHERE auctionId=$lot AND status=0"
+            if ($LASTEXITCODE -ne 0 -or $pending -ne '1') { throw 'Missing durable bid before restart' }
+            $listing = & mysql @dbc mmo_stack -e "SELECT COUNT(*) FROM trade_order WHERE commandId='trd-restart-listing' AND status=0"
+            if ($LASTEXITCODE -ne 0 -or $listing -ne '1') { throw 'Missing durable listing before restart' }
+            $claims = & mysql @dbc mmo_stack -e "SELECT COUNT(*) FROM trade_order WHERE claimOrderId='restart-claims' AND status=0"
+            if ($LASTEXITCODE -ne 0 -or $claims -ne '2') { throw 'Missing durable claims before restart' }
+            if ($tradeProcess.HasExited) { throw 'Trade exited before fault injection' }
+            $tradeProcess.Kill()
+            if (!$tradeProcess.WaitForExit(3000)) { throw 'Trade shutdown timeout' }
+            $tradeProcess = Start-Process -FilePath "$tradeDir\Mmo.Server.TradeHost.exe" -WorkingDirectory $tradeDir -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\TradeRestart.log" -RedirectStandardError "$logs\TradeRestart.err"
+            $handles += $tradeProcess
+            $deadline = [DateTime]::UtcNow.AddSeconds(8)
+            while (!(Select-String -LiteralPath "$logs\TradeRestart.log" -Pattern 'restoredBids=1 restoredTrades=3$' -Quiet)) {
+                if ($tradeProcess.HasExited -or [DateTime]::UtcNow -gt $deadline) { throw 'Trade did not restore outstanding bid' }
+                Start-Sleep -Milliseconds 100
+            }
+            Set-Content -LiteralPath "$marker.done" -Value 'restored'
+            Write-Output "Restarted Trade while auction $lot was pending"
+        }
+        if (!$bidTest.WaitForExit(50000)) { throw 'Bid probe timeout' }
+        Get-Content -LiteralPath "$logs\bid-probe.log" -Tail 5
+        if (!(Test-RegressionResult $bidTest "$logs\bid-probe.log" '^PROBE bidRecoveredMs=.+ charges=1$')) {
+            Get-Content -LiteralPath "$logs\bid-probe.err" -Tail 8
+            throw 'Bid probe failed'
+        }
+    }
+    if ($Smoke) {
+        $assetTest = Start-Process -FilePath "$globalDir\GlobalTest.exe" -ArgumentList '--asset-probe' -WorkingDirectory $globalDir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logs\asset-probe.log" -RedirectStandardError "$logs\asset-probe.err"
+        $handles += $assetTest
+        if (!$assetTest.WaitForExit(90000)) { throw 'Asset probe timeout' }
+        Get-Content -LiteralPath "$logs\asset-probe.log" -Tail 3
+        if (!(Test-RegressionResult $assetTest "$logs\asset-probe.log" '^ASSET samples=256 ')) {
+            Get-Content -LiteralPath "$logs\asset-probe.err" -Tail 5
+            throw 'Asset probe failed'
+        }
+        foreach ($mode in @('shop','bid')) {
+            $wl = Start-Process -FilePath 'dotnet' -ArgumentList 'tools/WriteLoad/bin/Release/net8.0/Mmo.WriteLoad.dll','8080','8','6',$mode,"wl$mode",'7201','7205' -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput "$logs\$mode.log" -RedirectStandardError "$logs\$mode.err"
+            $ok = Test-RegressionResult $wl "$logs\$mode.log" '^SUMMARY .* other=0 '
+            Get-Content -LiteralPath "$logs\$mode.log" -Encoding UTF8 | Select-String '^(SUMMARY|RESPONSE)'
+            if (!$ok) {
+                throw "WriteLoad failure or transport error in $mode"
+            }
+        }
+    }
+    if ($SoakSeconds -gt 0) {
+        $services = @($handles | Where-Object { !$_.HasExited })
+        $expectedServices = if ($Dual) { 16 } else { 15 }
+        if ($services.Count -ne $expectedServices) { throw "Expected $expectedServices running game processes for soak" }
+        $env:MMO_STRESS_COMBAT = '100'
+        $env:MMO_STRESS_CHAT = '5'
+        $env:MMO_STRESS_MIX = '2'
+        $sceneLog = if ($Probe) { 'SceneRestart.log' } else { 'SceneHost.log' }
+        $botExe = Join-Path $root 'tools\Stress\bin\Release\net8.0\Mmo.Stress.exe'
+        $meta = [ordered]@{
+            seconds = $SoakSeconds
+            bots = $SoakBots
+            rampPerSec = $SoakRamp
+            combatPercent = 100
+            chatSeconds = 5
+            mixSeconds = 2
+            startedUtc = [DateTime]::UtcNow.ToString('o')
+            services = @($services | Select-Object Id,ProcessName)
+            sceneLog = $sceneLog
+            build = 'Release'
+            dual = [bool]$Dual
+        }
+        $meta | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$logs\soak.json" -Encoding UTF8
+        $inputFile = [IO.File]::Open("$logs\$sceneLog", 'Open', 'Read', 'ReadWrite')
+        $null = $inputFile.Seek(0, 'End')
+        $reader = [IO.StreamReader]::new($inputFile)
+        $frames = 0
+        try {
+            $load = Start-Process -FilePath $botExe -WorkingDirectory (Split-Path -Parent $botExe) -WindowStyle Hidden -PassThru -ArgumentList @('8080',"$SoakBots","$SoakSeconds","$SoakRamp",'soak') -RedirectStandardOutput "$logs\soak.log" -RedirectStandardError "$logs\soak.err"
+            $handles += $load
+            $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $finished = $load.WaitForExit(5000)
+                if ($stopwatch.Elapsed.TotalSeconds -gt $SoakSeconds + 60) { throw 'Soak client timed out' }
+                $elapsed = $stopwatch.ElapsedMilliseconds
+                $samples = foreach ($service in $services) {
+                    $service.Refresh()
+                    if ($service.HasExited) { throw "Soak service exited pid=$($service.Id)" }
+                    [pscustomobject]@{
+                        elapsedMs = $elapsed
+                        pid = $service.Id
+                        name = $service.ProcessName
+                        cpuMs = [long]$service.TotalProcessorTime.TotalMilliseconds
+                        workingSetBytes = $service.WorkingSet64
+                        privateBytes = $service.PrivateMemorySize64
+                        threads = $service.Threads.Count
+                    }
+                }
+                $samples | Export-Csv -LiteralPath "$logs\soak-process.csv" -Append -Encoding UTF8
+                while (($line = $reader.ReadLine()) -ne $null) {
+                    if ($line -match '\[frame\].*p95ms=.*p99ms=.*inboxMax=.*gcN=') { $frames++ }
+                    if ($line -match '\[(frame|downlink|pool)\]') {
+                        Add-Content -LiteralPath "$logs\soak-scene.log" -Value $line -Encoding UTF8
+                    }
+                }
+            } while (!$finished)
+        } finally { $reader.Dispose() }
+        $summary = "^SUMMARY conn=$SoakBots connFail=0 loginFail=0 err=0 entered=$SoakBots lost=0 .*recv=[1-9][0-9]* .*mix=[1-9][0-9]*"
+        Get-Content -LiteralPath "$logs\soak.log" -Encoding UTF8 | Select-String '^SUMMARY'
+        if ($frames -lt 1 -or $elapsed -lt ($SoakSeconds * 1000) -or !(Test-RegressionResult $load "$logs\soak.log" $summary)) {
+            Get-Content -LiteralPath "$logs\soak.err" -Tail 5
+            throw 'Soak failed or ended without all clients and frame metrics'
+        }
+        Write-Output "SOAK seconds=$SoakSeconds bots=$SoakBots frameWindows=$frames"
+        Invoke-LedgerAudit 'mmo_stack'
+    }
+    if ($Recovery) {
+        $env:MMO_GT_RECOVERY_DIR = $logs
+        $fault = Start-Process -FilePath "$globalDir\GlobalTest.exe" -ArgumentList '--recovery-probe' -WorkingDirectory $globalDir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logs\recovery.log" -RedirectStandardError "$logs\recovery.err"
+        $handles += $fault
+        foreach ($phase in @('before-commit','after-commit','redis-down','redis-up')) {
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            while (!(Test-Path -LiteralPath "$logs\$phase.ready")) {
+                if ($fault.HasExited -or [DateTime]::UtcNow -gt $deadline) {
+                    Get-Content -LiteralPath "$logs\recovery.err" -Tail 8
+                    throw "Missing recovery signal at $phase"
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($phase -in @('before-commit','after-commit')) {
+                $restart = @('DataHost','Base')
+                if ($phase -eq 'after-commit') { $restart += 'SceneHost' }
+                foreach ($serverName in $restart) {
+                    $child = $servers[$serverName]
+                    if (!$child -or $child.HasExited) { throw "Lost test process $serverName" }
+                    $child.Kill()
+                    if (!$child.WaitForExit(4000)) { throw "Could not stop $serverName" }
+                }
+                foreach ($serverName in $restart) {
+                    $base = Join-Path $root "src\Mmo.Server.$serverName\bin\Release\net8.0"
+                    $exe = if ($serverName -eq 'Base') { 'Mmo.Server.BaseHost.exe' } else { "Mmo.Server.$serverName.exe" }
+                    $child = Start-Process -FilePath (Join-Path $base $exe) -WorkingDirectory $base -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logs\$phase-$serverName.log" -RedirectStandardError "$logs\$phase-$serverName.err"
+                    $handles += $child
+                    $servers[$serverName] = $child
+                    Start-Sleep -Milliseconds 600
+                }
+                Start-Sleep -Seconds 2
+                foreach ($serverName in $restart) {
+                    if ($servers[$serverName].HasExited) { throw "Restart failed for $serverName" }
+                }
+            } elseif ($phase -eq 'redis-down') {
+                if ($redisProcess.HasExited) { throw 'Lost isolated Redis before disconnect test' }
+                $redisProcess.Kill()
+                if (!$redisProcess.WaitForExit(4000)) { throw 'Redis did not stop' }
+                Start-Sleep -Seconds 1
+            } else {
+                $redisProcess = Start-Process -FilePath "$bin\redis-server.exe" -WorkingDirectory $logs -WindowStyle Hidden -PassThru -ArgumentList @(
+                    '--bind','127.0.0.1','--port','49878','--save','""','--appendonly','no')
+                Start-Sleep -Seconds 1
+                $info = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 49878 info server
+                if ($redisProcess.HasExited -or $info -notcontains "process_id:$($redisProcess.Id)") { throw 'Unexpected Redis after restart' }
+                Start-Sleep -Seconds 10
+            }
+            Set-Content -LiteralPath "$logs\$phase.done" -Value 'ready'
+        }
+        if (!$fault.WaitForExit(35000)) { throw 'Recovery probe timeout' }
+        Get-Content -LiteralPath "$logs\recovery.log" -Encoding UTF8 | Select-String '^(FAULT|HEALTH|RECOVERY)'
+        if (!(Test-RegressionResult $fault "$logs\recovery.log" '^RECOVERY .*charges=1 pickups=1 pending=0')) {
+            Get-Content -LiteralPath "$logs\recovery.err" -Tail 8
+            throw 'Recovery probe failed'
+        }
+    }
+    if ($Dual) {
+        $baseB = Join-Path $root 'src\Mmo.Server.Base\bin\Release\net8.0'
+        $env:MMO_BASE_NODE_ID = '3'
+        $nodeB = Start-Process -FilePath "$baseB\Mmo.Server.BaseHost.exe" -ArgumentList '7301' -WorkingDirectory $baseB -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logs\BaseB.log" -RedirectStandardError "$logs\BaseB.err"
+        $handles += $nodeB
+        Start-Sleep -Seconds 3
+        if ($nodeB.HasExited) { throw 'Second Base failed to start' }
+        $multi = Start-Process -FilePath "$globalDir\GlobalTest.exe" -ArgumentList '--dual-probe' -WorkingDirectory $globalDir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$logs\dual.log" -RedirectStandardError "$logs\dual.err"
+        $handles += $multi
+        if (!$multi.WaitForExit(45000)) { throw 'Dual probe timeout' }
+        Get-Content -LiteralPath "$logs\dual.log" -Tail 5
+        if (!(Test-RegressionResult $multi "$logs\dual.log" '^DUAL .*charges=1 grants=2')) {
+            Get-Content -LiteralPath "$logs\dual.err" -Tail 8
+            throw 'Dual probe failed'
+        }
+    }
+    Invoke-LedgerAudit 'mmo_stack'
+    $coverage = Get-Content -LiteralPath "$sqlSnapshot/audit-coverage.sql" -Raw -Encoding UTF8
+    $coverageRows = @($coverage | & mysql @dbc mmo_stack)
+    if ($LASTEXITCODE -ne 0 -or $coverageRows.Count -lt 4) { throw 'Missing audit coverage' }
+    $coverageRows | Set-Content -LiteralPath "$logs\audit-coverage.tsv" -Encoding UTF8
+    $manual = Get-Content -LiteralPath "$sqlSnapshot/review-pending.sql" -Raw -Encoding UTF8
+    $pendingOrders = @($manual | & mysql @dbc mmo_stack)
+    if ($LASTEXITCODE -ne 0) { throw 'Pending order review failed' }
+    $pendingOrders | Set-Content -LiteralPath "$logs\pending.log"
+    Write-Output "Pending orders (first 100): $($pendingOrders.Count)"
+    $volume = Get-Content -LiteralPath "$sqlSnapshot/receipt-volume.sql" -Raw -Encoding UTF8
+    $report = @($volume | & mysql @dbc mmo_stack)
+    if ($LASTEXITCODE -ne 0 -or $report.Count -eq 0) { throw 'Receipt report failed' }
+    $report | Set-Content -LiteralPath "$logs\receipt-volume.tsv" -Encoding UTF8
+    Write-Output 'All isolated checks passed'
+} finally {
+    foreach ($handle in $handles) {
+        if (!$handle.HasExited) { $handle.Kill(); $null = $handle.WaitForExit(5000) }
+    }
+    if ($redisProcess -and !$redisProcess.HasExited) {
+        $redisProcess.Kill()
+        $null = $redisProcess.WaitForExit(5000)
+    }
+    if ($verified -and !$proc.HasExited) {
+        & mysqladmin @($dbc[0..4]) shutdown
+        $null = $proc.WaitForExit(12000)
+    }
+    if ($proc -and !$proc.HasExited) {
+        $proc.Kill()
+        $null = $proc.WaitForExit(5000)
+    }
+    if ($verified -and $proc.HasExited -and (Resolve-Path -LiteralPath $dir).Path -eq $dir -and
+        (Split-Path -Parent $dir) -eq $tempRoot -and (Split-Path -Leaf $dir) -eq "mmo-review-$runId" -and
+        !((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        !(Get-ChildItem -LiteralPath $dir -Recurse -Force -Attributes ReparsePoint)) {
+        Remove-Item -LiteralPath $dir -Recurse -Force
+        Write-Output 'Removed isolated MySQL data directory'
+    }
+}

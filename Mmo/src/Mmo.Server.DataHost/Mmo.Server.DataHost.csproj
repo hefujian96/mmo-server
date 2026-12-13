@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Mmo.Server.DataHost</AssemblyName>
+    <RootNamespace>Mmo.Server.DataHost</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Mmo.Shared\Mmo.Shared.csproj" />
+    <ProjectReference Include="..\Mmo.Core\Mmo.Core.csproj" />
+    <ProjectReference Include="..\Mmo.Server.Data\Mmo.Server.Data.csproj" />
+  </ItemGroup>
+</Project>

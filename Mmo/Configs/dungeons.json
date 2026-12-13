@@ -1,0 +1,27 @@
+{
+  "// 副本：MapId 必须在 Scene 的 MMO_SCENE_LINES 里注册（dev-stack 默认 1:0,2:0）": "",
+  "// DailyLimit = 每日可进次数；RewardCoin/RewardExp = 通关奖励（走 Base 发放）": "",
+
+  "Dungeons": [
+    {
+      "Id": 1,
+      "Name": "试炼洞窟",
+      "Desc": "1 人副本，每日 2 次",
+      "MapId": 2,
+      "DailyLimit": 2,
+      "MinLevel": 1,
+      "RewardCoin": 500,
+      "RewardExp": 1000
+    },
+    {
+      "Id": 2,
+      "Name": "幽暗地宫",
+      "Desc": "高难副本，每日 1 次",
+      "MapId": 2,
+      "DailyLimit": 1,
+      "MinLevel": 5,
+      "RewardCoin": 1500,
+      "RewardExp": 3000
+    }
+  ]
+}
