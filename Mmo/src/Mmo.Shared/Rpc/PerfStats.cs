@@ -71,6 +71,16 @@ public static class PerfStats
             Interlocked.Increment(ref bins[bin]);
         }
 
+        // A detached copy lets a measurement window exclude warmup without resetting live counters.
+        public long[] Histogram(Stage stage)
+        {
+            var copy = new long[33];
+            var bins = Volatile.Read(ref _bins[(int)stage]);
+            if (bins != null)
+                for (int i = 0; i < copy.Length; ++i) copy[i] = Interlocked.Read(ref bins[i]);
+            return copy;
+        }
+
         public string Snapshot()
         {
             long count = Interlocked.Read(ref _total);

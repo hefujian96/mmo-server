@@ -12,6 +12,10 @@ param(
     [ValidateRange(1,10000)][int]$SoakBots = 16,
     [ValidateRange(1,1000)][int]$SoakRamp = 8,
     [switch]$DatabaseProfile,
+    [switch]$DataCapacity,
+    [switch]$CapacityOnly,
+    [ValidateRange(64,65536)][ValidateScript({$_ % 64 -eq 0})][int]$CapacitySamples = 512,
+    [ValidateRange(1,32)][int]$CapacityBatchSize = 8,
     [switch]$Smoke
 )
 
@@ -27,6 +31,9 @@ function Test-RegressionResult($Process, [string]$OutputLog, [string]$SuccessMar
 }
 if ($SoakSeconds -gt 0 -and $SoakSeconds -lt 12 + [Math]::Ceiling($SoakBots / $SoakRamp)) {
     throw 'SoakSeconds must include the ramp and at least 12 seconds for login and sampling.'
+}
+if ($CapacityOnly -and ($Probe -or $RestartTrade -or $Recovery -or $Dual -or $Smoke -or $SoakSeconds)) {
+    throw 'CapacityOnly cannot be combined with full-stack tests.'
 }
 if ($RestartTrade) { $Probe = $true }
 $env:MMO_GT_TRADE_RESTART = $null
@@ -49,7 +56,8 @@ $env:MMO_SELFTEST_REDIS = $null
 $env:MMO_PERF = '1'
 $env:MMO_MYSQL = $null
 $env:MMO_REDIS = $null
-$ports = @(7001,7002,8080,14876,14878) + (7201..7214)
+$ports = @(14876,14878)
+if (!$CapacityOnly) { $ports += @(7001,7002,8080) + (7201..7214) }
 if ($Dual) { $ports += 7011,7012,7301 }
 # A TCP port can be reserved by Windows or used by an outbound connection
 # without a listener. Check bindability before the build or any fault injection.
@@ -90,6 +98,68 @@ function Invoke-LedgerAudit([string]$Database) {
     $rows | Set-Content -LiteralPath "$logs\audit-$Database.log"
     if ($rows.Count -ne 0) { throw "Found $($rows.Count) ledger anomalies in $Database" }
     Write-Output "$Database audit passed"
+}
+
+function Invoke-DataCapacity {
+    $rows = foreach ($mode in @('batch','asset','mixed')) {
+        foreach ($count in 1,4,16,32) {
+            $name = "capacity-$mode-$count"
+            $out = "$logs\$name.log"
+            $err = "$logs\$name.err"
+            $arguments = @('tests/Mmo.SelfTest/bin/Release/net8.0/Mmo.SelfTest.dll',
+                '--data-capacity', $mode, $count, $CapacitySamples, $CapacityBatchSize)
+            $driver = Start-Process -FilePath 'dotnet' -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            if (!$driver.WaitForExit(120000 + 100 * $CapacitySamples)) {
+                $driver.Kill($true)
+                $null = $driver.WaitForExit(5000)
+                throw "Data capacity timeout in $name"
+            }
+            $driver.WaitForExit()
+            $line = Select-String -LiteralPath $out -Pattern '^CAPACITY ' | Select-Object -Last 1
+            if (!$line) {
+                Get-Content $err -Tail 12 | Out-Host
+                throw "Missing capacity result in $name"
+            }
+            $json = $line.Line.Substring(9)
+            $json | Add-Content -LiteralPath "$logs\capacity.jsonl" -Encoding UTF8
+            $report = $json | ConvertFrom-Json
+            if ($driver.ExitCode -ne 0 -or !$report.complete -or !$report.verified -or
+                $report.mode -ne $mode -or $report.workers -ne $count -or
+                $report.batch.success + $report.asset.success -ne $CapacitySamples) {
+                Get-Content $err -Tail 12 | Out-Host
+                throw "Failed Data capacity checks in $name"
+            }
+            foreach ($path in 'batch','asset') {
+                $r = $report.$path
+                if (!$r.sent) { continue }
+                $s = $report.server.$path
+                [pscustomobject]@{
+                    Mode = $mode
+                    Workers = $count
+                    Path = $path
+                    Width = $report.width
+                    Success = $r.success
+                    RpcPerSec = [Math]::Round($r.successPerSec, 1)
+                    UpdatesPerSec = [Math]::Round($r.rowsPerSec, 1)
+                    P99Ms = [Math]::Round($r.p99Ms, 3)
+                    QueueP99Us = $s.Queue.p99Us
+                    OpenP99Us = $s.Open.p99Us
+                    ApplyP99Us = $s.Apply.p99Us
+                    CommitP99Us = $s.Commit.p99Us
+                    RowWaits = $report.rowWaits
+                    RowWaitMs = $report.rowWaitMs
+                    DataCpuCores = [Math]::Round($report.server.cpuCores, 2)
+                    Gen2 = $report.server.gc[2]
+                    Rejected = $r.rejected
+                    Timeout = $r.timeout
+                    Failed = $r.failed
+                }
+            }
+            Write-Host "CAPACITY mode=$mode workers=$count verified=true samples=$CapacitySamples"
+        }
+    }
+    $rows | Export-Csv -LiteralPath "$logs\capacity.csv" -Encoding UTF8
+    $rows | Format-Table Mode,Workers,Path,Success,RpcPerSec,UpdatesPerSec,P99Ms,QueueP99Us,CommitP99Us,RowWaits | Out-Host
 }
 
 Invoke-Regression 'ordinary'
@@ -190,6 +260,14 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
             }
         }
         Invoke-LedgerAudit 'mmo_regression'
+    }
+    if ($DataCapacity -or $CapacityOnly) {
+        Invoke-DataCapacity
+        Invoke-LedgerAudit 'mmo_regression'
+        if ($CapacityOnly) {
+            Write-Output 'All isolated capacity checks passed'
+            return
+        }
     }
     $env:MMO_MYSQL="$($env:MMO_SELFTEST_MYSQL.Replace('mmo_regression','mmo_stack'));MaximumPoolSize=8;Pooling=true;AllowPublicKeyRetrieval=True"
     $env:MMO_REDIS="$env:MMO_SELFTEST_REDIS,abortConnect=false,connectTimeout=3000,syncTimeout=3000"
