@@ -26,6 +26,8 @@ internal static partial class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args.Length > 0 && args[0] == "--base-data-capacity")
+            return BaseDataCapacity.RunAsync(args).GetAwaiter().GetResult();
         if (args.Length > 0 && args[0] == "--data-capacity")
             return DataCapacity.RunAsync(args).GetAwaiter().GetResult();
         if (args.Length == 2 && args[0] == "--mysql-profile")

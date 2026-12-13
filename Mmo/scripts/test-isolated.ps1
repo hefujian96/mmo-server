@@ -13,6 +13,7 @@ param(
     [ValidateRange(1,1000)][int]$SoakRamp = 8,
     [switch]$DatabaseProfile,
     [switch]$DataCapacity,
+    [switch]$BaseDataCapacity,
     [switch]$CapacityOnly,
     [string]$OnlineSteps = '',
     [ValidateRange(1,200)][int]$OnlineRamp = 40,
@@ -34,6 +35,9 @@ function Test-RegressionResult($Process, [string]$OutputLog, [string]$SuccessMar
 }
 if ($SoakSeconds -gt 0 -and $SoakSeconds -lt 12 + [Math]::Ceiling($SoakBots / $SoakRamp)) {
     throw 'SoakSeconds must include the ramp and at least 12 seconds for login and sampling.'
+}
+if ($BaseDataCapacity -and ($OnlineSteps -or $CapacityOnly -or $Probe -or $RestartTrade -or $Recovery -or $Dual -or $Smoke -or $SoakSeconds)) {
+    throw 'Base/Data capacity runs only Base and DataHost.'
 }
 if ($OnlineSteps) {
     if ($OnlineSteps -notmatch '^[1-9][0-9]{0,3}(,[1-9][0-9]{0,3}){0,11}$' -or
@@ -70,7 +74,8 @@ $env:MMO_PERF = '1'
 $env:MMO_MYSQL = $null
 $env:MMO_REDIS = $null
 $ports = @(14876,14878)
-if (!$CapacityOnly) { $ports += @(7001,7002,8080) + (7201..7214) }
+if ($BaseDataCapacity) { $ports += 7201,7203 }
+elseif (!$CapacityOnly) { $ports += @(7001,7002,8080) + (7201..7214) }
 if ($Dual) { $ports += 7011,7012,7301 }
 # A TCP port can be reserved by Windows or used by an outbound connection
 # without a listener. Check bindability before the build or any fault injection.
@@ -305,7 +310,8 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
     $env:MMO_SCENE_SHUTDOWN_AFTER_MS = if ($Probe) { '20000' } else { $null }
     $servers = @{}
     $globalDir = Join-Path $root 'tools\GlobalTest\bin\Release\net8.0'
-    foreach($name in @("DataHost","Base","LineHost","SceneHost","CenterHost","TradeHost","ChatHost","ActivityHost","ShopHost","LifeHost","BattleHost","DungeonHost","HomeHost","Launcher","LoginHost")){
+    $hostNames = if ($BaseDataCapacity) { @("DataHost","Base") } else { @("DataHost","Base","LineHost","SceneHost","CenterHost","TradeHost","ChatHost","ActivityHost","ShopHost","LifeHost","BattleHost","DungeonHost","HomeHost","Launcher","LoginHost") }
+    foreach($name in $hostNames){
         $base=Join-Path $root "src\Mmo.Server.$name\bin\Release\net8.0"
         $exe=if($name -eq 'Base'){"Mmo.Server.BaseHost.exe"}else{"Mmo.Server.$name.exe"}
         $p=Start-Process -FilePath (Join-Path $base $exe) -WorkingDirectory $base -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\$name.log" -RedirectStandardError "$logs\$name.err"
@@ -325,6 +331,28 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
     }
     Start-Sleep -Seconds 5
     foreach($handle in $handles){if($handle.HasExited){throw "server failed $($handle.Id)"}}
+    if ($BaseDataCapacity) {
+        $arguments = @('tests/Mmo.SelfTest/bin/Release/net8.0/Mmo.SelfTest.dll',
+            '--base-data-capacity', $servers.Base.Id, $servers.DataHost.Id)
+        $driver = Start-Process -FilePath 'dotnet' -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\base-data.log" -RedirectStandardError "$logs\base-data.err"
+        $handles += $driver
+        if (!$driver.WaitForExit(600000)) { throw 'Base/Data capacity run timed out' }
+        $completed = Test-RegressionResult $driver "$logs\base-data.log" '^BASE_DATA_END verified=True$'
+        $rows = @(Get-Content "$logs\base-data.log" | Where-Object { $_.StartsWith('BASE_DATA ') } |
+            ForEach-Object { $_.Substring(10) | ConvertFrom-Json })
+        $rows | Export-Csv -LiteralPath "$logs\base-data.csv" -Encoding UTF8
+        $rows | Format-Table mode,players,workers,method,targetPerSec,success,perSec,p99Ms,correctPlayers
+        # Let both hosts write a final cumulative 10-second RPC histogram.
+        Start-Sleep -Seconds 11
+        Invoke-LedgerAudit 'mmo_stack'
+        if (!$completed -or $rows.Count -ne 30 -or ($rows | Where-Object { !$_.verified }) -or
+            $servers.Base.HasExited -or $servers.DataHost.HasExited) {
+            Get-Content -LiteralPath "$logs\base-data.err" -Tail 12
+            throw 'Base/Data verification failed. Inspect base-data.log, Base.log and DataHost.log.'
+        }
+        Write-Output 'All isolated Base/Data checks passed'
+        return
+    }
     if ($Probe) {
         $globalDir = Join-Path $root 'tools\GlobalTest\bin\Release\net8.0'
         $test = Start-Process -FilePath "$globalDir\GlobalTest.exe" -ArgumentList '--isolation-probe' -WorkingDirectory $globalDir -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\probe.log" -RedirectStandardError "$logs\probe.err"
