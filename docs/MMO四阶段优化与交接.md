@@ -1,8 +1,8 @@
 # MMO 服务端四阶段优化与交接
 
-2026-12-13 · 基线 `88a61a6` · 适用目录 [Mmo](../Mmo/) · [现状与启动说明](项目现状.md)
+2026-12-13 · 基线 `81daac8`（交接文档首次落地时的代码基线为 `88a61a6`） · 适用目录 [Mmo](../Mmo/) · [现状与启动说明](项目现状.md)
 
-**当前接力点**　P0-06 正在为二次查询仍未确认的竞价补恢复。P3-03 已完成 MySQL 行锁场景，Redis 断连与持续积压演练未做。
+**当前接力点**　竞价"二次查询仍未确认"已由 `ReconcileBidsAsync` 承接：最多 5 次指数退避核对，超限只告警、尚无人工对账单（可挂到 P3-05）。P3-03 已完成 MySQL 行锁场景，Redis 断连与持续积压演练未做。本机隔离套件当前全绿，见执行记录末条。
 
 ## 接手方式
 
@@ -109,3 +109,4 @@ MySQL 回归使用 127.0.0.1 上独立的 mmo_regression 空库，按顺序导�
 - 2026-12-13 · Life 解锁已走 RedeemTicket。schema-m18.sql 增加 player_life.commandId 和 ticketTid。ReqLifeUnlock.OrderId 可选，新客户端重试可传原号。Data 在同一事务中落权益、扣券、写流水，重复权益不扣券。MySQL + Redis 联合回归 357 项通过，包括并发解锁、重复、异参和缺券。
 - 2026-12-13 · P1-04 复测 GlobalTest 234 通过。修正前竞价限流 8 个请求超时，修正后 8 客户端 6 秒共 3,939 次，2,424 成功，1,515 业务拒绝中有 643 次限流，0 异常，3,939 个延迟样本。商城 160/160。P2-01 达标，P3-05 对账零异常。此为短测，受每日限购与出价增长影响，不作容量结论。
 - 2026-12-13 · -Probe 确认实际 MySQL 行锁等待期间，客户端移动和拾取不存在的物品均在 120ms 内收到场景回包，商城仍在等待。解锁后商城成功。保持角色连接，SceneHost 自动摘线，坐标从 -168.45636 移至 -164.456，posVersion 递增，出口 posted=1 done=1 dropped=0 failed=0 queue=0 outstanding=0。P1-02/05 通过。该用例只保证小负载优雅关闭，强杀场景另测。
+- 2026-12-13 · 交接验证 · 按本页脚本跑隔离套件（-Probe -Smoke）：普通 284、集成 358、GlobalTest 234、商城 160/160、竞价 4,092 次 0 异常、探针 realtimeMs=97 / bidRecoveredMs=312 charges=1、两库对账 0 异常，输出 All isolated checks passed。修正脚本在 Windows PowerShell 5.1 下的三处兼容问题（param 默认里 $PSScriptRoot 为空、原生 stderr 触发 ErrorActionPreference=Stop、Start-Process 的 ExitCode 为空）与日志回显编码。
