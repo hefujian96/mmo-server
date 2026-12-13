@@ -30,7 +30,9 @@ public sealed partial class AssetService
 
         var original = await GetAsync(pid);
         if (original == null) return new RpcEnvelope { Code = ErrorCode.PlayerNotFound };
-        var candidate = original.CloneForAssets();
+        // 仅允许不写物品的命令共享容器。新增命令默认深拷贝。
+        var candidate = (RpcMethod)env.Method is RpcMethod.AddCoin or RpcMethod.GainExp or RpcMethod.CommitBid
+            ? original.CloneForScalarChange() : original.CloneForAssets();
         var draft = new AssetDraft(candidate, _items);
         var (code, reply) = draft.Execute(env);
         var request = new AssetReceipt
@@ -47,6 +49,13 @@ public sealed partial class AssetService
             result = await _data.SubmitAsync(new AssetBatchWire
             {
                 Receipt = request,
+                Ticket = (RpcMethod)env.Method == RpcMethod.RedeemTicket
+                    ? RpcCodec.Deserialize<Mmo.Shared.Messages.RpcRedeemTicket>(env.Payload) : null,
+                Bid = (RpcMethod)env.Method == RpcMethod.CommitBid
+                    ? RpcCodec.Deserialize<Mmo.Shared.Messages.BidSettlement>(env.Payload) : null,
+                Purchase = (RpcMethod)env.Method == RpcMethod.ShopPurchase
+                    ? RpcCodec.Deserialize<Mmo.Shared.Messages.RpcShopPurchase>(env.Payload) : null,
+                Trace = RpcCodec.TraceOf(env.OpId),
                 Changes = Array.ConvertAll(draft.Changes, DataWireConvert.ToWire)
             });
         }
@@ -70,7 +79,7 @@ public sealed partial class AssetService
         if (result.Replay || result.Version != request.Version) Invalidate();
         else
         {
-            if (code != ErrorCode.Ok) candidate = original.CloneForAssets();
+            if (result.Code != ErrorCode.Ok) candidate = original.CloneForScalarChange();
             candidate.AssetVersion = result.Version;
             _cache.TryUpdate(pid, candidate, original);
         }

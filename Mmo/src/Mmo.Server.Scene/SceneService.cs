@@ -64,6 +64,9 @@ public sealed class SceneService : ISceneService
     // ---- 战斗 ----
 
     public void Cast(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => TryCast(playerId, skillId, targetWorldId, sceneKey, sessionEpoch);
+
+    public bool TryCast(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.CastSkill, playerId,
             new CastPayload { SkillId = skillId, TargetWorldId = targetWorldId }, sessionEpoch));
 
@@ -72,6 +75,9 @@ public sealed class SceneService : ISceneService
             new TargetPayload { TargetWorldId = targetWorldId }, sessionEpoch));
 
     public void Pickup(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => TryPickup(playerId, dropWorldId, sceneKey, sessionEpoch);
+
+    public bool TryPickup(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0)
         => _scene.Post(new SceneMessage(SceneMsgKind.Pickup, playerId,
             new TargetPayload { TargetWorldId = dropWorldId }, sessionEpoch));
 

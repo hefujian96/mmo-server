@@ -37,6 +37,7 @@ public sealed class ItemDef
     public int Hp { get; set; }
     public int ReqLevel { get; set; } = 1;
     public bool BindOnPickup { get; set; }
+    public bool DurablePickup { get; set; }
 }
 
 /// <summary>

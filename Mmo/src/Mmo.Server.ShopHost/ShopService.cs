@@ -20,7 +20,7 @@ namespace Mmo.Server.ShopHost;
 /// </para>
 ///
 /// <para>
-/// 扣款和发货通过一次 Base 调用提交，订单由 Shop 单独记录。
+/// 扣款和发货通过一次 Base 调用提交，订单与限购也在同一事务内处理。
 /// </para>
 /// </summary>
 public sealed class ShopService : IDisposable
@@ -89,81 +89,36 @@ public sealed class ShopService : IDisposable
 
         int buyNum = req.Num <= 0 ? 1 : Math.Min(req.Num, 99);
 
-        // ① 限购：先查今天已买（一次 DB，不在锁内）
-        if (entry.DailyLimit > 0)
+        string orderId = string.IsNullOrEmpty(req.OrderId) ? Guid.NewGuid().ToString("N") : req.OrderId;
+        if (orderId.Length > 59 || !AssetMethods.ValidId(orderId))
+            return Ok(new ResShopBuy { Code = ErrorCode.InvalidParam, Message = "无效订单号" });
+        var quote = new RpcShopPurchase
         {
-            int bought = _db.BoughtToday(pid, entry.Tid);
-            if (bought + buyNum > entry.DailyLimit)
-            {
-                return Ok(new ResShopBuy
-                {
-                    Code = ErrorCode.InvalidParam,
-                    Tid = entry.Tid,
-                    Message = $"超过每日限购（{bought}/{entry.DailyLimit}）",
-                });
-            }
-        }
-
-        long cost = (long)entry.Price * buyNum;
-        int giveNum = entry.Num * buyNum;
-        string opId = RpcCodec.MakeOpId(pid, 0, trace ?? "");
-
-        // 一笔资产命令。超时无法确定提交结果，禁止另发退款或重试扣款。
-        int code;
-        try
-        {
-            var result = await RpcClient.For("base").CallAsync(RpcMethod.GrantReward,
-                new RpcGrantRewardReq { Coin = -cost, Tid = entry.Tid, Num = giveNum, Reason = "shop_buy" },
-                idempotent: false, opId: opId).ConfigureAwait(false);
-            code = result?.Code == 0 && result.Payload != null
-                ? RpcCodec.Deserialize<RpcAck>(result.Payload).Code : ErrorCode.SystemErr;
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[shop] 购买未确认 pid={pid} trace={trace}: {ex.Message}");
-            code = ErrorCode.SystemErr;
-        }
-        if (code != ErrorCode.Ok)
-        {
-            string message = code switch
-            {
-                ErrorCode.NotEnoughCoin => "金币不足",
-                ErrorCode.BagFull => "背包已满",
-                _ => "购买结果未确认，请核对背包"
-            };
-            return Ok(new ResShopBuy { Code = code, Tid = entry.Tid, Cost = cost, Message = message });
-        }
-
-        // 订单仍由 Shop 记录，失败重试一次并报警。
-        if (!_db.AddOrder(pid, entry.Tid, buyNum, cost, trace) &&
-            !_db.AddOrder(pid, entry.Tid, buyNum, cost, trace))
+            Tid = entry.Tid, Quantity = buyNum, Price = entry.Price, Units = entry.Num, DailyLimit = entry.DailyLimit
+        };
+        var op = RpcCodec.MakeOpId(pid, 0, trace);
+        var client = RpcClient.For("base");
+        string id = "shop-" + orderId;
+        long deadline = Environment.TickCount64 + 2800;
+        var response = await client.SubmitAsync(RpcMethod.ShopPurchase, quote, op, id, false, 2000);
+        if (response.Code >= 500 && deadline > Environment.TickCount64)
+            response = await client.SubmitAsync(RpcMethod.ShopPurchase, quote, op, id, true,
+                (int)(deadline - Environment.TickCount64));
+        if (response.Code != 0)
         {
             Interlocked.Increment(ref _dbFail);
-            Log.Error($"[shop] 订单落库失败（已重试）pid={pid} tid={entry.Tid} num={buyNum} cost={cost} trace={trace} —— 需对账补录");
+            Log.Warn($"[shop] pid={pid} order={id} rpc={response.Code}");
+            return Ok(new ResShopBuy { Code = response.Code == 409 ? ErrorCode.InvalidParam : ErrorCode.SystemErr,
+                OrderId = orderId, Tid = entry.Tid, Message = response.Code == 409 ? "订单参数冲突" : "购买待确认，请使用原订单号核对" });
         }
-
-        Interlocked.Increment(ref _orders);
-        Interlocked.Add(ref _coinsSpent, cost);
-
-        long coin = 0;
-        try
+        var receipt = RpcCodec.Deserialize<ResShopBuy>(response.Payload);
+        receipt.OrderId = orderId;
+        if (receipt.Code == ErrorCode.Ok)
         {
-            var bagEnv = await RpcClient.For("base")
-                .CallAsync(RpcMethod.Backpack, new ReqPullBackpack(), opId: RpcCodec.MakeOpId(pid, 0, "") /* 读操作不能带 trace，避免命中缓存 */)
-                .ConfigureAwait(false);
-
-            if (bagEnv?.Payload != null) coin = RpcCodec.Deserialize<ResBackpack>(bagEnv.Payload).Coin;
+            Interlocked.Increment(ref _orders);
+            Interlocked.Add(ref _coinsSpent, receipt.Cost);
         }
-        catch { }
-
-        return Ok(new ResShopBuy
-        {
-            Code = ErrorCode.Ok,
-            Tid = entry.Tid,
-            Num = giveNum,
-            Cost = cost,
-            Coin = coin,
-        });
+        return Ok(receipt);
     }
 
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };

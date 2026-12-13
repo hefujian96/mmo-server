@@ -88,10 +88,8 @@ public sealed partial class WorldScene : SceneActor
     private long _lastTickMs;
 
     /// <summary>玩家离开场景时回调（用于把位置写回 Base）。</summary>
-    public Action<long, int, float, float, long> OnPlayerLeft;
+    public Func<long, int, float, float, long, bool> OnPlayerLeft;
 
-    /// <summary>战斗事件里需要写回 Base 的部分（经验、掉落进背包）。</summary>
-    public Action<long, long, int, int> OnPlayerGainExp;      // playerId, exp, level, levelUp
 
     public int MapId => _mapId;
     public int PlayerCount => _players.Count;
@@ -222,6 +220,13 @@ public sealed partial class WorldScene : SceneActor
                 _buffer.ClearPlayer(snap.PlayerId);
                 _downlink.SetCongestion(snap.PlayerId, 0);
                 existing.SessionEpoch = sessionEpoch;
+                if (snap.Level > existing.Level || (snap.Level == existing.Level && snap.Exp > existing.Exp))
+                {
+                    existing.Level = snap.Level;
+                    existing.Exp = snap.Exp;
+                    existing.ExpNext = DamagePipeline.ExpToNext(existing.Level);
+                    existing.RecalcStats();
+                }
             }
             TouchPlayer(snap.PlayerId);
             payload.BindRoute?.Invoke();
@@ -266,6 +271,7 @@ public sealed partial class WorldScene : SceneActor
             WorldId = node.WorldId,
             Name = snap.Name,
             Level = snap.Level,
+            Exp = snap.Exp,
             Node = node,
             Hp = snap.Hp,
             MaxHp = snap.MaxHp,
@@ -412,7 +418,8 @@ public sealed partial class WorldScene : SceneActor
         p.Observers.Clear();
         p.Auras?.Clear();
 
-        OnPlayerLeft?.Invoke(p.PlayerId, _mapId, p.X, p.Z, p.SessionEpoch);
+        if (OnPlayerLeft?.Invoke(p.PlayerId, _mapId, p.X, p.Z, p.SessionEpoch) == false)
+            Log.Error($"[{Name}] 离线出口满 pid={p.PlayerId} epoch={p.SessionEpoch}");
 
         Log.Info($"[{Name}] leave player={p.PlayerId} reason={reason} total={_players.Count}");
     }
@@ -428,6 +435,12 @@ public sealed partial class WorldScene : SceneActor
 
         Frame++;
         ResolvePickups(nowMs);
+        ResolveExperience(nowMs);
+        if (_draining)
+        {
+            DrainFrame();
+            return;
+        }
 
         // 用真实时钟算本帧步长：进程被挂起/调度延迟时不会让角色瞬移一大步
         if (_lastTickMs != 0)

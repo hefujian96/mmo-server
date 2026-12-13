@@ -43,6 +43,7 @@ public abstract class SceneActor
     /// </para>
     /// </summary>
     public const int InboxCapacity = 32_768;
+    public Diagnostics.FrameWindow Performance { get; } = new();
 
     private readonly Channel<SceneMessage> _inbox =
         Channel.CreateBounded<SceneMessage>(new BoundedChannelOptions(InboxCapacity)
@@ -75,6 +76,9 @@ public abstract class SceneActor
     }
 
     /// <summary>邮箱当前积压（诊断用）。</summary>
+    protected void SealInbox() => _inbox.Writer.TryComplete();
+    protected bool InboxDrained => _inbox.Reader.Completion.IsCompleted;
+
     public int InboxDepth => _inbox.Reader.CanCount ? _inbox.Reader.Count : -1;
 
     /// <summary>排干邮箱。只有调度线程调用。</summary>

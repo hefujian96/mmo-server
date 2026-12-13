@@ -505,6 +505,9 @@ public sealed class ResShop : IMessage
 [ProtoContract]
 public sealed class ReqShopBuy : IMessage
 {
+    /// <summary>同一次购买的重试复用原号。留空兼容旧客户端，每个新请求作为一次新购买。</summary>
+    [ProtoMember(3)] public string OrderId { get; set; } = "";
+
     [ProtoMember(1)] public int Tid { get; set; }
 
     /// <summary>买几份（每份 Num 个），1~99。</summary>
@@ -514,6 +517,7 @@ public sealed class ReqShopBuy : IMessage
 [ProtoContract]
 public sealed class ResShopBuy : IMessage
 {
+    [ProtoMember(7)] public string OrderId { get; set; } = "";
     [ProtoMember(1)] public int Code { get; set; }
     [ProtoMember(2)] public int Tid { get; set; }
     [ProtoMember(3)] public int Num { get; set; }
@@ -708,6 +712,7 @@ public sealed class ReqLifeUnlock : IMessage
 {
     [ProtoMember(1)] public int Kind { get; set; }
     [ProtoMember(2)] public int ItemId { get; set; }
+    [ProtoMember(3)] public string OrderId { get; set; } = "";
 }
 
 [ProtoContract]

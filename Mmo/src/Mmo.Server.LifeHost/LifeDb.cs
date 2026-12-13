@@ -47,28 +47,6 @@ public sealed class LifeDb : IDisposable
         catch (Exception ex) { Log.Warn($"[life] 加载失败 pid={pid}：{ex.Message}"); }
     }
 
-    /// <summary>解锁一条。返回 false = 已拥有或落库失败。</summary>
-    public bool Add(long pid, int kind, int itemId)
-    {
-        try
-        {
-            using var conn = Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"INSERT INTO player_life (pid,kind,itemId,equipped,since) VALUES (@p,@k,@i,0,@t)
-ON DUPLICATE KEY UPDATE since=since";
-            cmd.Parameters.AddWithValue("@p", pid);
-            cmd.Parameters.AddWithValue("@k", kind);
-            cmd.Parameters.AddWithValue("@i", itemId);
-            cmd.Parameters.AddWithValue("@t", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            return cmd.ExecuteNonQuery() > 0;
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"[life] 解锁失败 pid={pid} kind={kind} item={itemId}", ex);
-            return false;
-        }
-    }
-
     /// <summary>装备某个条目：同一 kind 先全部清零，再把这一个置 1（两条语句一个事务）。</summary>
     public bool Equip(long pid, int kind, int itemId)
     {

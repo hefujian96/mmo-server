@@ -143,6 +143,9 @@ public sealed class SceneScheduler : IDisposable
                 openScenes++;
 
                 long t0 = Timing.FrameClock.NowMs;
+                int queued = scene.InboxDepth;
+                long bytes = GC.GetAllocatedBytesForCurrentThread();
+                long started = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
                     scene.Pump();
@@ -155,6 +158,8 @@ public sealed class SceneScheduler : IDisposable
                     Diagnostics.Log.Error($"[{scene.Name}] tick failed", ex);
                 }
 
+                scene.Performance.Observe(System.Diagnostics.Stopwatch.GetElapsedTime(started), queued,
+                    GC.GetAllocatedBytesForCurrentThread() - bytes);
                 Diagnostics.Metrics.FrameCost(scene.Id, Timing.FrameClock.NowMs - t0);
             }
 

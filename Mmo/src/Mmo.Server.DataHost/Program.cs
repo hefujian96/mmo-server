@@ -46,6 +46,13 @@ internal static class Program
 
         _rpc = new RpcServer("data", port);
         _rpc.Register(RpcMethod.DataWriteBatch, HandleWriteBatch);
+        var orders = new RewardOrders(cs);
+        _rpc.Register(RpcMethod.DataReservePickup, async env =>
+        {
+            bool reserved = await orders.ReservePickupAsync(RpcCodec.PidOf(env.OpId), env.CommandId,
+                RpcCodec.Deserialize<RpcGrantRewardReq>(env.Payload));
+            return new RpcEnvelope { Code = reserved ? 0 : 409 };
+        });
         _rpc.Register(RpcMethod.DataAssetCommand, async env =>
         {
             var batch = RpcCodec.Deserialize<AssetBatchWire>(env.Payload);

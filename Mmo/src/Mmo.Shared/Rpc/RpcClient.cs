@@ -140,10 +140,12 @@ public sealed class RpcClient : IDisposable
     private async Task<RpcEnvelope> InvokeAsync(RpcMethod method, IMessage req, int timeoutMs, bool idempotent,
         string opId, string traceId, long sceneKey, long sessionEpoch, string commandId, bool oneWay)
     {
-        if (timeoutMs <= 0) return TimeoutResponse();
+        var perf = PerfStats.For("client", _service, method);
+        if (timeoutMs <= 0) { perf?.Finish(504); return TimeoutResponse(); }
         if (Interlocked.Increment(ref _inFlight) > MaxInFlight)
         {
             Interlocked.Decrement(ref _inFlight);
+            perf?.Finish(503);
             return new RpcEnvelope { Code = 503, Error = "in-flight limit" };
         }
         try
@@ -154,6 +156,7 @@ public sealed class RpcClient : IDisposable
             if (payload == null)
             {
                 Interlocked.Increment(ref RpcDiag.PayloadOverflows);
+                perf?.Finish(413);
                 return new RpcEnvelope { Code = 413, Error = "payload too large" };
             }
             var env = new RpcEnvelope
@@ -163,23 +166,26 @@ public sealed class RpcClient : IDisposable
                 TraceId = traceId ?? "", Idempotent = idempotent,
                 CommandId = commandId ?? (AssetMethods.IsMutation(method) ? Guid.NewGuid().ToString("N") : "")
             };
-            var result = await CallOnceAsync(env, deadline, budget.Token).ConfigureAwait(false);
+            var result = await CallOnceAsync(env, deadline, budget.Token, perf).ConfigureAwait(false);
             if (result.Code == 502 && idempotent && !string.IsNullOrEmpty(opId) &&
                 !AssetMethods.IsMutation(method) && Environment.TickCount64 < deadline)
-                result = await CallOnceAsync(env, deadline, budget.Token).ConfigureAwait(false);
+                result = await CallOnceAsync(env, deadline, budget.Token, perf).ConfigureAwait(false);
+            perf?.Finish(result.Code);
             return result;
         }
-        catch (OperationCanceledException) { return TimeoutResponse(); }
-        catch (Exception ex) { return new RpcEnvelope { Code = 502, Error = ex.Message }; }
+        catch (OperationCanceledException) { perf?.Finish(504); return TimeoutResponse(); }
+        catch (Exception ex) { perf?.Finish(502); return new RpcEnvelope { Code = 502, Error = ex.Message }; }
         finally { Interlocked.Decrement(ref _inFlight); }
     }
 
     private static RpcEnvelope TimeoutResponse() => new() { Code = 504, Error = "RPC deadline exceeded" };
 
-    private async Task<RpcEnvelope> CallOnceAsync(RpcEnvelope env, long deadline, CancellationToken ct)
+    private async Task<RpcEnvelope> CallOnceAsync(RpcEnvelope env, long deadline, CancellationToken ct, PerfStats.Series perf)
     {
         long tA = System.Diagnostics.Stopwatch.GetTimestamp();
-        var conn = await ConnectAsync(ct).ConfigureAwait(false);
+        Connection conn;
+        using (perf?.Measure(PerfStats.Stage.Connect))
+            conn = await ConnectAsync(ct).ConfigureAwait(false);
         long tB = System.Diagnostics.Stopwatch.GetTimestamp();
         env.RequestId = env.OneWay ? 0 : Interlocked.Increment(ref _reqId);
         var waiter = env.OneWay ? null : new TaskCompletionSource<RpcEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -187,10 +193,13 @@ public sealed class RpcClient : IDisposable
         try
         {
             long tC = System.Diagnostics.Stopwatch.GetTimestamp();
-            await SendAsync(conn, env, deadline, ct).ConfigureAwait(false);
+            using (perf?.Measure(PerfStats.Stage.Send))
+                await SendAsync(conn, env, deadline, ct).ConfigureAwait(false);
             if (waiter == null) return new RpcEnvelope();
             long tD = System.Diagnostics.Stopwatch.GetTimestamp();
-            var result = await waiter.Task.WaitAsync(ct).ConfigureAwait(false);
+            RpcEnvelope result;
+            using (perf?.Measure(PerfStats.Stage.Wait))
+                result = await waiter.Task.WaitAsync(ct).ConfigureAwait(false);
             long tE = System.Diagnostics.Stopwatch.GetTimestamp();
             // 诊断累计（每次调用一次）
             if (_diagEnabled)

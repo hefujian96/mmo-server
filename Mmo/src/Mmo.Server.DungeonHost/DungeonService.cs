@@ -27,17 +27,18 @@ public sealed class DungeonService : IDisposable
 {
     private readonly DungeonConfig _cfg;
     private readonly DungeonDb _db;
+    private readonly Mmo.Server.Data.RewardOrders _orders;
     private readonly RpcServer _rpc;
 
     private long _enters;
     private long _settles;
-    private long _dbFail;
     private long _rewardFail;
 
     public DungeonService(string connectionString, int port, DungeonConfig cfg)
     {
         _cfg = cfg ?? new DungeonConfig();
         _db = new DungeonDb(connectionString);
+        _orders = new Mmo.Server.Data.RewardOrders(connectionString);
         _rpc = new RpcServer("dungeon", port);
         Register();
     }
@@ -52,7 +53,7 @@ public sealed class DungeonService : IDisposable
 
     public string Stats =>
         $"enters={Interlocked.Read(ref _enters)} settles={Interlocked.Read(ref _settles)} " +
-        $"dbFail={Interlocked.Read(ref _dbFail)} rewardFail={Interlocked.Read(ref _rewardFail)} dungeons={_cfg.Dungeons.Count}";
+        $"rewardFail={Interlocked.Read(ref _rewardFail)} dungeons={_cfg.Dungeons.Count}";
 
     private void Register()
     {
@@ -127,50 +128,25 @@ public sealed class DungeonService : IDisposable
         var d = _cfg.Find(req.DungeonId);
         if (d == null) return Ok(new ResDungeonSettle { Code = ErrorCode.NotFound, Message = "副本不存在" });
 
-        if (!_db.TrySettle(pid, d.Id))
-        {
-            Interlocked.Increment(ref _dbFail);
+        var order = await _orders.ReserveAsync(pid, DateTime.Now.ToString("yyyy-MM-dd"),
+            new RpcGrantRewardReq { Coin = d.RewardCoin, Exp = d.RewardExp, Reason = "dungeon_clear" }, d.Id);
+        if (order == null)
             return Ok(new ResDungeonSettle { Code = ErrorCode.InvalidState, Message = "没有可结算的副本进度" });
-        }
 
-        string opId = RpcCodec.MakeOpId(pid, 0, trace ?? "");
-
-        // 金币 + 经验走 Base 的**一次原子提交**：要么都到账，要么都没到账，
-        // 不会再出现"金币成功、经验失败 → 回滚 settled → 重试时金币又发一次"。
-        int rewardCode;
-        try
-        {
-            var envReward = await RpcClient.For("base")
-                .CallAsync(RpcMethod.GrantReward,
-                    new RpcGrantRewardReq { Coin = d.RewardCoin, Exp = d.RewardExp, Reason = "dungeon_clear" },
-                    opId: opId)
-                .ConfigureAwait(false);
-
-            rewardCode = envReward?.Payload != null
-                ? RpcCodec.Deserialize<RpcAck>(envReward.Payload).Code
-                : ErrorCode.SystemErr;
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[dungeon] 发奖异常 pid={pid}: {ex.Message}");
-            rewardCode = ErrorCode.SystemErr;
-        }
-
+        var rewardCode = await order.DeliverAsync(trace);
         if (rewardCode != ErrorCode.Ok)
         {
-            if (!_db.TryUnsettle(pid, d.Id)) Interlocked.Increment(ref _dbFail);
             Interlocked.Increment(ref _rewardFail);
-
-            Log.Error($"[dungeon] 结算发奖失败 code={rewardCode}，已回滚 settled pid={pid} dungeon={d.Id} —— 玩家可重试");
-            return Ok(new ResDungeonSettle { Code = ErrorCode.SystemErr, Message = "发奖失败，请重试" });
+            return Ok(new ResDungeonSettle { Code = rewardCode ?? ErrorCode.Timeout,
+                Message = rewardCode == null ? "副本奖励待确认" : "奖励未发放，请重试" });
         }
 
         Interlocked.Increment(ref _settles);
         return Ok(new ResDungeonSettle
         {
             Code = ErrorCode.Ok,
-            RewardCoin = d.RewardCoin,
-            RewardExp = d.RewardExp,
+            RewardCoin = order.Request.Coin,
+            RewardExp = order.Request.Exp,
             Message = $"副本 {d.Name} 通关",
         });
     }

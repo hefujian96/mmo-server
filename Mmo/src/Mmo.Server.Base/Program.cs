@@ -31,6 +31,7 @@ internal static class Program
     private static AssetService _assets;
     private static DataService _data;
     private static RpcServer _rpc;
+    private static readonly CancellationTokenSource Recovery = new();
 
     private static int Main(string[] args)
     {
@@ -80,6 +81,8 @@ internal static class Program
         _rpc = new RpcServer("base", port);
         Register();
         _rpc.Start();
+        _ = RecoverRewardsAsync(new RewardOrders(cs), Recovery.Token);
+        _ = SweepCachesAsync(Recovery.Token);
 
         Log.Info($"[base] 端口 {port}，方法 {_rpc.MethodCount} 个，存储={_store.Kind}");
         Log.Info("================ 启动完成 ================");
@@ -103,9 +106,54 @@ internal static class Program
         return 0;
     }
 
+    private static async Task SweepCachesAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                long now = Environment.TickCount64;
+                int profiles = _base.SweepProfiles(now), scheduled = 0;
+                foreach (long pid in _assets.IdlePlayers(now))
+                {
+                    if (scheduled >= 2048 || ct.IsCancellationRequested) break;
+                    if (_rpc.TryMaintenance(pid, () => _assets.EvictIfIdle(pid, Environment.TickCount64))) scheduled++;
+                }
+                Log.Info($"[base] players={_assets.CachedCount} profilesExpired={profiles} evictionsQueued={scheduled}");
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    private static async Task RecoverRewardsAsync(RewardOrders orders, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    foreach (var order in await orders.ClaimDueAsync())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await order.DeliverAsync(Trace.Next());
+                    }
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    Log.Error("[base] 恢复奖励单失败", ex);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
     private static void Shutdown()
     {
         Log.Info("[base] 正在关闭…");
+        Recovery.Cancel();
         try { _rpc?.Dispose(); } catch { }
         try { _assets?.Dispose(); } catch { }
         try { _data?.Dispose(); } catch { }
@@ -159,7 +207,7 @@ internal static class Program
             if (s == null) return Ok(new RpcSpatialResp { Code = ErrorCode.PlayerNotFound });
 
             // 玩家进图时刷新排行（Base 拥数据，直接写 ZSET）
-            var pd = _assets.Get(pid);
+            var pd = await _assets.GetAsync(pid);
             if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
 
             return Ok(new RpcSpatialResp
@@ -168,7 +216,8 @@ internal static class Program
                 PlayerId = s.PlayerId,
                 AccountId = s.AccountId,
                 Name = s.Name,
-                Level = s.Level,
+                Level = pd?.Level ?? s.Level,
+                Exp = pd?.Exp ?? s.Exp,
                 Hp = s.Hp,
                 MaxHp = s.MaxHp,
                 Mp = s.Mp,
@@ -193,8 +242,10 @@ internal static class Program
             _rpc.Register(method, async env =>
             {
                 var result = await _assets.ExecuteAsync(env);
-                if (result.Code == 0 && method is RpcMethod.AddCoin or RpcMethod.TradeSettlement
-                    or RpcMethod.GrantReward or RpcMethod.EquipStrengthen)
+                if (method is RpcMethod.GainExp or RpcMethod.GrantReward)
+                    _base.InvalidateProfile(RpcCodec.PidOf(env.OpId));
+                if (result.Code == 0 && method is RpcMethod.GainExp or RpcMethod.AddCoin or RpcMethod.TradeSettlement
+                    or RpcMethod.GrantReward or RpcMethod.EquipStrengthen or RpcMethod.ShopPurchase or RpcMethod.CommitBid)
                 {
                     var pd = await _assets.GetAsync(RpcCodec.PidOf(env.OpId));
                     if (pd != null) RankWriter.Publish(pd.PlayerId, pd.Name, pd.Level, pd.Coin);
@@ -210,20 +261,6 @@ internal static class Program
                 return new RpcEnvelope { Code = ErrorCode.AlreadyOnline, Error = "Stale session" };
             var req = RpcCodec.Deserialize<RpcSavePosReq>(env.Payload);
             _base.SavePosition(pid, req.MapId, req.X, req.Z);
-            return Ok(new RpcAck());
-        });
-
-        _rpc.Register(RpcMethod.GainExp, async env =>
-        {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
-            long pid = RpcCodec.PidOf(env.OpId);
-            var req = RpcCodec.Deserialize<RpcGainExpReq>(env.Payload);
-            _base.GainExp(pid, req.Exp, req.Level);
-
-            var pd = _assets.Get(pid);
-            if (pd != null) RankWriter.Publish(pid, pd.Name, pd.Level, pd.Coin);
-
             return Ok(new RpcAck());
         });
 
@@ -283,16 +320,14 @@ internal static class Program
         // ---------------- P2：战力快照（Battle 用） ----------------
         _rpc.Register(RpcMethod.PlayerStats, async env =>
         {
-            await EnsurePlayerAsync(RpcCodec.PidOf(env.OpId));
-
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcPlayerStatsReq>(env.Payload);
             long target = req.PlayerId > 0 ? req.PlayerId : pid;
 
-            var pd = _assets.Get(target);
+            var pd = await _assets.GetAsync(target);
             if (pd == null) return Ok(new RpcPlayerStatsResp { Code = ErrorCode.PlayerNotFound, PlayerId = target });
 
-            _assets.GetEquipSummary(target, out int atk, out int def, out int hp);
+            int atk = pd.EquipAttack, def = pd.EquipDefense, hp = pd.MaxHp;
 
             return Ok(new RpcPlayerStatsResp
             {
@@ -305,7 +340,6 @@ internal static class Program
                 MaxHp = hp > 0 ? hp : pd.MaxHp,
             });
         });
-        // ---------------- P0：装备强化 ----------------
     }
 
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };

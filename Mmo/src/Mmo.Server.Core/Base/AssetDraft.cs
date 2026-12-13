@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Mmo.Core.Diagnostics;
+using Mmo.Game.Combat;
 using Mmo.Game.Items;
 using Mmo.Server.Data;
 using Mmo.Shared.Common;
@@ -53,7 +54,7 @@ internal sealed class AssetDraft
     private int ApplyReward(long playerId, long coin, int tid, int num, long exp, string reason, string traceId,
                             RpcTradeSettlement settlement)
     {
-        if (tid < 0 || num < 0 || (tid == 0) != (num == 0)) return ErrorCode.InvalidParam;
+        if (exp < 0 || exp > long.MaxValue - Player.Exp || tid < 0 || num < 0 || (tid == 0) != (num == 0)) return ErrorCode.InvalidParam;
         var p = Player;
         if (coin < -p.Coin || coin > long.MaxValue - p.Coin) return ErrorCode.NotEnoughCoin;
 
@@ -78,12 +79,17 @@ internal sealed class AssetDraft
         if (exp > 0)
         {
             p.Exp += exp;
+            while (p.Exp >= DamagePipeline.ExpToNext(p.Level))
+            {
+                p.Exp -= DamagePipeline.ExpToNext(p.Level);
+                p.Level++;
+            }
             changes.Add(DataChange.ForProgress(playerId, p.Level, p.Exp));
         }
         return changes.Count == 0 ? ErrorCode.Ok : Stage(changes.ToArray());
     }
 
-    public int Destroy(long playerId, long instanceId, int num, string traceId)
+    public int Destroy(long playerId, long instanceId, int num, string traceId, string reason = "destroy")
     {
         var p = Player;
         var item = p.Bag.Get(instanceId);
@@ -97,7 +103,7 @@ internal sealed class AssetDraft
         var remaining = p.Bag.Get(instanceId);
         return Stage(
             remaining == null ? DataChange.ForItemDelete(instanceId) : DataChange.ForItem(playerId, remaining),
-            DataChange.ForLog(AssetLogEntry.Item(traceId, playerId, AssetOp.Destroy, instanceId, tid, -take, "destroy")));
+            DataChange.ForLog(AssetLogEntry.Item(traceId, playerId, AssetOp.Destroy, instanceId, tid, -take, reason)));
     }
 
     /// <summary>
@@ -231,11 +237,52 @@ internal sealed class AssetDraft
                 code = Settle(pid, req, trace);
                 return (code, new RpcAck { Code = code, Message = req.Reason });
             }
+            case RpcMethod.CommitBid:
+            {
+                var bid = RpcCodec.Deserialize<BidSettlement>(env.Payload);
+                code = bid.Price > 0 && bid.AuctionId > 0
+                    ? AddCoin(pid, -bid.Price, "auction_bid", trace) : ErrorCode.InvalidParam;
+                return (code, new RpcAck { Code = code, Message = "auction_bid" });
+            }
+            case RpcMethod.RedeemTicket:
+            {
+                var ticket = RpcCodec.Deserialize<RpcRedeemTicket>(env.Payload);
+                if (ticket.Kind <= 0 || ticket.ItemId <= 0 || ticket.TicketTid <= 0)
+                    return (ErrorCode.InvalidParam, new RpcAck { Code = ErrorCode.InvalidParam });
+                long instance = 0;
+                foreach (var item in Player.Bag.All)
+                    if (item.Tid == ticket.TicketTid && item.Num > 0) { instance = item.Id; break; }
+                code = instance == 0 ? ErrorCode.NotEnoughItem : Destroy(pid, instance, 1, trace, "life_unlock");
+                return (code, new RpcAck { Code = code, InstanceId = instance });
+            }
+            case RpcMethod.ShopPurchase:
+            {
+                var quote = RpcCodec.Deserialize<RpcShopPurchase>(env.Payload);
+                if (quote.Quantity is < 1 or > 99 || quote.Price < 0 || quote.Tid <= 0 ||
+                    quote.Units <= 0 || quote.Units > int.MaxValue / quote.Quantity || quote.DailyLimit < 0)
+                    return (ErrorCode.InvalidParam, new ResShopBuy { Code = ErrorCode.InvalidParam });
+                long cost = (long)quote.Quantity * quote.Price;
+                int count = quote.Units * quote.Quantity;
+                code = ApplyReward(pid, -cost, quote.Tid, count, "shop_buy", trace);
+                return (code, new ResShopBuy
+                {
+                    Code = code, Tid = quote.Tid, Num = code == 0 ? count : 0, Cost = cost, Coin = Player.Coin,
+                    Message = code switch { ErrorCode.BagFull => "背包已满", ErrorCode.NotEnoughCoin => "金币不足", _ => "" }
+                });
+            }
+            case RpcMethod.GainExp:
+            {
+                var req = RpcCodec.Deserialize<RpcGainExpReq>(env.Payload);
+                int oldLevel = Player.Level;
+                code = req.Exp > 0 ? ApplyReward(pid, 0, 0, 0, req.Exp, "monster", trace) : ErrorCode.InvalidParam;
+                return (code, new RpcProgressResult { Code = code, Level = Player.Level, Exp = Player.Exp,
+                    LevelUp = Player.Level > oldLevel });
+            }
             case RpcMethod.GrantReward:
             {
                 var req = RpcCodec.Deserialize<RpcGrantRewardReq>(env.Payload);
                 code = ApplyReward(pid, req.Coin, req.Tid, req.Num, req.Exp, string.IsNullOrEmpty(req.Reason) ? "grant" : req.Reason, trace);
-                return (code, new RpcAck { Code = code });
+                return (code, new RpcAck { Code = code, InstanceId = InstanceId });
             }
             case RpcMethod.Equip:
             {

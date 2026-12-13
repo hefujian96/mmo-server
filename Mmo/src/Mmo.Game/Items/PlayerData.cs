@@ -38,6 +38,9 @@ public sealed class PlayerData
     // 每个已裁决的命令推进一次，与内存中的 Touch 次数无关。
     public long AssetVersion;
 
+    /// <summary>仅限修改金币、经验、版本等值字段。背包和装备共享，草稿必须视其为只读。</summary>
+    public PlayerData CloneForScalarChange() => (PlayerData)MemberwiseClone();
+
     public PlayerData CloneForAssets()
     {
         var copy = (PlayerData)MemberwiseClone();

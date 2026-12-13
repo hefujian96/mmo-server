@@ -38,6 +38,8 @@ internal static class Program
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
 
+        if (args.Length == 1 && args[0] is "--isolation-probe" or "--bid-probe")
+            return await IsolationProbe.RunAsync(args[0] == "--bid-probe");
         int httpPort = args.Length > 0 ? int.Parse(args[0]) : 8080;
         _chatPort = args.Length > 1 ? int.Parse(args[1]) : 7206;
         string tag = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
@@ -1422,6 +1424,8 @@ internal sealed class TestClient : IDisposable
     private static readonly Dictionary<uint, uint> RespMap = new()
     {
         [Msg.ReqPlayerList] = Msg.ResPlayerList,
+        [Msg.ReqMoveTo] = Msg.ResMoveTo,
+        [Msg.ReqPickup] = Msg.ResPickup,
         [Msg.ReqSelectPlayer] = Msg.ResSelectPlayer,
         [Msg.ReqGuildCreate] = Msg.ResGuildCreate,
         [Msg.ReqGuildJoin] = Msg.ResGuildJoin,
@@ -1544,6 +1548,7 @@ internal sealed class TestClient : IDisposable
 
     public long PlayerId { get; private set; }
     public string Name => _name;
+    public (long WorldId, float X, float Z) Position => (_worldId, _x, _z);
 
     /// <summary>这次实际连上的网关地址（多网关测试要据此把另一个客户端指到另一台）。</summary>
     public string GatewayHost { get; private set; }

@@ -1,0 +1,37 @@
+using System;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
+using Mmo.Shared.Messages;
+using Mmo.Shared.Protocol;
+
+namespace Mmo.Shared.Rpc;
+
+/// <summary>按原命令查询或提交。只有确实没有收据时才允许用同一个键重新投递。</summary>
+public static class AssetRpc
+{
+    public static async Task<RpcEnvelope> SubmitAsync(this RpcClient client, RpcMethod method, IMessage request,
+        string opId, string commandId, bool reconcile, int timeoutMs = 3000)
+    {
+        if (!AssetMethods.IsMutation(method) || !AssetMethods.ValidId(commandId) || RpcCodec.PidOf(opId) <= 0)
+            throw new ArgumentException("Invalid asset command");
+
+        if (reconcile)
+        {
+            long deadline = Environment.TickCount64 + timeoutMs;
+            var query = await client.CallAsync(RpcMethod.AssetResult, new RpcAck(), timeoutMs,
+                opId: opId, commandId: commandId);
+            if (query.Code == 0)
+            {
+                var r = RpcCodec.Deserialize<AssetReceipt>(query.Payload);
+                if (r.PlayerId != RpcCodec.PidOf(opId) || r.CommandId != commandId || r.Method != (int)method ||
+                    !SHA256.HashData(RpcCodec.Serialize(request)).AsSpan().SequenceEqual(r.RequestHash))
+                    return new RpcEnvelope { Code = 409, Error = "Asset receipt conflict" };
+                return new RpcEnvelope { Payload = r.Result, CommandId = commandId };
+            }
+            if (query.Code != 404) return query;
+            timeoutMs = (int)Math.Max(0, deadline - Environment.TickCount64);
+        }
+
+        return await client.CallAsync(method, request, timeoutMs, opId: opId, commandId: commandId);
+    }
+}

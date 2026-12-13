@@ -41,7 +41,9 @@ public sealed partial class WorldScene
             _downlink.Send(pid, Msg.ResPickup, new ResPickup { Code = ErrorCode.NotFound });
             return;
         }
-        var order = new PickupOrder(pid, drop.Tid, drop.Num, Guid.NewGuid().ToString("N"), false);
+        var id = Guid.NewGuid().ToString("N");
+        if (Mmo.Game.Items.ItemConfig.Current.Get(drop.Tid)?.DurablePickup == true) id = "rw-pick-" + id;
+        var order = new PickupOrder(pid, drop.Tid, drop.Num, id, false);
         var pending = BeginPickup?.Invoke(order);
         if (pending == null)
         {

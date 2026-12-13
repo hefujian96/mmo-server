@@ -100,6 +100,7 @@ internal static class Program
         }
 
         // ---- 压测 ----
+        var duration = Stopwatch.StartNew();
         var stopAt = DateTime.UtcNow.AddSeconds(seconds);
         var stats = new ConcurrentDictionary<string, (long ok, long fail, long other)>();
         var latencies = new ConcurrentQueue<double>();
@@ -108,6 +109,7 @@ internal static class Program
             mode == "shop" ? ShopLoopAsync(c, stopAt, stats, latencies)
                            : BidLoopAsync(c, auctionIds, stopAt, stats, latencies)))).ConfigureAwait(false);
 
+        duration.Stop();
         // ---- 汇总 ----
         long ok = 0, fail = 0, other = 0;
         foreach (var kv in stats.Values) { ok += kv.ok; fail += kv.fail; other += kv.other; }
@@ -115,17 +117,22 @@ internal static class Program
         var lats = latencies.OrderBy(x => x).ToArray();
         double p50 = Pct(lats, 0.50), p99 = Pct(lats, 0.99);
         long total = ok + fail + other;
-        double perSec = total / Math.Max(1.0, seconds);
+        long limited = clients.Sum(c => c.RateLimited);
+        double measured = Math.Max(0.001, duration.Elapsed.TotalSeconds);
+        double perSec = total / measured;
+        double successPerSec = ok / measured;
+        if (total != lats.LongLength) throw new InvalidOperationException("Latency sample count mismatch");
 
         Console.WriteLine("==========================================");
-        Console.WriteLine($"  写操作总数      {total}（{perSec:F0}/s）");
-        Console.WriteLine($"  成功            {ok}");
+        Console.WriteLine($"  请求总数        {total}（{perSec:F0}/s）");
+        Console.WriteLine($"  成功            {ok}（{successPerSec:F1}/s）");
         Console.WriteLine($"  业务失败        {fail}");
         Console.WriteLine($"  异常/超时       {other}");
         Console.WriteLine($"  延迟 P50/P99    {p50:F0}ms / {p99:F0}ms");
         Console.WriteLine("==========================================");
-        Console.WriteLine($"SUMMARY mode={mode} bots={clients.Count} ok={ok} fail={fail} other={other} " +
-                          $"ops={total} opsPerSec={perSec:F0} p50={p50:F0} p99={p99:F0}");
+        Console.WriteLine($"SUMMARY mode={mode} bots={clients.Count} ok={ok} fail={fail} other={other} limited={limited} " +
+                          $"ops={total} opsPerSec={perSec:F1} successPerSec={successPerSec:F1} " +
+                          $"elapsedSec={measured:F3} samples={lats.Length} p50={p50:F0} p99={p99:F0}");
 
         foreach (var c in clients) c.Dispose();
         return ok > 0 ? 0 : 1;
@@ -134,7 +141,7 @@ internal static class Program
     private static double Pct(double[] sorted, double p)
     {
         if (sorted.Length == 0) return 0;
-        int i = (int)Math.Clamp((long)(sorted.Length * p), 0, sorted.Length - 1);
+        int i = (int)Math.Clamp((long)Math.Ceiling(sorted.Length * p) - 1, 0, sorted.Length - 1);
         return sorted[i];
     }
 
@@ -152,7 +159,7 @@ internal static class Program
 
         while (DateTime.UtcNow < stopAt)
         {
-            // 每个 Bot 固定一件（互不争抢）：这样测的是"写吞吐"，不是"抢购竞争率"
+            // Bot 按拍品数取模，超过拍品数时会竞争同一件。
             long id = ids[c.Index % ids.Count];
             long price = nextPrice[id];
 
@@ -163,12 +170,17 @@ internal static class Program
                 resp = await c.CallAsync<ResAuctionBid>(Msg.ReqAuctionBid,
                     new ReqAuctionBid { AuctionId = id, Price = price }, 10000).ConfigureAwait(false);
             }
-            catch (Exception) { other++; }
+            catch (Exception) { /* 空响应在下方统一计一次异常。 */ }
 
             sw.Stop();
             lats.Enqueue(sw.Elapsed.TotalMilliseconds);
 
-            if (resp == null) other++;
+            if (resp == null || resp.Code is ErrorCode.Timeout or ErrorCode.SystemErr or 502 or 504) other++;
+            else if (resp.Code is ErrorCode.RateLimited or 503)
+            {
+                fail++;
+                await c.BackoffAsync().ConfigureAwait(false);
+            }
             else if (resp.Code == ErrorCode.Ok)
             {
                 ok++;
@@ -183,7 +195,7 @@ internal static class Program
             }
 
             // 每 50 次顺手清一次邮件（覆盖 MailClaimAll 写路径；没有可领的也会读一次）
-            if (ok > 0 && ok % 50 == 0)
+            if (resp?.Code == ErrorCode.Ok && ok % 50 == 0)
             {
                 try { await c.CallAsync<ResMail>(Msg.ReqMailClaimAll, new ReqMailClaimAll(), 8000).ConfigureAwait(false); }
                 catch { }
@@ -210,12 +222,17 @@ internal static class Program
                 resp = await c.CallAsync<ResShopBuy>(Msg.ReqShopBuy,
                     new ReqShopBuy { Tid = 5009, Num = 1 }, 10000).ConfigureAwait(false);
             }
-            catch (Exception) { other++; }
+            catch (Exception) { /* 空响应在下方统一计一次异常。 */ }
 
             sw.Stop();
             lats.Enqueue(sw.Elapsed.TotalMilliseconds);
 
-            if (resp == null) other++;
+            if (resp == null || resp.Code is ErrorCode.Timeout or ErrorCode.SystemErr or 502 or 504) other++;
+            else if (resp.Code is ErrorCode.RateLimited or 503)
+            {
+                fail++;
+                await c.BackoffAsync().ConfigureAwait(false);
+            }
             else if (resp.Code == ErrorCode.Ok) { ok++; bought++; }
             else fail++;
         }
@@ -271,6 +288,14 @@ internal static class Program
 
     private sealed class WlClient : IDisposable
     {
+        public long RateLimited { get; private set; }
+
+        public async Task BackoffAsync()
+        {
+            RateLimited++;
+            await Task.Delay((1000 + MmoConst.PacketsPerSecond - 1) / MmoConst.PacketsPerSecond).ConfigureAwait(false);
+        }
+
         private static int _seq;
         private static readonly Dictionary<uint, uint> RespMap = new()
         {

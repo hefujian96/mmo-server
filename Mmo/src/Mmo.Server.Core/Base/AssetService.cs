@@ -21,6 +21,22 @@ public sealed partial class AssetService : IAssetService, IDisposable
     private readonly ItemConfig _items;
 
     private readonly ConcurrentDictionary<long, PlayerData> _cache = new();
+    private readonly ConcurrentDictionary<long, long> _lastAccess = new();
+    private const long IdleMs = 5 * 60_000;
+
+    public IEnumerable<long> IdlePlayers(long now)
+    {
+        foreach (var entry in _lastAccess)
+            if (now - entry.Value >= IdleMs) yield return entry.Key;
+    }
+
+    // 只从玩家车道调用。等待入队时可能有新请求到达，需要再次确认最后访问时间。
+    public bool EvictIfIdle(long pid, long now)
+    {
+        if (!_lastAccess.TryGetValue(pid, out var stamp) || now - stamp < IdleMs ||
+            !_lastAccess.TryRemove(new KeyValuePair<long, long>(pid, stamp))) return false;
+        return _cache.TryRemove(pid, out _);
+    }
 
     /// <summary>按玩家分片，同一玩家串行，分片数量不随历史玩家数增长。</summary>
     private readonly object[] _locks = Enumerable.Range(0, 4096).Select(_ => new object()).ToArray();
@@ -64,6 +80,7 @@ public sealed partial class AssetService : IAssetService, IDisposable
 
     public PlayerData Get(long playerId)
     {
+        _lastAccess[playerId] = Environment.TickCount64;
         if (_cache.TryGetValue(playerId, out var cached)) return cached;
 
         var gate = LoadGate(playerId);
@@ -87,6 +104,7 @@ public sealed partial class AssetService : IAssetService, IDisposable
     /// </summary>
     public async Task<PlayerData> GetAsync(long playerId)
     {
+        _lastAccess[playerId] = Environment.TickCount64;
         if (_cache.TryGetValue(playerId, out var cached)) return cached;
 
         var gate = LoadGate(playerId);
@@ -114,7 +132,11 @@ public sealed partial class AssetService : IAssetService, IDisposable
         {
             var gate = LoadGate(playerId);
             gate.Wait();
-            try { _cache.TryRemove(playerId, out _); }
+            try
+            {
+                _cache.TryRemove(playerId, out _);
+                _lastAccess.TryRemove(playerId, out _);
+            }
             finally { gate.Release(); }
         }
     }
@@ -256,6 +278,7 @@ public sealed partial class AssetService : IAssetService, IDisposable
     public void Dispose()
     {
         _cache.Clear();
+        _lastAccess.Clear();
         foreach (var gate in _loadGates) gate.Dispose();
     }
 }

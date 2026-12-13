@@ -23,3 +23,7 @@ Mmo/.tmp/
 .memsearch/
 .tmp/
 
+
+# VS 修复时的用户状态备份
+.vs.bak*/
+Mmo/.vs.bak*/

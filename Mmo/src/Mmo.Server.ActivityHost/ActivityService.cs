@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Mmo.Core.Diagnostics;
+using Mmo.Server.Data;
 using Mmo.Shared.Common;
 using Mmo.Shared.Messages;
 using Mmo.Shared.Protocol;
@@ -32,16 +33,17 @@ public sealed class ActivityService : IDisposable
 {
     private readonly Mmo.Server.Core.Base.IPlayerStore _store;
     private readonly RpcServer _rpc;
+    private readonly RewardOrders _orders;
     private readonly ActivityConfig _cfg;
 
     private long _signIns;
     private long _dailyLogins;
-    private long _dbFail;
     private long _rewardFail;
 
     public ActivityService(string connectionString, int port, ActivityConfig cfg)
     {
         _cfg = cfg ?? ActivityConfig.Empty();
+        _orders = new RewardOrders(connectionString);
         _store = Mmo.Server.Core.Base.StoreFactory.Create(connectionString);
         _rpc = new RpcServer("activity", port);
         Register();
@@ -57,7 +59,7 @@ public sealed class ActivityService : IDisposable
 
     public string Stats =>
         $"signIns={Interlocked.Read(ref _signIns)} dailyLogins={Interlocked.Read(ref _dailyLogins)} " +
-        $"dbFail={Interlocked.Read(ref _dbFail)} rewardFail={Interlocked.Read(ref _rewardFail)} " +
+        $"rewardFail={Interlocked.Read(ref _rewardFail)} " +
         $"activities={_cfg.Activities.Count} resetHour={_cfg.DailyResetHour}";
 
     // =================================================================
@@ -71,33 +73,22 @@ public sealed class ActivityService : IDisposable
             long pid = RpcCodec.PidOf(env.OpId);
             string trace = RpcCodec.TraceOf(env.OpId);
 
-            string month = DateTime.Now.ToString("yyyy-MM");
-            string dayKey = "sign:" + DateTime.Now.ToString("yyyy-MM-dd");
-
-            int mark = _store.TryMarkDaily(pid, dayKey);
-            if (mark < 0)
-            {
-                Interlocked.Increment(ref _dbFail);
-                return Ok(new ResSignIn { Code = ErrorCode.SystemErr, Message = "签到暂不可用" });
-            }
-
-            int days = _store.CountDaily(pid, "sign:" + month);
-
-            if (mark == 0)
-                return Ok(new ResSignIn { Code = ErrorCode.Ok, SignedDays = days, Message = "今天已经签过了" });
-
+            var today = DateTime.Now;
+            string dayKey = "sign:" + today.ToString("yyyy-MM-dd");
             const long coin = 200;
             const int tid = 5009, num = 1;
-
-            // 发奖失败 → 撤销今天的签到标记，返回错误让玩家重试。
-            // 否则就是"标记成功但没拿到奖励"，玩家当天再也签不了。
-            if (!await GrantAsync(pid, coin, tid, num, "sign_in", trace).ConfigureAwait(false))
+            var order = await _orders.ReserveAsync(pid, dayKey,
+                new RpcGrantRewardReq { Coin = coin, Tid = tid, Num = num, Reason = "sign_in" });
+            var result = order == null ? ErrorCode.Ok : await order.DeliverAsync(trace);
+            if (result != ErrorCode.Ok)
             {
                 Interlocked.Increment(ref _rewardFail);
-                if (!_store.UnmarkDaily(pid, dayKey)) Interlocked.Increment(ref _dbFail);
-
-                return Ok(new ResSignIn { Code = ErrorCode.SystemErr, Message = "奖励发放失败，请重试" });
+                return Ok(new ResSignIn { Code = result ?? ErrorCode.Timeout,
+                    Message = result == null ? "奖励待确认" : "奖励未发放，请重试" });
             }
+            int days = _store.CountDaily(pid, "sign:" + today.ToString("yyyy-MM"));
+            if (order == null)
+                return Ok(new ResSignIn { Code = ErrorCode.Ok, SignedDays = days, Message = "今天已经签过了" });
 
             Interlocked.Increment(ref _signIns);
 
@@ -118,23 +109,15 @@ public sealed class ActivityService : IDisposable
 
             string dayKey = "login:" + DateTime.Now.ToString("yyyy-MM-dd");
 
-            int mark = _store.TryMarkDaily(pid, dayKey);
-            if (mark < 0)
-            {
-                Interlocked.Increment(ref _dbFail);
-                return Ok(new ResDailyLogin { Code = ErrorCode.SystemErr, Message = "服务暂不可用" });
-            }
-
-            if (mark == 0) return Ok(new ResDailyLogin { Code = ErrorCode.Ok, Granted = false, Message = "今天已领过" });
-
             const long coin = 100;
-
-            if (!await GrantAsync(pid, coin, 0, 0, "daily_login", trace).ConfigureAwait(false))
+            var order = await _orders.ReserveAsync(pid, dayKey, new RpcGrantRewardReq { Coin = coin, Reason = "daily_login" });
+            if (order == null) return Ok(new ResDailyLogin { Code = ErrorCode.Ok, Granted = false, Message = "今天已领过" });
+            var result = await order.DeliverAsync(trace);
+            if (result != ErrorCode.Ok)
             {
                 Interlocked.Increment(ref _rewardFail);
-                if (!_store.UnmarkDaily(pid, dayKey)) Interlocked.Increment(ref _dbFail);
-
-                return Ok(new ResDailyLogin { Code = ErrorCode.SystemErr, Message = "奖励发放失败，请重试" });
+                return Ok(new ResDailyLogin { Code = result ?? ErrorCode.Timeout,
+                    Message = result == null ? "奖励待确认" : "奖励未发放，请重试" });
             }
 
             Interlocked.Increment(ref _dailyLogins);
@@ -145,35 +128,6 @@ public sealed class ActivityService : IDisposable
         _rpc.Register(RpcMethod.ActivityList, _ => Ok(_cfg.ToRes()));
     }
 
-    /// <summary>
-    /// 发奖：金币 + 物品走 Base 的**一次原子提交**（GrantReward）。
-    /// <para>返回 false = 未确认到账，调用方必须撤销当日标记让玩家重试；不能用 PostAsync（发出即算成功）。</para>
-    /// </summary>
-    private static async Task<bool> GrantAsync(long pid, long coin, int tid, int num, string reason, string trace)
-    {
-        if (coin == 0 && (tid <= 0 || num <= 0)) return true;
-
-        string opId = RpcCodec.MakeOpId(pid, 0, trace ?? "");
-
-        try
-        {
-            var env = await RpcClient.For("base")
-                .CallAsync(RpcMethod.GrantReward,
-                    new RpcGrantRewardReq { Coin = coin, Tid = tid, Num = num, Reason = reason }, opId: opId)
-                .ConfigureAwait(false);
-
-            int code = env?.Payload != null ? RpcCodec.Deserialize<RpcAck>(env.Payload).Code : ErrorCode.SystemErr;
-            if (code == ErrorCode.Ok) return true;
-
-            Log.Warn($"[activity] 发奖失败 pid={pid} code={code} reason={reason}");
-            return false;
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[activity] 发奖异常 pid={pid}: {ex.Message}");
-            return false;
-        }
-    }
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };
 }
 

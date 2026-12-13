@@ -25,7 +25,7 @@ internal static partial class Program
         Check("损坏附件禁止当空信领取", invalid);
         CheckEq("固定价成交扣税", 95L, RpcTradeSettlement.SellerIncome(100));
 
-        // 仅显式提供测试连接串时执行。使用独立空库，预先应用 schema、m3、m4、m13、m14。
+        // 仅显式提供测试连接串时执行。使用独立空库，预先应用 schema、m3 至 m18。
         string cs = Environment.GetEnvironmentVariable("MMO_SELFTEST_MYSQL");
         if (string.IsNullOrWhiteSpace(cs)) return;
         var settings = new MySqlConnectionStringBuilder(cs);
@@ -155,6 +155,64 @@ internal static partial class Program
         Check("商城同事务保留双流水", assets.ApplyReward(buyer, -3, 5005, 1, "shop", "shop") == ErrorCode.Ok &&
             Read($"SELECT COUNT(*) FROM item_log WHERE playerId={buyer} AND traceId='shop'") == 2);
         TestAssetCommands(cs, buyer + 101, Read).GetAwaiter().GetResult();
+        TestRewardOrders(cs, buyer + 102, conn, Read).GetAwaiter().GetResult();
+
+        long lot = id + 200, a = lot + 1, b = lot + 2;
+        writer.Write(new[] { a, b }.Select(pid => DataChange.ForPlayer(new PlayerData
+        {
+            PlayerId = pid, AccountId = pid, Name = "bid" + pid, Coin = 1000
+        })).ToArray());
+        var listing = new Auction { Id = lot, SellerPid = seller, InstanceId = lot + 10, Tid = 5004, Num = 1,
+            Price = 100, Mode = 1, BuyoutPrice = 500, ExpireAt = now + 600 };
+        Check("创建待竞价拍品", db.SaveAuction(listing));
+        RpcEnvelope Bid(long pid, string key, BidSettlement bid) => new()
+        {
+            Method = (int)RpcMethod.CommitBid, CommandId = key, OpId = RpcCodec.MakeOpId(pid, 0, Trace.Next()),
+            Payload = RpcCodec.Serialize(bid)
+        };
+        var initial = new BidSettlement { AuctionId = lot, Price = 100 };
+        var outcomes = Task.WhenAll(assets.ExecuteAsync(Bid(a, "a", initial)), assets.ExecuteAsync(Bid(b, "b", initial)))
+            .GetAwaiter().GetResult();
+        Check("两个并发出价只成功冻结一次", outcomes.All(o => o.Code == 0) &&
+            outcomes.Count(o => RpcCodec.Deserialize<RpcAck>(o.Payload).Code == 0) == 1 &&
+            outcomes.Count(o => RpcCodec.Deserialize<RpcAck>(o.Payload).Code == ErrorCode.AuctionSold) == 1 &&
+            repo.Load(a).Coin + repo.Load(b).Coin == 1900);
+        long prior = Read($"SELECT curBidder FROM auction WHERE id={lot}");
+        long high = prior == a ? b : a;
+        var loser = Bid(high, high == a ? "a" : "b", initial);
+        var staleResult = assets.ExecuteAsync(loser).GetAwaiter().GetResult();
+        Check("抢价失败有确定收据，重复不冻结", staleResult.Code == 0 &&
+            RpcCodec.Deserialize<RpcAck>(staleResult.Payload).Code == ErrorCode.AuctionSold && repo.Load(high).Coin == 1000);
+        var item = goods.Clone();
+        item.ToPid = high;
+        item.InstanceId = listing.InstanceId;
+        item.Id = lot + 1;
+        var sale = new BidSettlement { AuctionId = lot, Price = 500, PreviousCount = 1, PreviousBidder = prior,
+            PreviousBid = 100, SellerMail = new Mail { Id = item.Id, ToPid = seller, Title = "sale", Content = "sale",
+                Coin = 475, CreatedAt = now, ExpireAt = now + 600 }.ToWrite(), BuyerMail = item.ToWrite() };
+        var failed = assets.ExecuteAsync(Bid(high, "broken", sale)).GetAwaiter().GetResult();
+        Check("买断邮件冲突时拍品、余额、退款单一起回滚", failed.Code != 0 &&
+            Read($"SELECT bidCount FROM auction WHERE id={lot}") == 1 && repo.Load(high).Coin == 1000 &&
+            Read($"SELECT COUNT(*) FROM reward_order WHERE commandId='{sale.RefundId}'") == 0);
+        sale.SellerMail.Id = lot;
+        var buyout = Bid(high, "buyout", sale);
+        assets.ExecuteAsync(buyout).GetAwaiter().GetResult();
+        var result = assets.ExecuteAsync(buyout).GetAwaiter().GetResult();
+        Check("买断重放不重复扣款且仅生成两封邮件", result.Code == 0 && repo.Load(high).Coin == 500 &&
+            Read($"SELECT COUNT(*) FROM mail WHERE id IN ({lot},{lot+1})") == 2 &&
+            Read($"SELECT buyerPid FROM auction WHERE id={lot}") == high);
+        using var due = conn.CreateCommand();
+        due.CommandText = $"UPDATE reward_order SET retryAt=0 WHERE commandId='{sale.RefundId}'";
+        due.ExecuteNonQuery();
+        var refund = new RewardOrders(cs).ClaimDueAsync().GetAwaiter().GetResult().Single(o => o.CommandId == sale.RefundId);
+        var command = new RpcEnvelope { Method = (int)RpcMethod.GrantReward, CommandId = refund.CommandId,
+            OpId = RpcCodec.MakeOpId(prior, 0, Trace.Next()), Payload = RpcCodec.Serialize(refund.Request) };
+        using var restarted = new AssetService(repo, data, ItemConfig.Empty);
+        restarted.ExecuteAsync(command).GetAwaiter().GetResult();
+        restarted.ExecuteAsync(command).GetAwaiter().GetResult();
+        long income = new GlobalDb(cs).LoadMails().Single(m => m.Id == lot).Coin;
+        Check("重启恢复上家退款，买家余额、卖家邮件和税款守恒", repo.Load(prior).Coin == 1000 &&
+            income == 475 && repo.Load(a).Coin + repo.Load(b).Coin + income + 25 == 2000);
     }
 
     private sealed class LostAssetReply : IDataWriter, IAssetWriter
@@ -179,7 +237,7 @@ internal static partial class Program
         using var lostData = new DataService(cs, new LostAssetReply(writer));
         using var first = new AssetService(repo, lostData, cfg);
         using var second = new AssetService(repo, data, cfg);
-        var p = new PlayerData { PlayerId = pid, AccountId = pid, Name = "a" + pid, Coin = 100 };
+        var p = new PlayerData { PlayerId = pid, AccountId = pid, Name = "a" + pid, Coin = 100, Exp = 100 };
         p.AddItem(5004, 1, cfg, out var stack);
         writer.Write(new[] { DataChange.ForPlayer(p), DataChange.ForItem(pid, stack) });
         RpcEnvelope Command(string id, RpcMethod method, Mmo.Shared.Protocol.IMessage req) => new()
@@ -187,6 +245,27 @@ internal static partial class Program
             Method = (int)method, CommandId = id, OpId = RpcCodec.MakeOpId(pid, 0, "same-trace"),
             Payload = RpcCodec.Serialize(req)
         };
+        // 同一个在线玩家的击杀与副本交叉，必须基于同一份剩余经验累计。
+        var gain = Command("gain1", RpcMethod.GainExp, new RpcGainExpReq { Exp = 10, Level = 999 });
+        var rewardExp = Command("dungeon", RpcMethod.GrantReward, new RpcGrantRewardReq { Exp = 20, Reason = "dungeon_clear" });
+        var gain2 = Command("gain2", RpcMethod.GainExp, new RpcGainExpReq { Exp = 5 });
+        await second.ExecuteAsync(gain);
+        await second.ExecuteAsync(rewardExp);
+        var progress = await second.ExecuteAsync(gain2);
+        var committed = RpcCodec.Deserialize<RpcProgressResult>(progress.Payload);
+        Check("击杀和副本交叉写入 100+10+20+5=135", progress.Code == 0 && committed.Exp == 135 &&
+            committed.Level == 1 && repo.Load(pid).Exp == 135 && second.Get(pid).Exp == 135);
+        var again = await second.ExecuteAsync(gain);
+        Check("旧击杀回放不覆盖新经验", RpcCodec.Deserialize<RpcProgressResult>(again.Payload).Exp == 110 &&
+            second.Get(pid).Exp == 135);
+        var next = await second.ExecuteAsync(Command("level", RpcMethod.GrantReward, new RpcGrantRewardReq { Exp = 420 }));
+        second.Unload(pid);
+        var reloaded = await second.GetAsync(pid);
+        var spatial = await new BaseService(new MySqlPlayerStore(cs), data).GetSpatialAsync(pid, 1);
+        Check("跨两级重登保留经验余量", next.Code == 0 && reloaded.Level == 3 && reloaded.Exp == 5
+            && spatial.Level == 3 && spatial.Exp == 5);
+        var beforePickup = reloaded.AssetVersion;
+
         var pickup = Command("pick", RpcMethod.PickupGrant, new RpcAddItemReq { Tid = 5004, Num = 2 });
         second.Get(pid);
         var confirmed = await first.ExecuteAsync(pickup);
@@ -203,7 +282,7 @@ internal static partial class Program
         var concurrently = await Task.WhenAll(first.ExecuteAsync(reward), second.ExecuteAsync(reward));
         var after = repo.Load(pid);
         Check("两个 Base 并发提交同一命令只发一次", concurrently.All(x => x.Code == 0)
-            && after.Coin == 70 && after.Bag.CountOf(5004) == 4 && after.AssetVersion == 2);
+            && after.Coin == 70 && after.Bag.CountOf(5004) == 4 && after.AssetVersion == beforePickup + 2);
         Check("相同 trace 不同命令分别记录，单笔保留物品和金币两条流水",
             read($"SELECT COUNT(*) FROM item_log WHERE playerId={pid} AND commandId='reward'") == 2 &&
             read($"SELECT COUNT(*) FROM item_log WHERE playerId={pid} AND commandId='pick'") == 1);

@@ -10,7 +10,7 @@ public static class AssetMethods
     {
         RpcMethod.Equip, RpcMethod.Unequip, RpcMethod.DestroyItem, RpcMethod.EscrowItem,
         RpcMethod.EquipStrengthen, RpcMethod.TradeSettlement, RpcMethod.AddCoin,
-        RpcMethod.AddItem, RpcMethod.GrantReward, RpcMethod.PickupGrant
+        RpcMethod.AddItem, RpcMethod.GrantReward, RpcMethod.PickupGrant, RpcMethod.GainExp, RpcMethod.ShopPurchase, RpcMethod.CommitBid, RpcMethod.RedeemTicket
     });
 
     public static bool IsMutation(RpcMethod method) => System.Linq.Enumerable.Contains(Mutations, method);

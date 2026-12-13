@@ -98,6 +98,11 @@ public sealed partial class GatewayService : IClientDownlink
 
     // ---------------------------------------------------------------- 上行
 
+    private sealed class LimitedRequest : IMessage
+    {
+        public static readonly LimitedRequest Instance = new();
+    }
+
     private void OnFrame(TcpConnection conn, in FrameHeader header, ReadOnlySpan<byte> payload)
     {
         var session = _sessions.GetByConn(conn.Id);
@@ -108,6 +113,16 @@ public sealed partial class GatewayService : IClientDownlink
         if (!session.Limiter.TryTake())
         {
             Metrics.RateLimit();
+            if (session.State < SessionState.InBase ||
+                (!GatewayGlobalMap.ContainsKey(header.MsgId) && header.MsgId != Msg.ReqCast && header.MsgId != Msg.ReqPickup))
+                return;
+            if (!session.RejectionLimiter.TryTake() ||
+                !session.Mailbox.Post(header.MsgId, LimitedRequest.Instance, (int)header.Length))
+            {
+                session.Conn.Close();
+                return;
+            }
+            TryDrain(session);
             return;
         }
 
@@ -230,6 +245,44 @@ public sealed partial class GatewayService : IClientDownlink
             {
                 try
                 {
+                    if (msg is LimitedRequest)
+                    {
+                        long limitedEpoch = session.SessionEpoch;
+                        if (!BusinessLane.IsRealtime(msgId)) await session.Business.Barrier.ConfigureAwait(false);
+                        if (session.Conn.IsClosed || limitedEpoch != session.SessionEpoch ||
+                            _sessions.GetByPlayer(session.PlayerId) != session) continue;
+                        if (msgId == Msg.ReqCast) Send(session, Msg.ResCast, new ResCast { Code = ErrorCode.RateLimited });
+                        else if (msgId == Msg.ReqPickup) Send(session, Msg.ResPickup, new ResPickup { Code = ErrorCode.RateLimited });
+                        else SendError(session, msgId, ErrorCode.RateLimited);
+                        continue;
+                    }
+                    if (session.State == SessionState.InScene && GatewayGlobalMap.ContainsKey(msgId))
+                    {
+                        // 复制循环变量，避免排队任务读取到下一帧的请求或接管后的身份。
+                        uint id = msgId;
+                        var request = msg;
+                        long epoch = session.SessionEpoch;
+                        long deadline = Environment.TickCount64 + 3000;
+                        if (!session.Business.TryPost(async () =>
+                        {
+                            if (session.Conn.IsClosed || epoch != session.SessionEpoch ||
+                                _sessions.GetByPlayer(session.PlayerId) != session) return;
+                            int remaining = (int)(deadline - Environment.TickCount64);
+                            if (remaining <= 0) SendError(session, id, ErrorCode.Timeout);
+                            else await HandleGlobalAsync(session, id, request, remaining).ConfigureAwait(false);
+                        }))
+                        {
+                            Metrics.RateLimit();
+                            // 客户端按消息号等待响应，拒绝也不能越过此前已受理的同类请求。
+                            await session.Business.Barrier.ConfigureAwait(false);
+                            if (!session.Conn.IsClosed && session.SessionEpoch == epoch &&
+                                _sessions.GetByPlayer(session.PlayerId) == session)
+                                SendError(session, id, ErrorCode.RateLimited);
+                        }
+                        continue;
+                    }
+                    if (msgId != InternalFlushMove && !BusinessLane.IsRealtime(msgId))
+                        await session.Business.Barrier.ConfigureAwait(false);
                     await DispatchAsync(session, msgId, msg).ConfigureAwait(false);
                 }
                 catch (Exception ex)
@@ -572,7 +625,9 @@ public sealed partial class GatewayService : IClientDownlink
         // 先把"点移动"时攒下的待发移动刷出去，再施法。
         // 否则移动还在 50ms 合并窗口里，场景会用旧位置做距离校验 → 误判 OutOfRange。
         await FlushPendingMoveAsync(session).ConfigureAwait(false);
-        await _scenes.For(session.SceneHost, session.ScenePort).CastAsync(session.PlayerId, req.SkillId, req.TargetWorldId, session.SceneKey, session.SessionEpoch).ConfigureAwait(false);
+        int code = await _scenes.For(session.SceneHost, session.ScenePort).CastAsync(session.PlayerId, req.SkillId, req.TargetWorldId, session.SceneKey, session.SessionEpoch).ConfigureAwait(false);
+        if (code != ErrorCode.Ok)
+            Send(session, Msg.ResCast, new ResCast { Code = code, SkillId = req.SkillId, TargetWorldId = req.TargetWorldId });
     }
 
     private async Task HandleAttackAsync(Session session, ReqAttack req)
@@ -592,7 +647,9 @@ public sealed partial class GatewayService : IClientDownlink
         }
 
         await FlushPendingMoveAsync(session).ConfigureAwait(false);
-        await _scenes.For(session.SceneHost, session.ScenePort).PickupAsync(session.PlayerId, req.DropWorldId, session.SceneKey, session.SessionEpoch).ConfigureAwait(false);
+        int code = await _scenes.For(session.SceneHost, session.ScenePort).PickupAsync(session.PlayerId, req.DropWorldId, session.SceneKey, session.SessionEpoch).ConfigureAwait(false);
+        if (code != ErrorCode.Ok)
+            Send(session, Msg.ResPickup, new ResPickup { Code = code });
     }
 
     // ---------------------------------------------------------------- 收尾
@@ -891,6 +948,7 @@ public sealed partial class GatewayService : IClientDownlink
     {
         try
         {
+            await s.Business.Barrier.ConfigureAwait(false);
             if (!await PlayerSessions.Live.IsCurrentAsync(s.PlayerId, s.SessionEpoch).ConfigureAwait(false)) return;
             if (_sessions.GetByPlayer(s.PlayerId) != null) return;
             if (s.SceneHost != null)

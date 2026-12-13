@@ -77,6 +77,7 @@ public sealed class BaseRpcClient : IBaseService, IAssetService
             AccountId = r.AccountId,
             Name = r.Name,
             Level = r.Level,
+            Exp = r.Exp,
             Hp = r.Hp,
             MaxHp = r.MaxHp,
             Mp = r.Mp,

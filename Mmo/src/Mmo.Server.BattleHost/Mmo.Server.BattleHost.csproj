@@ -7,6 +7,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Mmo.Shared\Mmo.Shared.csproj" />
     <ProjectReference Include="..\Mmo.Core\Mmo.Core.csproj" />
+    <ProjectReference Include="..\Mmo.Server.Data\Mmo.Server.Data.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="MySqlConnector" Version="2.6.2" />

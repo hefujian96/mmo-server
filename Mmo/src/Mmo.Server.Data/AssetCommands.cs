@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using Mmo.Shared.Protocol;
+using Mmo.Shared.Messages;
 using Mmo.Shared.Rpc;
 using MySqlConnector;
 using ProtoBuf;
@@ -12,6 +13,10 @@ public sealed class AssetBatchWire : IMessage
 {
     [ProtoMember(1)] public AssetReceipt Receipt { get; set; }
     [ProtoMember(2)] public DataChangeWire[] Changes { get; set; } = Array.Empty<DataChangeWire>();
+    [ProtoMember(3)] public RpcShopPurchase Purchase { get; set; }
+    [ProtoMember(4)] public string Trace { get; set; } = "";
+    [ProtoMember(5)] public BidSettlement Bid { get; set; }
+    [ProtoMember(6)] public RpcRedeemTicket Ticket { get; set; }
 }
 
 public interface IAssetWriter
@@ -29,9 +34,35 @@ public sealed partial class MySqlDataWriter : IAssetWriter
             || r.Replay || (r.Code != 0 && batch.Changes.Length != 0))
             throw new ArgumentException("Invalid asset command");
 
-        using var conn = new MySqlConnection(_cs);
-        await conn.OpenAsync();
-        using var tx = await conn.BeginTransactionAsync();
+        var perf = PerfStats.For("mysql", "asset", (RpcMethod)r.Method);
+        try
+        {
+            using var conn = new MySqlConnection(_cs);
+            using (perf?.Measure(PerfStats.Stage.Open)) await conn.OpenAsync();
+            MySqlTransaction transaction;
+            using (perf?.Measure(PerfStats.Stage.Begin)) transaction = await conn.BeginTransactionAsync();
+            using var tx = transaction;
+            AssetReceipt result;
+            try { result = await ApplyAssetAsync(conn, tx, batch, perf); }
+            catch
+            {
+                if (tx.Connection != null)
+                {
+                    try { using (perf?.Measure(PerfStats.Stage.Rollback)) await tx.RollbackAsync(); }
+                    catch (Exception) { /* 保留最初的写入或提交异常 */ }
+                }
+                throw;
+            }
+            perf?.Finish(0);
+            return result;
+        }
+        catch { perf?.Finish(500); throw; }
+    }
+
+    private static async Task<AssetReceipt> ApplyAssetAsync(MySqlConnection conn, MySqlTransaction tx,
+        AssetBatchWire batch, PerfStats.Series perf)
+    {
+        var r = batch.Receipt;
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"INSERT INTO asset_command
@@ -44,11 +75,11 @@ VALUES (@pid,@id,@method,@hash,@code,@payload,@version,UNIX_TIMESTAMP())";
         cmd.Parameters.AddWithValue("@code", r.Code);
         cmd.Parameters.AddWithValue("@payload", r.Result);
         cmd.Parameters.AddWithValue("@version", r.Version);
-        try { await cmd.ExecuteNonQueryAsync(); }
+        try { using (perf?.Measure(PerfStats.Stage.Receipt)) await cmd.ExecuteNonQueryAsync(); }
         catch (MySqlException e) when (e.Number == 1062)
         {
             // 只在命令主键冲突时回放。物品或业务单据的唯一键冲突必须回滚。
-            await tx.RollbackAsync();
+            using (perf?.Measure(PerfStats.Stage.Rollback)) await tx.RollbackAsync();
             return await ReadAsync(conn, r.PlayerId, r.CommandId)
                 ?? throw new InvalidOperationException("Missing asset receipt");
         }
@@ -56,13 +87,42 @@ VALUES (@pid,@id,@method,@hash,@code,@payload,@version,UNIX_TIMESTAMP())";
         // 同一版本只允许一个新命令提交，包括已经裁决的业务拒绝。
         cmd.CommandText = "UPDATE player SET assetVersion=@version WHERE id=@pid AND assetVersion=@expected";
         cmd.Parameters.AddWithValue("@expected", r.Version - 1);
-        if (await cmd.ExecuteNonQueryAsync() != 1)
-            throw new InvalidOperationException($"Asset version conflict pid={r.PlayerId}");
+        using (perf?.Measure(PerfStats.Stage.Version))
+            if (await cmd.ExecuteNonQueryAsync() != 1)
+                throw new InvalidOperationException($"Asset version conflict pid={r.PlayerId}");
 
-        var changes = Array.ConvertAll(batch.Changes, DataWireConvert.FromWire);
-        if (Apply(conn, tx, changes, r.CommandId) != changes.Length) throw new InvalidOperationException("Incomplete asset batch");
-        await tx.CommitAsync();
+        using (perf?.Measure(PerfStats.Stage.Apply))
+        {
+            if (r.CommandId.StartsWith("rw-", StringComparison.Ordinal))
+                await RewardOrders.CompleteAsync(conn, tx, r);
+            if ((RpcMethod)r.Method == RpcMethod.RedeemTicket && r.Code == 0)
+                await RedeemTicketAsync(conn, tx, batch);
+            if ((RpcMethod)r.Method == RpcMethod.CommitBid && r.Code == 0)
+                await CommitBidAsync(conn, tx, batch);
+            if ((RpcMethod)r.Method == RpcMethod.ShopPurchase && r.Code == 0)
+                await CommitPurchaseAsync(conn, tx, batch);
+            var changes = r.Code == 0 ? Array.ConvertAll(batch.Changes, DataWireConvert.FromWire) : Array.Empty<DataChange>();
+            if (Apply(conn, tx, changes, r.CommandId) != changes.Length) throw new InvalidOperationException("Incomplete asset batch");
+        }
+        using (perf?.Measure(PerfStats.Stage.Commit)) await tx.CommitAsync();
         return r;
+    }
+
+    // 在业务表的条件检查失败后提交明确的拒绝收据，外层不会应用本次资产草稿。
+    private static async Task RejectAsync(MySqlConnection conn, MySqlTransaction tx, AssetReceipt r,
+        int code, IMessage reply)
+    {
+        r.Code = code;
+        r.Result = RpcCodec.Serialize(reply);
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"UPDATE asset_command SET resultCode=@code,resultPayload=@reply
+WHERE playerId=@pid AND commandId=@id";
+        cmd.Parameters.AddWithValue("@pid", r.PlayerId);
+        cmd.Parameters.AddWithValue("@id", r.CommandId);
+        cmd.Parameters.AddWithValue("@code", code);
+        cmd.Parameters.AddWithValue("@reply", r.Result);
+        if (await cmd.ExecuteNonQueryAsync() != 1) throw new InvalidOperationException("Missing asset receipt");
     }
 
     internal static async Task<AssetReceipt> FindCommandAsync(string cs, long pid, string id)

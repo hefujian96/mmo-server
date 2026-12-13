@@ -192,6 +192,9 @@ public enum RpcMethod : int
     TradeSettlement = 1023,
     AssetResult = 1024,
     PickupGrant = 1025,
+    ShopPurchase = 1026,
+    CommitBid = 1027,
+    RedeemTicket = 1028,
 
     // ---- Scene----
     EnterScene = 2001,
@@ -212,6 +215,7 @@ public enum RpcMethod : int
     DataWriteBatch = 3001,
     DataSettleBatch = 3002,
     DataAssetCommand = 3003,
+    DataReservePickup = 3004,
 
     /// <summary>场景 → 网关：反向批量推送。</summary>
     GatewayPush = 2100,
@@ -402,8 +406,11 @@ public sealed class RpcServer : IDisposable
     public int Port => _port;
     public int MethodCount => _handlers.Count + _asyncHandlers.Count;
 
-    public RpcServer(string service, int port)
+    private readonly PlayerSessions _sessions;
+
+    public RpcServer(string service, int port, PlayerSessions sessions = null)
     {
+        _sessions = sessions;
         _service = service;
         _port = port;
         _codec = new ProtobufNetCodec(_registry);
@@ -512,6 +519,10 @@ public sealed class RpcServer : IDisposable
     /// <summary>有序车道诊断（车道数/投递/执行/失败/拒绝/最大队列）。</summary>
     public string LaneStats => _lanes.Stats;
 
+    /// <summary>缓存回收也走对应玩家的车道，避免在写事务等待确认时卸载该玩家。</summary>
+    public bool TryMaintenance(long pid, Action action)
+        => _lanes.Post(pid, () => { action(); return Task.CompletedTask; });
+
     /// <summary>
     /// 按 key（playerId）有序派发。**同一个玩家的请求严格串行、按到达顺序执行**。
     /// <para>
@@ -530,7 +541,9 @@ public sealed class RpcServer : IDisposable
 
         bool control = (RpcMethod)req.Method is RpcMethod.Offline or RpcMethod.LeaveScene
             or RpcMethod.SavePosition or RpcMethod.AssetResult or RpcMethod.LineRelease;
-        return _lanes.Post(key, () => ExecuteAsync(socket, req, ct, queuedAt), req.Payload?.Length ?? 0, control);
+        bool accepted = _lanes.Post(key, () => ExecuteAsync(socket, req, ct, queuedAt), req.Payload?.Length ?? 0, control);
+        if (!accepted) PerfStats.For("server", _service, (RpcMethod)req.Method)?.Finish(503);
+        return accepted;
     }
 
     private async Task ExecuteAsync(Socket socket, RpcEnvelope req, CancellationToken ct, long queuedAt)
@@ -538,29 +551,38 @@ public sealed class RpcServer : IDisposable
         long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         Interlocked.Increment(ref _dispatchCount);
         Interlocked.Add(ref _queueTicks, startedAt - queuedAt);
+        var perf = PerfStats.For("server", _service, (RpcMethod)req.Method);
+        perf?.Observe(PerfStats.Stage.Queue, queuedAt, startedAt);
 
         // 下线和释放预占即使迟到也应按会话版本处理。
         if (req.QueueBudgetMs > 0 && (RpcMethod)req.Method is not (RpcMethod.Offline or RpcMethod.LeaveScene or RpcMethod.LineRelease)
             && System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt, startedAt).TotalMilliseconds >= req.QueueBudgetMs)
         {
+            perf?.Finish(504);
             if (!req.OneWay) await ReplyAsync(socket, req, new RpcEnvelope { Code = 504, Error = "Expired in queue" }, ct)
                 .ConfigureAwait(false);
             return;
         }
 
-        // 单向请求：只执行，不回包。
-        // 移动/施法/攻击/拾取/设目标/心跳/背压都是这种：调用方只关心"到达顺序"，
-        // 以前每个请求都要回一个空 ack（序列化 + 一次 syscall），1 万 CCU 时约 4 万次/秒。
-        if (req.OneWay)
+        // 单向请求只统计排队和执行，不生成回包样本。
+        if (req.OneWay) Interlocked.Increment(ref _oneWayCount);
+        RpcEnvelope resp;
+        try
         {
-            Interlocked.Increment(ref _oneWayCount);
-            try { await HandleAsync(req).ConfigureAwait(false); }
-            catch (Exception ex) { RpcLog.Error($"[rpc] 单向处理失败 {req.Method}", ex); }
+            using (perf?.Measure(PerfStats.Stage.Handle))
+                resp = await HandleAsync(req).ConfigureAwait(false);
+            perf?.Finish(resp?.Code ?? 0);
+        }
+        catch (Exception ex)
+        {
+            perf?.Finish(500);
+            if (!req.OneWay) throw;
+            RpcLog.Error($"[rpc] 单向处理失败 {req.Method}", ex);
             return;
         }
-
-        var resp = await HandleAsync(req).ConfigureAwait(false);
-        await ReplyAsync(socket, req, resp, ct).ConfigureAwait(false);
+        if (!req.OneWay)
+            using (perf?.Measure(PerfStats.Stage.Reply))
+                await ReplyAsync(socket, req, resp, ct).ConfigureAwait(false);
     }
 
     private async Task ReplyAsync(Socket socket, RpcEnvelope req, RpcEnvelope resp, CancellationToken ct)
@@ -589,6 +611,24 @@ public sealed class RpcServer : IDisposable
 
     private async Task<RpcEnvelope> HandleAsync(RpcEnvelope req)
     {
+        // 网关转发携带账号与角色。选角创建纪元，进图由场景单独校验线路。
+        // 已受理的跨服结算没有客户端账号，不因玩家离线或顶号而中断。
+        if (RpcCodec.AccOf(req.OpId) > 0 && RpcCodec.PidOf(req.OpId) > 0 &&
+            (RpcMethod)req.Method is not (RpcMethod.SelectPlayer or RpcMethod.EnterScene))
+        {
+            try
+            {
+                if (req.SessionEpoch <= 0 || !await (_sessions ?? PlayerSessions.Live)
+                    .IsCurrentAsync(RpcCodec.PidOf(req.OpId), req.SessionEpoch).ConfigureAwait(false))
+                    return new RpcEnvelope { Code = Common.ErrorCode.AlreadyOnline, Error = "Stale session" };
+            }
+            catch (Exception ex)
+            {
+                RpcLog.Error("[rpc] 会话校验不可用", ex);
+                return new RpcEnvelope { Code = 503, Error = "Session validation unavailable" };
+            }
+        }
+
         // 幂等缓存只对**声明了 Idempotent** 的请求启用（以前是"带 OpId 就缓存"）：
         // 高频单向/非幂等请求（移动、施法、推送）不再拼字符串、不再抢 _opLock。
         // key 必须包含 Method——同一个 OpId 用在不同方法上不能互相命中

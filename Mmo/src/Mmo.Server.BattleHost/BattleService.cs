@@ -139,8 +139,12 @@ public sealed class BattleService : IDisposable
         int delta = win ? WinDelta : LoseDelta;
 
         // ③ 原子相对更新（并发/多实例下不丢更新），并读回新分
-        var (ok, newScore, _, _) = _db.ApplyResult(pid, delta, win);
-        if (!ok) Interlocked.Increment(ref _dbFail);
+        var (ok, newScore, _, _) = _db.ApplyResult(pid, delta, win, WinCoin, out var reward);
+        if (!ok)
+        {
+            Interlocked.Increment(ref _dbFail);
+            return Ok(new ResArenaResult { Code = ErrorCode.SystemErr, Message = "挑战结果待核对" });
+        }
         _db.AddRecord(pid, req.TargetPid, win, delta,
             $"{(win ? "胜" : "负")} vs {op.Value.name}(战力 {opPower}) 我的战力 {myPower}");
 
@@ -154,13 +158,12 @@ public sealed class BattleService : IDisposable
 
         if (win)
         {
-            coin = WinCoin;
-
-            // 胜场奖励：失败重试一次；仍失败就记 Error + 计数（可凭 trace 人工补发）
-            if (!await GrantWinCoinAsync(pid, coin, trace).ConfigureAwait(false))
+            var result = await reward.DeliverAsync(trace);
+            if (result == ErrorCode.Ok) coin = WinCoin;
+            else
             {
                 Interlocked.Increment(ref _rewardFail);
-                message = "奖励发放失败，可联系客服补发";
+                message = result == null ? "胜场奖励待确认" : "胜场奖励发放失败";
             }
         }
 
@@ -233,36 +236,6 @@ public sealed class BattleService : IDisposable
             Log.Warn($"[battle] 查战力失败 pid={pid}: {ex.Message}");
             return null;
         }
-    }
-
-    /// <summary>发胜场金币：失败重试一次；仍失败返回 false（调用方计数 + 记 Error）。</summary>
-    private static async Task<bool> GrantWinCoinAsync(long pid, long coin, string trace)
-    {
-        if (coin <= 0) return true;
-
-        string opId = RpcCodec.MakeOpId(pid, 0, trace ?? "");
-
-        for (int attempt = 0; attempt < 2; attempt++)
-        {
-            try
-            {
-                var env = await RpcClient.For("base")
-                    .CallAsync(RpcMethod.AddCoin, new RpcAddCoinReq { Delta = coin, Reason = "arena_win" }, opId: opId)
-                    .ConfigureAwait(false);
-
-                int code = env?.Payload != null ? RpcCodec.Deserialize<RpcAck>(env.Payload).Code : ErrorCode.SystemErr;
-                if (code == ErrorCode.Ok) return true;
-
-                Log.Warn($"[battle] 发奖返回 code={code}（第 {attempt + 1} 次）pid={pid}");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"[battle] 发奖异常（第 {attempt + 1} 次）pid={pid}: {ex.Message}");
-            }
-        }
-
-        Log.Error($"[battle] 胜场奖励发放失败 pid={pid} coin={coin} trace={trace} —— 需人工补发");
-        return false;
     }
 
     private static RpcEnvelope Ok(IMessage msg) => new() { Code = 0, Payload = RpcCodec.Serialize(msg) };

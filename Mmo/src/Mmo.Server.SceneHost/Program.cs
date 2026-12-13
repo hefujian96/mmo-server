@@ -55,50 +55,48 @@ internal static class Program
     private static BaseEgress _baseEgress;
     private static volatile bool _shuttingDown;
 
-    private static Task<PickupOutcome?> BeginPickup(PickupOrder order)
+    private static Task<T> EnqueueResult<T>(Func<Task<T>> run)
     {
-        var completion = new TaskCompletionSource<PickupOutcome?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         bool accepted = _baseEgress.Post(async () =>
         {
-            PickupOutcome? outcome = null;
-            try { outcome = await SubmitPickupAsync(order); }
+            T outcome = default;
+            try { outcome = await run(); }
             finally { completion.TrySetResult(outcome); }
         });
         return accepted ? completion.Task : null;
     }
 
-    private static async Task<PickupOutcome?> SubmitPickupAsync(PickupOrder order)
+    private static Task<PickupOutcome?> BeginPickup(PickupOrder order) => EnqueueResult<PickupOutcome?>(async () =>
     {
-        var client = RpcClient.For("base");
-        var op = RpcCodec.MakeOpId(order.PlayerId, 0, order.CommandId);
-        var request = new RpcAddItemReq { Tid = order.Tid, Num = order.Num, Reason = "monster_drop" };
-        if (order.Retry)
+        string op = RpcCodec.MakeOpId(order.PlayerId, 0, Trace.Next());
+        RpcEnvelope response;
+        if (order.CommandId.StartsWith("rw-pick-", StringComparison.Ordinal))
         {
-            var query = await client.CallAsync(RpcMethod.AssetResult, new RpcAck(), 2000,
+            var request = new RpcGrantRewardReq { Tid = order.Tid, Num = order.Num, Reason = "monster_drop" };
+            var reserved = await RpcClient.For("data").CallAsync(RpcMethod.DataReservePickup, request, 1500,
                 opId: op, commandId: order.CommandId);
-            if (query.Code == 0)
-            {
-                var r = RpcCodec.Deserialize<AssetReceipt>(query.Payload);
-                var hash = System.Security.Cryptography.SHA256.HashData(RpcCodec.Serialize(request));
-                if (r.PlayerId != order.PlayerId || r.CommandId != order.CommandId
-                    || r.Method != (int)RpcMethod.PickupGrant || !hash.AsSpan().SequenceEqual(r.RequestHash))
-                {
-                    Log.Error($"[pickup] 命令冲突 pid={order.PlayerId} cmd={order.CommandId}");
-                    return null;
-                }
-                var recorded = RpcCodec.Deserialize<RpcAck>(r.Result);
-                return new PickupOutcome(recorded.Code, recorded.InstanceId);
-            }
-            // 查无记录时旧事务仍可能在执行，重发必须沿用原命令号。
-            if (query.Code != 404) return null;
+            if (reserved.Code != 0) return null;
+            response = await RpcClient.For("base").SubmitAsync(RpcMethod.GrantReward, request, op,
+                order.CommandId, order.Retry, 2000);
         }
-
-        var response = await client.CallAsync(RpcMethod.PickupGrant, request, 2000,
-            opId: op, commandId: order.CommandId);
+        else
+        {
+            var request = new RpcAddItemReq { Tid = order.Tid, Num = order.Num, Reason = "monster_drop" };
+            response = await RpcClient.For("base").SubmitAsync(RpcMethod.PickupGrant, request, op,
+                order.CommandId, order.Retry, 2000);
+        }
         if (response.Code != 0) return null;
         var ack = RpcCodec.Deserialize<RpcAck>(response.Payload);
         return new PickupOutcome(ack.Code, ack.InstanceId);
-    }
+    });
+
+    private static Task<RpcProgressResult> BeginExperience(ExperienceOrder order) => EnqueueResult(async () =>
+    {
+        var response = await RpcClient.For("base").SubmitAsync(RpcMethod.GainExp, new RpcGainExpReq { Exp = order.Exp },
+            RpcCodec.MakeOpId(order.PlayerId, 0, order.CommandId), order.CommandId, order.Retry, 2000);
+        return response.Code == 0 ? RpcCodec.Deserialize<RpcProgressResult>(response.Payload) : null;
+    });
 
     private static string _advertiseHost;
     private static int _scenePort;
@@ -120,6 +118,8 @@ internal static class Program
         Log.Info("================ Scene 启动 ================");
 
         ItemIdGen.Configure(2);
+        var itemsPath = ItemConfig.FindDefaultFile(baseDir);
+        if (itemsPath != null) ItemConfig.Current = ItemConfig.LoadFromFile(itemsPath) ?? ItemConfig.Empty;
 
         var cfgPath = CombatConfig.FindDefaultFile(baseDir);
         if (cfgPath != null)
@@ -154,10 +154,7 @@ internal static class Program
 
             svc.OnRoute = _downlink.SetRoute;
 
-            scene.OnPlayerGainExp = (pid, exp, level, levelUp) =>
-                _baseEgress.Post(() => RpcClient.For("base").CallAsync(RpcMethod.GainExp,
-                    new RpcGainExpReq { Exp = exp, Level = level }, 2000, true,
-                    RpcCodec.MakeOpId(pid, 0, Trace.Next())));
+            scene.BeginExperience = BeginExperience;
 
             scene.BeginPickup = BeginPickup;
 
@@ -165,12 +162,14 @@ internal static class Program
                 _baseEgress.Post(async () =>
                 {
                     if (!await PlayerSessions.Live.ReleaseRouteAsync(pid, epoch).ConfigureAwait(false)) return;
-                    await RpcClient.For("base").CallAsync(RpcMethod.SavePosition,
+                    var saved = await RpcClient.For("base").CallAsync(RpcMethod.SavePosition,
                         new RpcSavePosReq { MapId = map, X = x, Z = z }, 2000, true,
                         RpcCodec.MakeOpId(pid, 0, Trace.Next()), sessionEpoch: epoch).ConfigureAwait(false);
-                    await RpcClient.For("base").CallAsync(RpcMethod.Offline,
+                    var offline = await RpcClient.For("base").CallAsync(RpcMethod.Offline,
                         new RpcOfflineReq { PlayerId = pid }, 2000, true,
                         RpcCodec.MakeOpId(pid, 0, Trace.Next()), sessionEpoch: epoch).ConfigureAwait(false);
+                    if (saved.Code != 0 || offline.Code != 0)
+                        throw new InvalidOperationException($"离线回包异常 pid={pid} save={saved.Code} offline={offline.Code}");
                 });
 
             _scenes[key] = new SceneEntry
@@ -259,7 +258,7 @@ internal static class Program
                     foreach (var line in _downlink.ProfileLines(total)) Log.Info(line);
 
                     foreach (var e in _scenes.Values)
-                        Log.Info($"[frame] map={e.MapId} line={e.LineId} {e.Scene.FrameProfile()}");
+                        Log.Info($"[frame] map={e.MapId} line={e.LineId} {e.Scene.Performance.ReadAndReset()} {e.Scene.FrameProfile()}");
 
                     Log.Info($"[rpc] {_rpc.Stats}");
                     Log.Info($"[egress] {_baseEgress.Stats}");
@@ -321,8 +320,13 @@ internal static class Program
         // ① 先摘线路：网关立刻停止把新玩家分配到本进程（不等 15s TTL）
         try { UnregisterLinesAsync().GetAwaiter().GetResult(); } catch (Exception ex) { Log.Warn($"[line] 摘除线路失败：{ex.Message}"); }
 
-        // ② 停止接收与帧循环：此后没有新的业务变更
+        // ② 封闭入口，让 looper 继续消费已入队的指令与在途回执，再提交在线角色的位置。
         try { _rpc?.Dispose(); } catch { }
+        var scenes = _scenes.Values.Select(e => e.Scene).ToArray();
+        var drained = Task.WhenAll(scenes.Select(s => s.BeginDrain()));
+        if (!drained.Wait(TimeSpan.FromSeconds(12)))
+            foreach (var scene in scenes)
+                if (!scene.Drained) Log.Error($"[scene] 排空超时 {scene.Name} {scene.DrainStatus}");
         try { _scheduler?.Dispose(); } catch { }
 
         // ③ 排空场景 → Base 的关键回调（经验/位置/拾取），最多等 5 秒
@@ -330,7 +334,7 @@ internal static class Program
         {
             int left = _baseEgress.StopAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
             if (left > 0) Log.Error($"[scene] BaseEgress 未排空，剩余 {left} 条（停服丢失风险）");
-            else Log.Info("[scene] BaseEgress 已排空");
+            else Log.Info($"[scene] BaseEgress 已排空 {_baseEgress.Stats}");
         }
         catch (Exception ex) { Log.Warn($"[scene] 排空 BaseEgress 失败：{ex.Message}"); }
 
@@ -391,6 +395,7 @@ internal static class Program
                 AccountId = req.AccountId,
                 Name = req.Name,
                 Level = req.Level,
+                Exp = req.Exp,
                 Hp = req.Hp,
                 MaxHp = req.MaxHp,
                 Mp = req.Mp,
@@ -435,8 +440,7 @@ internal static class Program
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcCastReq>(env.Payload);
-            Resolve(env).Cast(pid, req.SkillId, req.TargetWorldId, env.SceneKey, env.SessionEpoch);
-            return Ack();
+            return Resolve(env).TryCast(pid, req.SkillId, req.TargetWorldId, env.SceneKey, env.SessionEpoch) ? Ack() : new RpcEnvelope { Code = 503, Error = "scene busy" };
         });
 
         _rpc.Register(RpcMethod.MeleeAttack, env =>
@@ -451,8 +455,7 @@ internal static class Program
         {
             long pid = RpcCodec.PidOf(env.OpId);
             var req = RpcCodec.Deserialize<RpcTargetReq>(env.Payload);
-            Resolve(env).Pickup(pid, req.TargetWorldId, env.SceneKey, env.SessionEpoch);
-            return Ack();
+            return Resolve(env).TryPickup(pid, req.TargetWorldId, env.SceneKey, env.SessionEpoch) ? Ack() : new RpcEnvelope { Code = 503, Error = "scene busy" };
         });
 
         _rpc.Register(RpcMethod.SetTargetId, env =>

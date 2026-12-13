@@ -9,8 +9,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Mmo.Core.Actor;
 using Mmo.Core.Timing;
+using Mmo.Game.Items;
 using Mmo.Server.Data;
 using Mmo.Server.Scene;
+using Mmo.Server.Gateway.Sessions;
 using Mmo.Shared.Common;
 using Mmo.Shared.Concurrency;
 using Mmo.Shared.Contracts;
@@ -26,6 +28,58 @@ internal static partial class Program
 
     private static async Task TestRpcLimits()
     {
+        var player = new PlayerData { Coin = 100 };
+        static long AllocatedPerClone(PlayerData original, bool scalar)
+        {
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 64; i++)
+                GC.KeepAlive(scalar ? original.CloneForScalarChange() : original.CloneForAssets());
+            return (GC.GetAllocatedBytesForCurrentThread() - start) / 64;
+        }
+        _ = player.CloneForAssets();
+        _ = player.CloneForScalarChange();
+        long emptyFullCopy = AllocatedPerClone(player, false), emptyScalar = AllocatedPerClone(player, true);
+        for (int i = 1; i <= player.Bag.Capacity; i++)
+            player.Bag.Restore(new ItemInstance { Id = i, Tid = 5004, Num = 1 });
+        long fullCopy = AllocatedPerClone(player, false), fullScalar = AllocatedPerClone(player, true);
+        Console.WriteLine($"[alloc] bytes/clone empty={emptyFullCopy}/{emptyScalar} full={fullCopy}/{fullScalar}");
+        var change = player.CloneForScalarChange();
+        change.Coin -= 50;
+        var inventory = player.CloneForAssets();
+        inventory.Bag.Get(1).Num++;
+        Check("满包标量草稿分配下降，金币和物品草稿不污染原值", fullCopy > 10 * fullScalar &&
+            emptyFullCopy > emptyScalar && player.Coin == 100 && player.Bag.Get(1).Num == 1);
+        var window = new Mmo.Core.Diagnostics.FrameWindow();
+        for (int i = 1; i <= 100; i++)
+            window.Observe(TimeSpan.FromMilliseconds(i <= 95 ? 50 : 51), i, 1024);
+        string line = window.ReadAndReset();
+        Check("帧分位区分 50ms 边界且窗口不累计", line.Contains("frames=100 p95ms=50 p99ms=51 over50=5") &&
+            line.Contains("inboxMax=100 bytesPerFrame=1024") && window.ReadAndReset() == "frames=0");
+        var stats = new PerfStats.Series();
+        Parallel.For(0, 100, i =>
+        {
+            stats.Observe(PerfStats.Stage.Queue, 0, i < 95 ? 0 : System.Diagnostics.Stopwatch.Frequency / 1000);
+            stats.Finish(i == 1 ? 503 : i == 2 ? 504 : 0);
+        });
+        var report = stats.Snapshot();
+        Check("并发统计分位与超时拒绝互斥", report.Contains("n=100 timeout=1 reject=1 failed=0") &&
+            report.Contains("Queue[100]=1/1/1024"));
+        var business = new BusinessLane();
+        var shop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new List<int>();
+        business.TryPost(async () => { await shop.Task; seen.Add(1); });
+        business.TryPost(() => { seen.Add(2); return Task.CompletedTask; });
+        for (int i = 2; i < BusinessLane.Limit; i++) business.TryPost(() => Task.CompletedTask);
+        Check("慢商城期间战斗输入不等待业务，切图需要屏障", !business.Barrier.IsCompleted &&
+            BusinessLane.IsRealtime(Msg.ReqCast) && BusinessLane.IsRealtime(Msg.ReqMoveTo) &&
+            !BusinessLane.IsRealtime(Msg.ReqEnterScene) && !business.TryPost(() => Task.CompletedTask));
+        shop.SetResult(true);
+        await business.Barrier.WaitAsync(TimeSpan.FromSeconds(2));
+        Check("普通业务串行并释放容量", seen.SequenceEqual(new[] { 1, 2 }) && business.Pending == 0);
+        var mailbox = new SessionMailbox();
+        Check("邮箱限制字节且取出后释放", mailbox.Post(1, null, 512 * 1024) && !mailbox.Post(2, null, 1)
+            && mailbox.TryDequeue(out _, out _) && mailbox.QueuedBytes == 0);
+
         var lanes = new OrderedLanes(perLane: 1, total: 2, controlReserve: 1, byteLimit: 8);
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var order = new List<int>();
@@ -106,6 +160,27 @@ internal static partial class Program
             return RpcCodec.Deserialize<ResPickup>(x.Body.AsSpan(0, x.BodyLen).ToArray());
         }
         Enter(10);
+        var players = (Dictionary<long, Mmo.Game.Players.PlayerEntity>)typeof(WorldScene)
+            .GetField("_players", PrivateInstance).GetValue(world);
+        var player = players[9];
+        var expOrders = new List<ExperienceOrder>();
+        world.BeginExperience = order =>
+        {
+            expOrders.Add(order);
+            return Task.FromResult(expOrders.Count == 1 ? null :
+                new RpcProgressResult { Level = 2, Exp = expOrders.Count == 2 ? 2 : 9 });
+        };
+        Invoke("GrantExp", player, 152);
+        Invoke("ResolveExperience", 0L);
+        Invoke("GrantExp", player, 7);
+        Check("回包未知时不提前升级", player.Level == 1 && world.PendingExperienceCount == 1);
+        Invoke("ResolveExperience", 300L);
+        Invoke("ResolveExperience", 301L);
+        Check("击杀重试使用原金额，新增经验另行提交", expOrders.Count == 3 && expOrders[1].Retry
+            && expOrders[0].CommandId == expOrders[1].CommandId && expOrders[1].Exp == 152
+            && expOrders[2].Exp == 7 && expOrders[2].CommandId != expOrders[1].CommandId
+            && player.Level == 2 && player.Exp == 9 && world.PendingExperienceCount == 0);
+
         long id = Spawn();
         Pickup(id);
         Check("出口满时保留掉落", Last().Code == ErrorCode.RateLimited && world.DropCount == 1 && world.PendingPickupCount == 0);
@@ -136,6 +211,23 @@ internal static partial class Program
         Enter(11);
         Invoke("ResolvePickups", now + 30200);
         Check("接管后旧拾取结果只结算不发给新会话", world.DropCount == 0 && queued.Count(it => it.MsgId == Msg.ResPickup) == before);
+
+        int saves = 0;
+        world.OnPlayerLeft = (_, _, _, _, _) => ++saves > 1;
+        pending = new TaskCompletionSource<PickupOutcome?>();
+        service.Pickup(9, Spawn(), 17, 11);
+        Pump();
+        var drained = world.BeginDrain();
+        world.Tick(now + 30300);
+        Check("封闭地图邮箱时施法和拾取均显式拒绝", !service.TryCast(9, 1, 2, 17, 11) &&
+            !service.TryPickup(9, 1, 17, 11));
+        Check("停服封闭入口但等待在途回执", !world.Post(new SceneMessage(SceneMsgKind.Touch, 9, null, 11)) &&
+            !drained.IsCompleted && saves == 0);
+        pending.SetResult(new PickupOutcome(0, 789));
+        world.Tick(now + 30400);
+        Check("最后保存位置出口满时不提前宣布完成", world.DropCount == 0 && !drained.IsCompleted && saves == 1);
+        world.Tick(now + 30500);
+        Check("停服处理完成后才释放帧循环", drained.IsCompleted && saves == 2);
     }
     private static void TestVersionedProgress()
     {

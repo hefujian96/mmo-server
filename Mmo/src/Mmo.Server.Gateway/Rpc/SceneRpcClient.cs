@@ -47,6 +47,7 @@ public sealed class SceneRpcClient : ISceneService
             AccountId = s.AccountId,
             Name = s.Name,
             Level = s.Level,
+            Exp = s.Exp,
             Hp = s.Hp,
             MaxHp = s.MaxHp,
             Mp = s.Mp,
@@ -101,30 +102,35 @@ public sealed class SceneRpcClient : ISceneService
     public void Pickup(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0)
         => Fire(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey, sessionEpoch);
 
-    // ---- 有序版本（单向）----
-    //
-    // 在调用方线程上 await 到**整帧写进 socket** 为止，不再等场景回包。
-    // 调用方（网关会话消费者）按队列顺序逐条 await，TCP 字节序就是到达顺序，
-    // 场景侧再按 playerId 的车道串行 —— 顺序保证不变，但省掉了每个请求一个空 ack。
-
+    // 移动、普攻仍按序单向投递。施法、拾取等待邮箱受理结果，最终业务回包由地图发送。
     public Task MoveToAsync(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0)
         => CallOrdered(RpcMethod.MoveTo, new RpcMoveReq { X = x, Z = z }, playerId, sceneKey, sessionEpoch);
 
-    public Task CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
-        => CallOrdered(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId, sceneKey, sessionEpoch);
+    public Task<int> CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => AdmitAsync(RpcMethod.CastSkill, new RpcCastReq { SkillId = skillId, TargetWorldId = targetWorldId }, playerId, sceneKey, sessionEpoch);
 
     public Task AttackAsync(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0)
         => CallOrdered(RpcMethod.MeleeAttack, new RpcTargetReq { TargetWorldId = targetWorldId }, playerId, sceneKey, sessionEpoch);
 
-    public Task PickupAsync(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0)
-        => CallOrdered(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey, sessionEpoch);
+    public Task<int> PickupAsync(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0)
+        => AdmitAsync(RpcMethod.PickupDrop, new RpcTargetReq { TargetWorldId = dropWorldId }, playerId, sceneKey, sessionEpoch);
+
+    private async Task<int> AdmitAsync(RpcMethod method, IMessage req, long pid, long sceneKey, long epoch)
+    {
+        var response = await _client.CallAsync(method, req, TimeoutMs,
+            opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()), sceneKey: sceneKey, sessionEpoch: epoch);
+        if (response.Code == 0) return ErrorCode.Ok;
+        Metrics.RateLimit();
+        return response.Code == 503 ? ErrorCode.RateLimited : ErrorCode.Timeout;
+    }
 
     private async Task CallOrdered(RpcMethod method, IMessage req, long pid, long sceneKey, long sessionEpoch)
     {
         try
         {
-            await _client.PostAsync(method, req, TimeoutMs,
+            bool sent = await _client.PostAsync(method, req, TimeoutMs,
                 opId: RpcCodec.MakeOpId(pid, 0, Trace.Next()), sceneKey: sceneKey, sessionEpoch: sessionEpoch).ConfigureAwait(false);
+            if (!sent) Metrics.RateLimit();
         }
         catch (Exception ex)
         {

@@ -13,6 +13,7 @@ public sealed class SpatialSnapshot
     public long AccountId;
     public string Name;
     public int Level;
+    public long Exp;
     public int Hp;
     public int MaxHp;
     public int Mp;
@@ -87,13 +88,13 @@ public interface ISceneService
     Task MoveToAsync(long playerId, float x, float z, long sceneKey = 0, long sessionEpoch = 0) { MoveTo(playerId, x, z, sceneKey, sessionEpoch); return Task.CompletedTask; }
 
     /// <summary>施法（有序版本）。</summary>
-    Task CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0) { Cast(playerId, skillId, targetWorldId, sceneKey, sessionEpoch); return Task.CompletedTask; }
+    Task<int> CastAsync(long playerId, int skillId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0) { Cast(playerId, skillId, targetWorldId, sceneKey, sessionEpoch); return Task.FromResult(0); }
 
     /// <summary>普通攻击（有序版本）。</summary>
     Task AttackAsync(long playerId, long targetWorldId, long sceneKey = 0, long sessionEpoch = 0) { Attack(playerId, targetWorldId, sceneKey, sessionEpoch); return Task.CompletedTask; }
 
     /// <summary>拾取（有序版本）。</summary>
-    Task PickupAsync(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0) { Pickup(playerId, dropWorldId, sceneKey, sessionEpoch); return Task.CompletedTask; }
+    Task<int> PickupAsync(long playerId, long dropWorldId, long sceneKey = 0, long sessionEpoch = 0) { Pickup(playerId, dropWorldId, sceneKey, sessionEpoch); return Task.FromResult(0); }
 
     // ---- 战斗 ----
 

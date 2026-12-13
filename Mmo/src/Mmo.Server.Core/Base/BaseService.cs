@@ -19,9 +19,6 @@ public sealed class BaseService : IBaseService
     private readonly IPlayerStore _store;
     private readonly DataService _data;
 
-    /// <summary>经验是"读-改-写"，同一玩家的并发请求需要串行。</summary>
-    private readonly ConcurrentDictionary<long, object> _gates = new();
-
     /// <summary>
     /// 短 TTL 的玩家档案缓存。
     /// <para>
@@ -44,17 +41,6 @@ public sealed class BaseService : IBaseService
             return hit.rec;
 
         var p = await _store.GetPlayerAsync(playerId).ConfigureAwait(false);
-        if (p != null) _recent[playerId] = (p, NowMs() + RecentTtlMs);
-        return p;
-    }
-
-    /// <summary>同步读（带 30 秒缓存），供同步 RPC handler 使用。</summary>
-    private PlayerRecord LoadPlayerSync(long playerId)
-    {
-        if (_recent.TryGetValue(playerId, out var hit) && hit.expireAt > NowMs())
-            return hit.rec;
-
-        var p = _store.GetPlayer(playerId);
         if (p != null) _recent[playerId] = (p, NowMs() + RecentTtlMs);
         return p;
     }
@@ -176,6 +162,7 @@ public sealed class BaseService : IBaseService
             AccountId = p.AccountId,
             Name = p.Name,
             Level = p.Level,
+            Exp = p.Exp,
             Hp = p.Hp,
             MaxHp = p.MaxHp,
             Mp = p.Mp,
@@ -188,28 +175,19 @@ public sealed class BaseService : IBaseService
 
     public void MarkOffline(long playerId, long sessionEpoch = 0)
     {
-        // 下线数据由 DataService 落盘；这里只清临时锁并记日志。
-        _gates.TryRemove(playerId, out _);
+        InvalidateProfile(playerId);
         Log.Debug($"[base] player {playerId} offline");
     }
 
-    /// <summary>打怪获得经验：改内存 + 入队写库（由 DataService 攒批）。</summary>
-    public void GainExp(long playerId, long exp, int level)
+    // 经验只能由 AssetService 的已提交命令修改。档案仅作读缓存。
+    public void InvalidateProfile(long playerId) => _recent.TryRemove(playerId, out _);
+
+    public int SweepProfiles(long now)
     {
-        lock (_gates.GetOrAdd(playerId, static _ => new object()))
-        {
-            var p = LoadPlayerSync(playerId);
-            if (p == null) return;
-
-            p.Exp += exp;
-            if (level > p.Level) p.Level = level;
-
-            // 缓存里存的是同一个对象：顺手续期，保证连续击杀读到最新经验
-            _recent[playerId] = (p, NowMs() + RecentTtlMs);
-
-            _data.Enqueue(DataChange.ForProgress(playerId, p.Level, p.Exp));
-            Log.Debug($"[base] gain exp player={playerId} +{exp} level={p.Level} exp={p.Exp}");
-        }
+        int removed = 0;
+        foreach (var entry in _recent)
+            if (entry.Value.expireAt <= now && _recent.TryRemove(entry)) removed++;
+        return removed;
     }
 
     /// <summary>离开场景：位置入队写库（由 DataService 攒批）。</summary>

@@ -121,6 +121,7 @@ public sealed class Session
 
     /// <summary>消息串行邮箱。</summary>
     public readonly SessionMailbox Mailbox = new();
+    public readonly BusinessLane Business = new();
 
     public SessionState State = SessionState.Connected;
 
@@ -184,6 +185,9 @@ public sealed class Session
 
     public readonly TokenBucket Limiter =
         new(MmoConst.PacketsPerSecond, MmoConst.PacketsPerSecond);
+
+    // 限流错误回包也必须有界，防止过量请求变成无限制发送。
+    public readonly TokenBucket RejectionLimiter = new(MmoConst.PacketsPerSecond, MmoConst.PacketsPerSecond);
 
     public Session(Net.TcpConnection conn)
     {

@@ -27,6 +27,7 @@ public sealed class RpcEnterSceneReq : IMessage
     /// </summary>
     [ProtoMember(12)] public string PushHost { get; set; } = "";
     [ProtoMember(13)] public int PushPort { get; set; }
+    [ProtoMember(14)] public long Exp { get; set; }
 }
 
 [ProtoContract]

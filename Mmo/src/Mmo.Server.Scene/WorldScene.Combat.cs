@@ -1004,40 +1004,6 @@ public sealed partial class WorldScene
         Log.Info($"[{Name}] player respawn player={p.PlayerId} pos=({p.X:F1},{p.Z:F1})");
     }
 
-    private void GrantExp(PlayerEntity p, int exp)
-    {
-        if (exp <= 0) return;
-
-        p.Exp += exp;
-        bool levelUp = false;
-
-        while (p.Exp >= p.ExpNext)
-        {
-            p.Exp -= p.ExpNext;
-            p.Level++;
-            p.ExpNext = DamagePipeline.ExpToNext(p.Level);
-            levelUp = true;
-        }
-
-        if (levelUp)
-        {
-            p.RecalcStats();
-            p.Hp = p.MaxHp;
-            p.Mp = p.MaxMp;
-        }
-
-        _downlink.Send(p.PlayerId, Msg.ResExpGain, new ResExpGain
-        {
-            Exp = exp,
-            Level = p.Level,
-            ExpNow = p.Exp,
-            ExpNext = p.ExpNext,
-            LevelUp = levelUp,
-        });
-
-        OnPlayerGainExp?.Invoke(p.PlayerId, exp, p.Level, levelUp ? 1 : 0);
-    }
-
     private readonly List<(int tid, int num)> _dropRolls = new();
 
     private void RollDrops(MonsterTemplate tpl, PlayerEntity killer, float x, float z)

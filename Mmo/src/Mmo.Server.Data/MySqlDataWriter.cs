@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using MySqlConnector;
 using Mmo.Game.Items;
 using Mmo.Shared.Messages;
+using Mmo.Shared.Rpc;
 
 namespace Mmo.Server.Data;
 
@@ -19,13 +20,30 @@ public sealed partial class MySqlDataWriter : IDataWriter, IDisposable
     {
         if (batch == null || batch.Count == 0) return 0;
 
+        var perf = PerfStats.For("mysql", "batch");
         using var conn = new MySqlConnection(_cs);
-        conn.Open();
-        using var tx = conn.BeginTransaction();
-
-        int count = Apply(conn, tx, batch);
-        tx.Commit();
-        return count;
+        try
+        {
+            using (perf?.Measure(PerfStats.Stage.Open)) conn.Open();
+            MySqlTransaction transaction;
+            using (perf?.Measure(PerfStats.Stage.Begin)) transaction = conn.BeginTransaction();
+            using var tx = transaction;
+            int count;
+            try
+            {
+                using (perf?.Measure(PerfStats.Stage.Apply)) count = Apply(conn, tx, batch);
+                using (perf?.Measure(PerfStats.Stage.Commit)) tx.Commit();
+            }
+            catch
+            {
+                try { using (perf?.Measure(PerfStats.Stage.Rollback)) tx.Rollback(); }
+                catch (Exception) { /* 保留最初的写入或提交异常 */ }
+                throw;
+            }
+            perf?.Finish(0);
+            return count;
+        }
+        catch { perf?.Finish(500); throw; }
     }
 
     private static int Apply(MySqlConnection conn, MySqlTransaction tx, IReadOnlyList<DataChange> batch, string commandId = null)
@@ -168,7 +186,9 @@ VALUES (@command, @entry, @tr, @pid, @op, @inst, @tid, @dn, @dc, @rs, @t)";
                     throw new InvalidOperationException($"Unknown change {c.Kind}");
             }
 
-            cmd.ExecuteNonQuery();
+            int affected = cmd.ExecuteNonQuery();
+            if (commandId != null && c.Kind == DataChangeKind.UpdateProgress && affected != 1)
+                throw new InvalidOperationException($"Progress version conflict pid={c.Key}");
             n++;
         }
 

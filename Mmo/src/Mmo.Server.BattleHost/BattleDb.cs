@@ -1,4 +1,6 @@
 using System;
+using Mmo.Server.Data;
+using Mmo.Shared.Messages;
 using System.Collections.Generic;
 using Mmo.Core.Diagnostics;
 using MySqlConnector;
@@ -86,8 +88,9 @@ ON DUPLICATE KEY UPDATE updatedAt=updatedAt";
     /// 现在改成 <c>score = GREATEST(0, score + delta)</c>，由 MySQL 保证原子性，再读回新值。
     /// </para>
     /// </summary>
-    public (bool ok, int score, int wins, int losses) ApplyResult(long pid, int delta, bool win)
+    public (bool ok, int score, int wins, int losses) ApplyResult(long pid, int delta, bool win, long winCoin, out RewardOrder reward)
     {
+        reward = null;
         try
         {
             using var conn = Open();
@@ -132,6 +135,9 @@ WHERE pid=@p";
                 if (r.Read()) result = (r.GetInt32(0), r.GetInt32(1), r.GetInt32(2));
             }
 
+            if (win && winCoin > 0)
+                reward = RewardOrders.Insert(conn, tx, pid, $"arena:{result.Item2}",
+                    new RpcGrantRewardReq { Coin = winCoin, Reason = "arena_win" });
             tx.Commit();
             return (true, result.Item1, result.Item2, result.Item3);
         }

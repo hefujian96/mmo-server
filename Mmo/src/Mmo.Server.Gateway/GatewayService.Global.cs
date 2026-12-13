@@ -139,7 +139,7 @@ public sealed partial class GatewayService
         };
     }
 
-    private async Task HandleGlobalAsync(Session session, uint msgId, IMessage msg)
+    private async Task HandleGlobalAsync(Session session, uint msgId, IMessage msg, int timeoutMs = 3000)
     {
         if (!GatewayGlobalMap.TryGetValue(msgId, out var route)) return;
 
@@ -152,6 +152,7 @@ public sealed partial class GatewayService
 
         long pid = session.PlayerId;
         long acc = session.AccountId;
+        long epoch = session.SessionEpoch;
         string trace = Trace.Next();
 
         // 身份盖章：申请类请求里的 Name 由网关用**会话里的名字**填，服务端不信任客户端自报。
@@ -166,10 +167,11 @@ public sealed partial class GatewayService
             string opId = RpcCodec.MakeOpId(pid, acc, trace);
 
             var resp = await RpcClient.For(route.Service)
-                .CallAsync(route.Method, msg, timeoutMs: 3000,
-                           idempotent: route.Idempotent, opId: opId, traceId: trace)
+                .CallAsync(route.Method, msg, timeoutMs: timeoutMs,
+                           idempotent: route.Idempotent, opId: opId, traceId: trace, sessionEpoch: epoch)
                 .ConfigureAwait(false);
 
+            if (session.Conn.IsClosed || session.SessionEpoch != epoch || _sessions.GetByPlayer(pid) != session) return;
             if (resp.Code != 0)
             {
                 Log.Warn($"[gateway] rpc {route.Service}/{route.Method} code={resp.Code} {resp.Error} trace={trace}");
@@ -184,7 +186,8 @@ public sealed partial class GatewayService
         catch (Exception ex)
         {
             Log.Error($"[gateway] 转发 {route.Service}/{route.Method} 异常 trace={trace}", ex);
-            SendError(session, msgId, ErrorCode.SystemErr);
+            if (!session.Conn.IsClosed && session.SessionEpoch == epoch && _sessions.GetByPlayer(pid) == session)
+                SendError(session, msgId, ErrorCode.SystemErr);
         }
     }
 
@@ -210,7 +213,9 @@ public sealed partial class GatewayService
     {
         var route = GatewayGlobalMap[reqMsgId];
         var empty = (IMessage)Activator.CreateInstance(route.ResponseType);
-        route.ResponseType.GetProperty("Code")?.SetValue(empty, code);
+        var status = route.ResponseType.GetProperty("Code");
+        if (status == null) { session.Conn.Close(); return; }
+        status.SetValue(empty, code);
         Send(session, route.ResponseMsgId, empty);
     }
 }

@@ -21,7 +21,7 @@ namespace Mmo.Server.LifeHost;
 /// </para>
 ///
 /// <para>
-/// **解锁必须消耗券**：券在 Base 背包里 → 调 Base `Destroy` 扣掉 → 再写 `player_life`。
+/// Base 按配置扣券，Data 将扣券和 player_life 权益放在同一事务。
 /// Life 自己不碰资产（和 Trade/Shop 同一条原则）。
 /// </para>
 /// </summary>
@@ -34,7 +34,6 @@ public sealed class LifeService : IDisposable
     private long _unlocks;
     private long _equips;
     private long _dbFail;
-    private long _compensations;
 
     public LifeService(string connectionString, int port, LifeConfig cfg)
     {
@@ -54,7 +53,7 @@ public sealed class LifeService : IDisposable
 
     public string Stats =>
         $"unlocks={Interlocked.Read(ref _unlocks)} equips={Interlocked.Read(ref _equips)} " +
-        $"dbFail={Interlocked.Read(ref _dbFail)} comp={Interlocked.Read(ref _compensations)} items={_cfg.Items.Count}";
+        $"dbFail={Interlocked.Read(ref _dbFail)} items={_cfg.Items.Count}";
 
     // =================================================================
     //  RPC
@@ -78,7 +77,7 @@ public sealed class LifeService : IDisposable
         return Ok(_cfg.ToRes(owned, equipped));
     }
 
-    /// <summary>解锁：背包里必须有 1 张对应券；先扣券（Base），再写库。</summary>
+    /// <summary>解锁：扣券、流水和权益同单提交，超时使用原订单号查证。</summary>
     private async Task<RpcEnvelope> HandleUnlockAsync(RpcEnvelope env)
     {
         long pid = RpcCodec.PidOf(env.OpId);
@@ -92,7 +91,7 @@ public sealed class LifeService : IDisposable
         var equipped = new Dictionary<int, int>();
         _db.Load(pid, owned, equipped);
 
-        if (owned.Contains((req.Kind, req.ItemId)))
+        if (string.IsNullOrEmpty(req.OrderId) && owned.Contains((req.Kind, req.ItemId)))
         {
             var already = _cfg.ToRes(owned, equipped);
             already.Code = ErrorCode.InvalidState;
@@ -100,70 +99,33 @@ public sealed class LifeService : IDisposable
             return Ok(already);
         }
 
-        // 找背包里的券（Base 是背包的唯一写入方，只能查+让它扣）
-        long ticketInstance = 0;
-        try
-        {
-            var bagEnv = await RpcClient.For("base")
-                .CallAsync(RpcMethod.Backpack, new ReqPullBackpack(), opId: RpcCodec.MakeOpId(pid, 0, ""))
-                .ConfigureAwait(false);
-
-            if (bagEnv?.Payload != null)
-            {
-                var bag = RpcCodec.Deserialize<ResBackpack>(bagEnv.Payload);
-                foreach (var it in bag.Items ?? Array.Empty<ItemSlot>())
-                {
-                    if (it.Tid != entry.TicketTid || it.EquipSlot != 0) continue;
-                    ticketInstance = it.InstanceId;
-                    break;
-                }
-            }
-        }
-        catch (Exception ex) { Log.Warn($"[life] 查背包失败 pid={pid}: {ex.Message}"); }
-
-        if (ticketInstance == 0)
-            return Ok(new ResLife { Code = ErrorCode.NotEnoughItem, Message = $"缺少解锁券（{entry.TicketTid}）" });
-
-        // 扣券
-        try
-        {
-            var delEnv = await RpcClient.For("base")
-                .CallAsync(RpcMethod.DestroyItem, new ReqDestroyItem { InstanceId = ticketInstance, Num = 1 },
-                           opId: RpcCodec.MakeOpId(pid, 0, trace ?? ""))
-                .ConfigureAwait(false);
-
-            int code = delEnv?.Code == 0 && delEnv.Payload != null ? RpcCodec.Deserialize<ResDestroyItem>(delEnv.Payload).Code : ErrorCode.SystemErr;
-            if (code != ErrorCode.Ok)
-                return Ok(new ResLife { Code = code, Message = "扣券失败" });
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[life] 扣券失败 pid={pid}: {ex.Message}");
-            return Ok(new ResLife { Code = ErrorCode.SystemErr, Message = "扣券失败" });
-        }
-
-        // 券已经扣掉了。从这里开始写库失败必须**把券退回去**，否则玩家白丢一张券。
-        if (!_db.Add(pid, req.Kind, req.ItemId))
+        string orderId = string.IsNullOrEmpty(req.OrderId) ? Guid.NewGuid().ToString("N") : req.OrderId;
+        if (orderId.Length > 59 || !AssetMethods.ValidId(orderId))
+            return Ok(new ResLife { Code = ErrorCode.InvalidParam, Message = "无效订单号" });
+        string id = "life-" + orderId;
+        var ticket = new RpcRedeemTicket { Kind = req.Kind, ItemId = req.ItemId, TicketTid = entry.TicketTid };
+        var op = RpcCodec.MakeOpId(pid, 0, trace);
+        var client = RpcClient.For("base");
+        long deadline = Environment.TickCount64 + 2800;
+        var result = await client.SubmitAsync(RpcMethod.RedeemTicket, ticket, op, id, false, 2000);
+        int remaining = (int)(deadline - Environment.TickCount64);
+        if (result.Code >= 500 && remaining > 0)
+            result = await client.SubmitAsync(RpcMethod.RedeemTicket, ticket, op, id, true, remaining);
+        if (result.Code != 0)
         {
             Interlocked.Increment(ref _dbFail);
-
-            // 先确认是不是"其实已经拥有"（INSERT ... ON DUPLICATE 影响 0 行）
-            var owned2 = new HashSet<(int, int)>();
-            var equipped2 = new Dictionary<int, int>();
-            _db.Load(pid, owned2, equipped2);
-
-            if (owned2.Contains((req.Kind, req.ItemId)))
-            {
-                var dup = _cfg.ToRes(owned2, equipped2);
-                dup.Code = ErrorCode.InvalidState;
-                dup.Message = "已经拥有";
-                return Ok(dup);
-            }
-
-            await RefundTicketAsync(pid, entry.TicketTid, trace).ConfigureAwait(false);
-
-            return Ok(new ResLife { Code = ErrorCode.SystemErr, Message = "解锁失败，券已退回" });
+            Log.Warn($"[life] 解锁待核对 pid={pid} cmd={id} rpc={result.Code}");
+            return Ok(new ResLife { Code = result.Code == 409 ? ErrorCode.InvalidParam : ErrorCode.SystemErr,
+                Message = result.Code == 409 ? "订单参数冲突" : "解锁待确认，请刷新" });
         }
+        int code = RpcCodec.Deserialize<RpcAck>(result.Payload).Code;
+        if (code != 0)
+            return Ok(new ResLife { Code = code, Message = code switch
+            {
+                ErrorCode.InvalidState => "已经拥有",
+                ErrorCode.NotEnoughItem => $"缺少解锁券（{entry.TicketTid}）",
+                _ => "解锁失败"
+            } });
 
         owned.Add((req.Kind, req.ItemId));
         _db.Load(pid, owned, equipped);
@@ -173,33 +135,6 @@ public sealed class LifeService : IDisposable
         var view = _cfg.ToRes(owned, equipped);
         view.Message = "解锁成功";
         return Ok(view);
-    }
-
-    /// <summary>补偿：把解锁券退回（失败要记 Error，等于玩家丢券）。</summary>
-    private async Task RefundTicketAsync(long pid, int ticketTid, string trace)
-    {
-        try
-        {
-            var resp = await RpcClient.For("base")
-                .PostAsync(RpcMethod.AddItem,
-                           new RpcAddItemReq { Tid = ticketTid, Num = 1, Reason = "life_unlock_refund" },
-                           opId: RpcCodec.MakeOpId(pid, 0, trace ?? ""))
-                .ConfigureAwait(false);
-
-            if (resp)
-            {
-                Interlocked.Increment(ref _compensations);
-                Log.Warn($"[life] 补偿退回解锁券 pid={pid} ticket={ticketTid}");
-            }
-            else
-            {
-                Log.Error($"[life] 补偿失败！pid={pid} ticket={ticketTid} —— 需要人工补发");
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"[life] 补偿异常 pid={pid} ticket={ticketTid}", ex);
-        }
     }
 
     /// <summary>装备：必须已拥有；成功后通过 Chat 推送总线通知自己"外观变了"。</summary>

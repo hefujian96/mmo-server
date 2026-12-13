@@ -95,6 +95,17 @@ internal static partial class Program
             Check("旧网关不能续租，新网关可续租", !await store.RefreshAsync(pid, one) && await store.RefreshAsync(pid, two));
             Check("旧位置与离线请求失效", !await store.IsCurrentAsync(pid, one) &&
                 !await store.IsCurrentAsync(pid, 0) && await store.IsCurrentAsync(pid, two));
+            using var rpc = new RpcServer("session-test", 0, store);
+            int executions = 0;
+            rpc.Register(RpcMethod.EquipStrengthen, _ => { executions++; return new RpcEnvelope(); });
+            var handler = typeof(RpcServer).GetMethod("HandleAsync", PrivateInstance);
+            Task<RpcEnvelope> Run(long epoch, long account) => (Task<RpcEnvelope>)handler.Invoke(rpc,
+                new object[] { new RpcEnvelope { Method = (int)RpcMethod.EquipStrengthen, SessionEpoch = epoch,
+                    OpId = RpcCodec.MakeOpId(pid, account, "epoch") } });
+            Check("接管后旧网关和无版本写入不可执行", (await Run(one, 9)).Code == ErrorCode.AlreadyOnline
+                && (await Run(0, 9)).Code == ErrorCode.AlreadyOnline && executions == 0);
+            Check("当前版本和已受理内部命令正常执行", (await Run(two, 9)).Code == 0 &&
+                (await Run(0, 0)).Code == 0 && executions == 2);
             Check("旧场景不能删除接管后的线路", !await store.ReleaseRouteAsync(pid, one));
             CheckEq("跨网关重登复用原线", target, await store.RouteAsync(pid, two, target with { SceneKey = 18 }));
             bool refused = false;

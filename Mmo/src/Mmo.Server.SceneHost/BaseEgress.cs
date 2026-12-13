@@ -19,6 +19,7 @@ internal sealed class BaseEgress
     private readonly Channel<Func<Task>> _queue;
     private readonly Task[] _workers;
 
+    private int _outstanding;
     private long _posted;
     private long _done;
     private long _dropped;
@@ -43,12 +44,14 @@ internal sealed class BaseEgress
     {
         if (job == null) return false;
 
+        Interlocked.Increment(ref _outstanding);
         if (_queue.Writer.TryWrite(job))
         {
             Interlocked.Increment(ref _posted);
             return true;
         }
 
+        Interlocked.Decrement(ref _outstanding);
         Interlocked.Increment(ref _dropped);
         return false;
     }
@@ -67,11 +70,12 @@ internal sealed class BaseEgress
                 Interlocked.Increment(ref _failed);
                 Log.Warn($"[egress] base rpc failed: {ex.Message}");
             }
+            finally { Interlocked.Decrement(ref _outstanding); }
         }
     }
 
-    /// <summary>队列里还没被取走的任务数。</summary>
-    public int Pending => _queue.Reader.Count;
+    /// <summary>包含排队中和已经出队但仍在执行的任务。</summary>
+    public int Pending => Volatile.Read(ref _outstanding);
 
     /// <summary>
     /// 停服排空：不再接新任务，等 worker 把队列跑完（最多 timeout）。
@@ -83,11 +87,11 @@ internal sealed class BaseEgress
 
         var all = Task.WhenAll(_workers);
         var done = await Task.WhenAny(all, Task.Delay(timeout)).ConfigureAwait(false);
-        return done == all ? 0 : _queue.Reader.Count;
+        return done == all ? 0 : Pending;
     }
 
     public string Stats =>
         $"posted={Interlocked.Read(ref _posted)} done={Interlocked.Read(ref _done)} " +
         $"dropped={Interlocked.Read(ref _dropped)} failed={Interlocked.Read(ref _failed)} " +
-        $"queue={_queue.Reader.Count}";
+        $"queue={_queue.Reader.Count} outstanding={Pending}";
 }
