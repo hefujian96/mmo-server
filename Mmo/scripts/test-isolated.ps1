@@ -49,10 +49,22 @@ $env:MMO_SELFTEST_REDIS = $null
 $env:MMO_PERF = '1'
 $env:MMO_MYSQL = $null
 $env:MMO_REDIS = $null
-$ports = @(7001,7002,8080,49876,49878) + (7201..7214)
+$ports = @(7001,7002,8080,14876,14878) + (7201..7214)
 if ($Dual) { $ports += 7011,7012,7301 }
-if (Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -in $ports }) {
-    throw 'Required port in use. Existing services were left running.'
+# A TCP port can be reserved by Windows or used by an outbound connection
+# without a listener. Check bindability before the build or any fault injection.
+foreach ($port in $ports) {
+    $ip = if ($port -in 14876,14878) { [Net.IPAddress]::Loopback } else { [Net.IPAddress]::Any }
+    $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,
+        [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+    try {
+        $socket.ExclusiveAddressUse = $true
+        $socket.Bind([Net.IPEndPoint]::new($ip, $port))
+    } catch {
+        throw "Required TCP port $port is unavailable. Existing services were left running. $($_.Exception.Message)"
+    } finally {
+        $socket.Dispose()
+    }
 }
 $bin = (Resolve-Path -LiteralPath $RedisBin).Path
 foreach ($tool in @('mysql','mysqladmin','mysqld','dotnet',"$bin\redis-cli.exe","$bin\redis-server.exe")) {
@@ -83,7 +95,7 @@ function Invoke-LedgerAudit([string]$Database) {
 Invoke-Regression 'ordinary'
 $tempRoot = ([IO.Path]::GetTempPath()).TrimEnd('\')
 $dir = Join-Path $tempRoot "mmo-review-$runId"
-$dbc = @('--no-defaults','--protocol=TCP','--host=127.0.0.1','--port=49876','-uroot','-N','-B','--raw')
+$dbc = @('--no-defaults','--protocol=TCP','--host=127.0.0.1','--port=14876','-uroot','-N','-B','--raw')
 $handles = @()
 $verified = $false
 $proc = $redisProcess = $null
@@ -91,25 +103,29 @@ New-Item -ItemType Directory -Path $dir | Out-Null
 try {
     # The default error log lives inside the disposable data directory. Keep startup
     # diagnostics with the run even if the server exits before opening its port.
-    & mysqld --no-defaults --console --initialize-insecure "--datadir=$dir" 2>&1 |
-        Tee-Object -FilePath "$logs\mysql-init.log"
-    if ($LASTEXITCODE -ne 0) { throw 'MySQL initialization failed' }
+    & mysqld --no-defaults --console --initialize-insecure "--datadir=$dir" 2> "$logs\mysql-init.log"
+    if ($LASTEXITCODE -ne 0) {
+        Get-Content -LiteralPath "$logs\mysql-init.log" -Tail 20
+        throw 'MySQL initialization failed'
+    }
     $proc = Start-Process -FilePath (Get-Command mysqld).Source -WindowStyle Hidden -PassThru -ArgumentList @(
-        '--no-defaults', ('--datadir="{0}"' -f $dir), '--port=49876', '--bind-address=127.0.0.1',
+        '--no-defaults', ('--datadir="{0}"' -f $dir), '--port=14876', '--bind-address=127.0.0.1',
         '--mysqlx=OFF', '--skip-log-bin', '--innodb-buffer-pool-size=32M', '--secure-file-priv=NULL', '--console'
     ) -RedirectStandardOutput "$logs\mysqld.log" -RedirectStandardError "$logs\mysqld.err"
     $listening = $false
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 400
         if ($proc.HasExited) { break }
-        if (Get-NetTCPConnection -State Listen -LocalPort 49876 -OwningProcess $proc.Id -ErrorAction SilentlyContinue) {
+        # On Windows mysqld may start a monitor whose child owns the socket.
+        # Verify @@datadir below before migrations, tests or shutdown.
+        if (Get-NetTCPConnection -State Listen -LocalPort 14876 -ErrorAction SilentlyContinue) {
             $listening = $true
             break
         }
     }
     if (!$listening) {
         Get-Content -LiteralPath "$logs\mysqld.err" -Tail 20
-        throw 'Isolated MySQL did not start listening on port 49876'
+        throw 'Isolated MySQL did not start listening on port 14876'
     }
     $path = & mysql @dbc -e 'SELECT @@datadir'
     if ($LASTEXITCODE -ne 0 -or $proc.HasExited -or $path.TrimEnd('\') -ne $dir) { throw 'Unexpected MySQL data directory' }
@@ -123,12 +139,12 @@ try {
         }
     }
     $redisProcess = Start-Process -FilePath "$bin\redis-server.exe" -WorkingDirectory $logs -WindowStyle Hidden -PassThru -ArgumentList @(
-        '--bind','127.0.0.1','--port','49878','--save','""','--appendonly','no')
+        '--bind','127.0.0.1','--port','14878','--save','""','--appendonly','no')
     Start-Sleep -Seconds 1
-    $info = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 49878 info server
+    $info = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 14878 info server
     if ($redisProcess.HasExited -or ($info -notcontains "process_id:$($redisProcess.Id)")) { throw 'Unexpected Redis process' }
-    $env:MMO_SELFTEST_MYSQL = 'Server=127.0.0.1;Port=49876;User ID=root;Database=mmo_regression;SslMode=None'
-    $env:MMO_SELFTEST_REDIS = '127.0.0.1:49878'
+    $env:MMO_SELFTEST_MYSQL = 'Server=127.0.0.1;Port=14876;User ID=root;Database=mmo_regression;SslMode=None'
+    $env:MMO_SELFTEST_REDIS = '127.0.0.1:14878'
     Invoke-Regression 'integrations'
     Invoke-LedgerAudit 'mmo_regression'
 
@@ -405,9 +421,9 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
                 Start-Sleep -Seconds 1
             } else {
                 $redisProcess = Start-Process -FilePath "$bin\redis-server.exe" -WorkingDirectory $logs -WindowStyle Hidden -PassThru -ArgumentList @(
-                    '--bind','127.0.0.1','--port','49878','--save','""','--appendonly','no')
+                    '--bind','127.0.0.1','--port','14878','--save','""','--appendonly','no')
                 Start-Sleep -Seconds 1
-                $info = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 49878 info server
+                $info = & "$bin\redis-cli.exe" -h 127.0.0.1 -p 14878 info server
                 if ($redisProcess.HasExited -or $info -notcontains "process_id:$($redisProcess.Id)") { throw 'Unexpected Redis after restart' }
                 Start-Sleep -Seconds 10
             }
@@ -464,7 +480,8 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
         $null = $proc.WaitForExit(12000)
     }
     if ($proc -and !$proc.HasExited) {
-        $proc.Kill()
+        if ($PSVersionTable.PSVersion.Major -ge 7) { $proc.Kill($true) }
+        else { $proc.Kill() }
         $null = $proc.WaitForExit(5000)
     }
     if ($verified -and $proc.HasExited -and (Resolve-Path -LiteralPath $dir).Path -eq $dir -and

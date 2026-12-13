@@ -17,7 +17,7 @@ internal static class IsolationProbe
     public static async Task<int> RunAsync(string mode)
     {
         var db = new MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("MMO_MYSQL"));
-        if (db.Server != "127.0.0.1" || db.Database != "mmo_stack" || db.Port != 49876 ||
+        if (db.Server != "127.0.0.1" || db.Database != "mmo_stack" || db.Port != 14876 ||
             Environment.GetEnvironmentVariable("MMO_DEBUG") != "1")
             throw new InvalidOperationException("Expected isolated test worker");
 

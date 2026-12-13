@@ -20,7 +20,7 @@ internal static class DatabaseProfile
     {
         int scenario = Array.IndexOf(new[] { "batch", "asset", "batch-blocked", "asset-blocked" }, mode);
         var db = new MySqlConnectionStringBuilder(Environment.GetEnvironmentVariable("MMO_SELFTEST_MYSQL"));
-        if (scenario < 0 || db.Server != "127.0.0.1" || db.Port != 49876 || db.Database != "mmo_regression" || !PerfStats.Enabled)
+        if (scenario < 0 || db.Server != "127.0.0.1" || db.Port != 14876 || db.Database != "mmo_regression" || !PerfStats.Enabled)
             throw new InvalidOperationException("Expected an isolated profile worker");
         using var observer = new MySqlConnection(db.ConnectionString);
         await observer.OpenAsync();

@@ -18,7 +18,7 @@ internal static partial class Program
         byte[] reply, RpcEnvelope conflict, RpcEnvelope insufficient)
     {
         var db = new MySqlConnectionStringBuilder(cs) { AllowUserVariables = true };
-        if (db.Server != "127.0.0.1" || db.Port != 49876 || db.Database != "mmo_regression")
+        if (db.Server != "127.0.0.1" || db.Port != 14876 || db.Database != "mmo_regression")
             throw new InvalidOperationException("Expected isolated archive fixture");
         using var conn = new MySqlConnection(db.ConnectionString);
         await conn.OpenAsync();
