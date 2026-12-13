@@ -14,6 +14,9 @@ param(
     [switch]$DatabaseProfile,
     [switch]$DataCapacity,
     [switch]$CapacityOnly,
+    [string]$OnlineSteps = '',
+    [ValidateRange(1,200)][int]$OnlineRamp = 40,
+    [ValidateRange(15,600)][int]$OnlineHoldSeconds = 60,
     [ValidateRange(64,65536)][ValidateScript({$_ % 64 -eq 0})][int]$CapacitySamples = 512,
     [ValidateRange(1,32)][int]$CapacityBatchSize = 8,
     [switch]$Smoke
@@ -31,6 +34,16 @@ function Test-RegressionResult($Process, [string]$OutputLog, [string]$SuccessMar
 }
 if ($SoakSeconds -gt 0 -and $SoakSeconds -lt 12 + [Math]::Ceiling($SoakBots / $SoakRamp)) {
     throw 'SoakSeconds must include the ramp and at least 12 seconds for login and sampling.'
+}
+if ($OnlineSteps) {
+    if ($OnlineSteps -notmatch '^[1-9][0-9]{0,3}(,[1-9][0-9]{0,3}){0,11}$' -or
+        $CapacityOnly -or $Probe -or $RestartTrade -or $Recovery -or $Dual -or $Smoke -or $SoakSeconds) {
+        throw 'Use a comma-separated list of online targets without other full-stack tests.'
+    }
+    $targets = [int[]]($OnlineSteps.Split(','))
+    if ($targets[-1] -gt 6000 -or (($targets | Sort-Object -Unique) -join ',') -ne $OnlineSteps) {
+        throw 'Online steps must increase and fit four 1500-player lines.'
+    }
 }
 if ($CapacityOnly -and ($Probe -or $RestartTrade -or $Recovery -or $Dual -or $Smoke -or $SoakSeconds)) {
     throw 'CapacityOnly cannot be combined with full-stack tests.'
@@ -275,6 +288,12 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
     $env:MMO_SCENE_LINES="1:0,2:0"
     $env:MMO_SCENE_DEDICATED_LINES = '1:0'
     $env:MMO_LOOPER = '2'
+    if ($OnlineSteps) {
+        $env:MMO_SCENE_LINES = '1:0,1:1,1:2,1:3'
+        $env:MMO_SCENE_DEDICATED_LINES = $env:MMO_SCENE_LINES
+        $env:MMO_SCENE_CAPACITY = '1500'
+        $env:MMO_LOOPER = '4'
+    }
     $env:MMO_ADVERTISE_HOST="127.0.0.1"
     $env:MMO_GT_SPLIT = if ($Dual) { '1' } else { $null }
     $env:MMO_BASE_MULTI = if ($Dual) { '1' } else { $null }
@@ -328,13 +347,67 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
         Start-Sleep -Seconds 4
         if ($sceneProcess.HasExited) { throw 'Scene restart failed' }
     }
-    $client=Start-Process -FilePath "$root\tools\GlobalTest\bin\Release\net8.0\GlobalTest.exe" -WorkingDirectory "$root\tools\GlobalTest\bin\Release\net8.0" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\GlobalTest.log" -RedirectStandardError "$logs\GlobalTest.err"
-    $handles+=$client
-    if(!$client.WaitForExit(150000)){throw "GlobalTest timeout"}
-    Get-Content -LiteralPath "$logs\GlobalTest.log" -Encoding UTF8 | Select-String 'RESULT|\[FAIL\]|\[SKIP\]|\[x\]'
-    Get-Content -LiteralPath "$logs\GlobalTest.err" -Encoding UTF8 -Tail 6
-    if (!(Test-RegressionResult $client "$logs\GlobalTest.log" '^RESULT pass=[1-9][0-9]* fail=0 skip=0$')) {
-        throw 'GlobalTest failure, skip or missing result'
+    if ($OnlineSteps) {
+        $env:MMO_STRESS_COMBAT = '60'
+        $env:MMO_STRESS_CHAT = '15'
+        $env:MMO_STRESS_DUP_ENTER = '0'
+        $env:MMO_STRESS_FRESH = '0'
+        $env:MMO_STRESS_LIGHT = '0'
+        $env:MMO_STRESS_CLUSTER = '0'
+        $env:MMO_STRESS_FAST_MOVE = '0'
+        $env:MMO_STRESS_HOME_RADIUS = '40'
+        $botExe = Join-Path $root 'tools\Stress\bin\Release\net8.0\Mmo.Stress.exe'
+        $load = Start-Process -FilePath $botExe -WorkingDirectory (Split-Path -Parent $botExe) -WindowStyle Hidden -PassThru -ArgumentList @('--online',$OnlineSteps,$OnlineRamp,$OnlineHoldSeconds) -RedirectStandardOutput "$logs\online.log" -RedirectStandardError "$logs\online.err"
+        $handles += $load
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $budget = $targets[-1] / $OnlineRamp + ($OnlineHoldSeconds + 35) * $targets.Count + 60
+        $lowMemory = 0
+        do {
+            $finished = $load.WaitForExit(5000)
+            if ($watch.Elapsed.TotalSeconds -gt $budget) { throw 'Online load timed out' }
+            $memory = Get-CimInstance Win32_OperatingSystem
+            $available = [int]($memory.FreePhysicalMemory / 1024)
+            $headroom = [int]($memory.FreeVirtualMemory / 1024)
+            $lowMemory = if ($available -lt 600 -or $headroom -lt 1536) { $lowMemory + 1 } else { 0 }
+            if ($lowMemory -ge 2) { throw "Low memory, stopping load. Available MB $available, commit headroom MB $headroom" }
+            $stamp = [DateTimeOffset]::Now.ToString('o')
+            $samples = foreach ($service in @($servers.Values) + @($load,$redisProcess)) {
+                $service.Refresh()
+                if ($service.HasExited) {
+                    if ($service.Id -eq $load.Id) { continue }
+                    throw "Online load service exited pid=$($service.Id)"
+                }
+                [pscustomobject]@{
+                    time = $stamp
+                    pid = $service.Id
+                    name = $service.ProcessName
+                    cpuMs = [long]$service.TotalProcessorTime.TotalMilliseconds
+                    workingSetBytes = $service.WorkingSet64
+                    privateBytes = $service.PrivateMemorySize64
+                    availableMB = $available
+                    commitHeadroomMB = $headroom
+                }
+            }
+            $samples | Export-Csv -LiteralPath "$logs\online-process.csv" -Append -Encoding UTF8
+        } while (!$finished)
+        $load.WaitForExit()
+        $onlinePassed = Test-RegressionResult $load "$logs\online.log" "^ONLINE_END highestAttempt=$($targets[-1]) complete=True$"
+        Get-Content "$logs\online.log" | Select-String '^(RAMP|HOLD|ONLINE_END) '
+        # Allow disconnect saves and asynchronous deliveries to drain before the final SQL audit.
+        Start-Sleep -Seconds 20
+        $counts = & mysql @dbc mmo_stack -e 'SELECT COUNT(*), SUM(posVersion>0), SUM(assetVersion>0) FROM player'
+        if ($LASTEXITCODE) { throw 'Online player audit query failed' }
+        $counts | Set-Content "$logs\online-player-counts.tsv"
+        Write-Output "Players, saved positions, versioned assets = $counts"
+    } else {
+        $client=Start-Process -FilePath "$root\tools\GlobalTest\bin\Release\net8.0\GlobalTest.exe" -WorkingDirectory "$root\tools\GlobalTest\bin\Release\net8.0" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$logs\GlobalTest.log" -RedirectStandardError "$logs\GlobalTest.err"
+        $handles+=$client
+        if(!$client.WaitForExit(150000)){throw "GlobalTest timeout"}
+        Get-Content -LiteralPath "$logs\GlobalTest.log" -Encoding UTF8 | Select-String 'RESULT|\[FAIL\]|\[SKIP\]|\[x\]'
+        Get-Content -LiteralPath "$logs\GlobalTest.err" -Encoding UTF8 -Tail 6
+        if (!(Test-RegressionResult $client "$logs\GlobalTest.log" '^RESULT pass=[1-9][0-9]* fail=0 skip=0$')) {
+            throw 'GlobalTest failure, skip or missing result'
+        }
     }
     if ($Probe) {
         if ($RestartTrade) { $env:MMO_GT_TRADE_RESTART = Join-Path $logs 'trade-restart' }
@@ -544,6 +617,9 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
     $report = @($volume | & mysql @dbc mmo_stack)
     if ($LASTEXITCODE -ne 0 -or $report.Count -eq 0) { throw 'Receipt report failed' }
     $report | Set-Content -LiteralPath "$logs\receipt-volume.tsv" -Encoding UTF8
+    if ($OnlineSteps -and (!$onlinePassed -or $pendingOrders.Count -gt 0)) {
+        throw 'Online target missed, client error or pending orders. Check online.log, online.err and pending.log.'
+    }
     Write-Output 'All isolated checks passed'
 } finally {
     foreach ($handle in $handles) {
