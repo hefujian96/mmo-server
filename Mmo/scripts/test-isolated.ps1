@@ -617,8 +617,12 @@ SELECT pid,1,-1,UNIX_TIMESTAMP(),commandId,99 FROM shop_order WHERE pid<>1 LIMIT
     $report = @($volume | & mysql @dbc mmo_stack)
     if ($LASTEXITCODE -ne 0 -or $report.Count -eq 0) { throw 'Receipt report failed' }
     $report | Set-Content -LiteralPath "$logs\receipt-volume.tsv" -Encoding UTF8
-    if ($OnlineSteps -and (!$onlinePassed -or $pendingOrders.Count -gt 0)) {
-        throw 'Online target missed, client error or pending orders. Check online.log, online.err and pending.log.'
+    if ($OnlineSteps) {
+        # Emit the CSVs even for a failed load. A connected client can still receive RPC errors.
+        & "$PSScriptRoot/measure-online.ps1" -LogDirectory $logs -Verify
+        if (!$onlinePassed -or $pendingOrders.Count -gt 0) {
+            throw 'Online target missed, client error or pending orders. Check online.log, online.err and pending.log.'
+        }
     }
     Write-Output 'All isolated checks passed'
 } finally {

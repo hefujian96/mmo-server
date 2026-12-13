@@ -1,6 +1,6 @@
 # Read the isolated stack logs. Only completed holds contribute observations.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$LogDirectory)
+param([Parameter(Mandatory)][string]$LogDirectory, [switch]$Verify)
 $ErrorActionPreference = 'Stop'
 $dir = (Resolve-Path -LiteralPath $LogDirectory).Path
 $rows = @(Get-Content -LiteralPath "$dir\online.log" -Encoding UTF8 | Where-Object { $_.StartsWith('ONLINE ') } |
@@ -33,6 +33,7 @@ $summary = foreach ($row in $rows) {
     $lines = @(Get-OnlineWindow $scene $start $finish 5000)
     $frames = @($lines | Where-Object { $_ -match '\[frame\]' })
     $routes = @($lines | Where-Object { $_ -match '\[downlink\]' })
+    $drops = @(Get-OnlineMetric $routes 'dropped')
     $egress = @($lines | Where-Object { $_ -match '\[egress\]' })
     $sessions = @(Get-OnlineWindow $gateway $start $finish 0)
     $samples = @($processes | Where-Object {
@@ -40,7 +41,8 @@ $summary = foreach ($row in $rows) {
         $t -ge $start -and $t -le $finish
     })
     $ticks = @($samples | Group-Object time)
-    if (!$frames.Count -or !$sessions.Count -or !$routes.Count -or $ticks.Count -lt 2) {
+    if (!$frames.Count -or !$sessions.Count -or !$routes.Count -or !$egress.Count -or
+        $drops.Count -ne $routes.Count -or $ticks.Count -lt 2) {
         throw "Missing service samples for target $($row.target)"
     }
     $cpu = @{}
@@ -84,6 +86,7 @@ $summary = foreach ($row in $rows) {
         EnterP99Ms = $row.enterP99
         Responses = $row.requests
         Success = $row.success
+        NonSuccess = $row.requests - $row.success
         Timeouts = $row.timeouts
         SuccessPerSec = [Math]::Round($row.success / $row.elapsed, 1)
         SuccessP99Ms = $row.p99Ms
@@ -93,7 +96,9 @@ $summary = foreach ($row in $rows) {
         Over50Ms = (Get-OnlineMetric $frames 'over50' | Measure-Object -Sum).Sum
         MaxInbox = (Get-OnlineMetric $frames 'inboxMax' | Measure-Object -Maximum).Maximum
         MaxDownlinkQueue = (Get-OnlineMetric $routes 'sendQ' | Measure-Object -Maximum).Maximum
-        DownlinkDropTotal = (Get-OnlineMetric $routes 'dropped' | Measure-Object -Maximum).Maximum
+        # Cumulative counter includes the ramp. Delta covers only the sampled stable interval.
+        DownlinkDropTotal = $drops[-1]
+        SampledDropIncrease = $drops[-1] - $drops[0]
         CriticalDropTotal = (Get-OnlineMetric $routes 'criticalDrop' | Measure-Object -Maximum).Maximum
         EgressFailedTotal = (Get-OnlineMetric $egress 'failed' | Measure-Object -Maximum).Maximum
         EgressDroppedTotal = (Get-OnlineMetric $egress 'dropped' | Measure-Object -Maximum).Maximum
@@ -119,4 +124,40 @@ $summary = foreach ($row in $rows) {
 }
 $ops | Export-Csv -LiteralPath "$dir\online-business.csv" -Encoding UTF8
 $summary | Export-Csv -LiteralPath "$dir\online-summary.csv" -Encoding UTF8
-$summary | Format-Table Target,MinOnline,MinGatewaySessions,MinScenePlayers,Success,Timeouts,SuccessP99Ms,MaxWindowP99Ms,ServerCores
+$summary | Format-Table Target,MinOnline,MinGatewaySessions,MinScenePlayers,Success,NonSuccess,Timeouts,SuccessP99Ms,MaxWindowP99Ms
+
+if ($Verify) {
+    $issues = [Collections.Generic.List[string]]::new()
+    foreach ($s in $summary) {
+        if ($s.MinOnline -ne $s.Target -or $s.EndOnline -ne $s.Target -or
+            $s.MinGatewaySessions -ne $s.Target -or $s.MinScenePlayers -ne $s.Target -or
+            $s.ErrorsTotal -or $s.LostTotal -or $s.OrderErrorsTotal -or $s.LoginFailedTotal -or $s.ConnectFailedTotal) {
+            $issues.Add("target $($s.Target) online or client check failed")
+        }
+        if (!$s.Success -or $s.NonSuccess -or $s.ChatRejected -or $s.PickupRejected) {
+            $issues.Add("target $($s.Target) success=$($s.Success)/$($s.Responses) chatRejected=$($s.ChatRejected) pickupRejected=$($s.PickupRejected)")
+        }
+    }
+    $last = $scene | Where-Object { $_.Line -match '\[downlink\]' } | Select-Object -Last 1
+    $remaining = Get-OnlineMetric $last.Line '玩家'
+    $counts = (Get-Content -LiteralPath "$dir\online-player-counts.tsv" -Raw).Trim().Split("`t")
+    $expected = $rows[-1].target
+    if ($remaining -ne 0 -or $counts[0] -ne "$expected" -or $counts[1] -ne "$expected") {
+        $issues.Add("after logout target=$expected players=$($counts[0]) savedPositions=$($counts[1]) stillInScene=$remaining")
+    }
+    $dropped = Get-OnlineMetric $last.Line 'dropped'
+    $critical = Get-OnlineMetric $last.Line 'criticalDrop'
+    if ($dropped -ne 0 -or $critical -ne 0 -or ($summary | Where-Object { $_.EgressFailedTotal -or $_.EgressDroppedTotal })) {
+        $issues.Add("check scene delivery: cumulative dropped=$dropped criticalDrop=$critical")
+    }
+    # The gateway counters also cover ramp-up and the disconnect burst outside the holds.
+    $rpc = Select-String -LiteralPath "$dir\Launcher.log" -Pattern '\[perf\] client/(\S+) n=\d+ timeout=(\d+) reject=(\d+) failed=(\d+)'
+    $failed = foreach ($record in $rpc) {
+        $fields = $record.Matches[0].Groups
+        if ($fields[2].Value -ne '0' -or $fields[3].Value -ne '0' -or $fields[4].Value -ne '0') {
+            $fields[1].Value
+        }
+    }
+    if ($failed) { $issues.Add("gateway RPC errors: $(($failed | Sort-Object -Unique) -join ', ')") }
+    if ($issues.Count) { throw "Online checks failed. $($issues -join '. '). See online-summary.csv and online-business.csv." }
+}
